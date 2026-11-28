@@ -88,8 +88,18 @@ recentred play space. The draw's eye clip is `G * CM`, made on the CPU per draw 
 
 ## Culling
 
-TBD
+The game culls models to its own frustum before they ever reach the renderer (the clip test at camera context
++0x5E0, modelDisp's walk and the lane's out-of-view test), and its camera is narrow: 50.6 by 41.2 degrees from the
+frame's intrinsics (`[vr] game camera: fx 2.1124 fy 2.6556`). The eyes see about 110 degrees, so a replay can't draw
+what the game never sent. The eye dumps from a fixed head at several yaws (run ra, at the shrine):
 
+- yaw 0: the whole picture is there, the edges included (the shrine's big pieces are a few large models).
+- yaw 45: the floor to the left is gone (white sky through it) and walls end in mid-air.
+- yaw 90 and 180: large terrain pieces are there, smaller ones and parts of pillars aren't.
+
+So the view holds to about 30 degrees of head turn either way and shows holes from about 45. Widening the game's
+cull frustum (the +0x5E0 clip test, scaled out in VR before the display walk reads it) is the next round's job; the
+draws themselves need nothing more, since each is taken to the eye from its own camera.
 ## The headset
 
 - Binding: `XR_KHR_opengl_enable` with the GLX binding, from the render thread's current context (glXGetCurrentDisplay,
@@ -99,7 +109,7 @@ TBD
 - The loader is Khronos' from the pinned OpenXR SDK 1.1.63, built by tools/steam_frame/build.sh and shipped as
   `lib/libopenxr_loader.so.1`, opened with dlopen only when `SOTC_VR=1`. The headers are in
   PS2Recomp/ps2xRuntime/thirdparty/openxr.
-- Swapchains: one per eye, square, `eye_size` (1440 by default) clamped to the runtime's limit, sRGB
+- Swapchains: one per eye, square, `eye_size` (1024 from the launcher, 1440 without it) clamped to the runtime's limit, sRGB
   (`GL_SRGB8_ALPHA8`), 3 images.
 - No refresh request: the per-app SteamVR setting decides (72 Hz set for SotCFrameVR).
 - Lifecycle: begin on READY, end on STOPPING, quit on EXITING or LOSS_PENDING, everything destroyed before the
@@ -156,7 +166,7 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_HUD_DISTANCE`, `SOTC_VR_HUD_FOV` | 1.5 m, 50 degrees | the HUD plane |
 | `SOTC_VR_CINEMA_DISTANCE`, `SOTC_VR_CINEMA_WIDTH` | 3 m, 3.6 m | the cinema screen |
 | `SOTC_VR_CUTSCENES` | cinema | `immersive` keeps cutscenes in the eyes |
-| `SOTC_VR_EYE_SIZE` | 1440 | square eye images |
+| `SOTC_VR_EYE_SIZE` | 1024 (launcher) | square eye images |
 | `SOTC_VR_FORCE_RENDER` | 0 | eyes in standby from a synthetic head, the game running |
 | `SOTC_VR_FORCE_HZ` | 72 | a forced run's own-clock eye rate between the runtime's standby frames |
 | `SOTC_VR_HEAD_PATH` | 0 | the scripted head (30 s cycle: still, smooth turns, sharp turns) |
@@ -170,14 +180,91 @@ or focused, and logs `[vr] SAFETY` three times. `[vr-perf]` every 10 s: eye fram
 the eye loop's CPU per frame, the GPU's span per frame (timestamps, read 3 frames later), the wait, the eye size, the
 period, fresh game frames a second and the scenes.
 
-## Measured
+## Measured (2026-11-28, Steam Frame, forced render in standby)
 
-TBD
+Unattended Steam launches of `SotCFrameVR` with a one-shot diag.env: forced render, the stage 1 route (the opening
+cinematic, Wander at the altar, then the steering aid to Agro and the gallop), SteamVR/OpenXR 2.19.4, 72 Hz per-app
+setting. In standby the runtime's `xrWaitFrame` comes about every 2 s here, so the eye loop paces its own 72 Hz
+frames in between (`SOTC_VR_FORCE_HZ`); those frames do everything a worn frame does on our side except
+`xrBeginFrame` / `xrEndFrame`. Forced runs never miss a display frame, so these numbers compare cost; they don't
+qualify a rate.
 
+The session: GLX binding on Zink took FBConfig 173 from the drawable, the session runs on the native renderer's own
+context, swapchain formats offered `0x8c41 0x8c43 0x81a5 0x81a6 0x8cac` (sRGB 8-bit used), the Frame profile's 20
+suggested bindings `XR_SUCCESS`, actions attached. The cinema bars read 0.26, 0.51, 0.77 as they come in and 0 in
+play, and the scene switched to the cinema and back where the cutscenes start and end.
+
+Timing in the ride and at the shrine (10 s `[vr-perf]` windows, gameplay only):
+
+| Eye size | Eye frames a second (stand-in max about 68.5) | GPU span per frame (both eyes, HUD) | Eye loop CPU per frame | Game frames a second |
+| --- | --- | --- | --- | --- |
+| 1440 x 1440 (run ra) | 52.9 to 62.5 | 10.2 to 11.7 ms | 1.1 to 1.5 ms | 51 to 57 |
+| 1024 x 1024 (run rb) | 57.1 to 68.4, mostly 68 | 6.8 to 9.5 ms | 0.9 to 1.6 ms | 51 to 58 |
+
+The GPU span is a timestamp pair around the frame's work (first eye to the last copy), so it's an upper bound on busy
+time. At 72 Hz the period is 13.9 ms and the usable GPU time is about 70% of it (performance-and-graphics.md): 1440
+doesn't fit, 1024 fits in most windows with little room, and the ride's heaviest windows go over. The launcher
+defaults the VR title to 1024 (`SOTC_VR_EYE_SIZE`). Foveation, or a cheaper effect set per eye (the bloom chain and
+depth of field run twice per display frame), is where more room would come from. The cinema and the HUD are drawn
+once per game frame, not per display frame.
+
+CPU per thread at 1024 in the ride (top -H, 15 s): two celosia threads 38% and 25%, the game thread 17%, VREyes 7%,
+the hook worker 3%. RSS about 400 MB.
+
+### Steadiness
+
+`SOTC_VR_STEADY`, run rb (the scripted head, 30 s cycle: still, smooth turns at about 63 degrees a second, sharp
+turns of 50 to 80 degrees in 0.3 s), 1024 eyes. Per displayed gameplay frame and eye, static points of the frame's
+world (8 corners of each of up to 24 kept, unskinned, non-sky meshes) as the eye shows them, against where they belong
+for the pose that eye goes out with, worked out on a different path (the frame camera's full 4x4 inverse and its view
+matrix, not the eye path's intrinsics). "Repeated" is a display frame where no new game frame came.
+
+| Head | Game frame | Eye frames | Error mean / 95th / max (deg) | The same picture made one eye frame earlier (deg) |
+| --- | --- | --- | --- | --- |
+| still | fresh | 4837 | 0.025 / 0.042 / 0.162 | 0.041 / 0.083 / 20.9 |
+| still | repeated | 862 | 0.025 / 0.043 / 0.162 | 0.025 / 0.043 / 0.162 |
+| turning | fresh | 4117 | 0.029 / 0.058 / 0.180 | 0.590 / 0.927 / 8.9 |
+| turning | repeated | 712 | 0.029 / 0.058 / 0.179 | 0.574 / 0.884 / 1.5 |
+| fast | fresh | 518 | 0.025 / 0.044 / 0.131 | 4.09 / 6.66 / 56.0 |
+| fast | repeated | 91 | 0.025 / 0.044 / 0.103 | 3.70 / 6.09 / 7.3 |
+
+- The error is a flat 0.025 to 0.029 degrees whatever the head does and whether a game frame came or not: that's the
+  two paths' float rounding (a 0.03 degree floor is about a third of a pixel at 1024 over 110 degrees), not motion.
+  Nothing in it follows the head's speed.
+- The last column is what showing a picture made for the previous eye frame's pose would cost: it follows the head,
+  0.6 degrees on smooth turns and 4 on sharp ones. That's the kind of error God Hand measured before its round 15 fix
+  (1.15 mean and 4.7 at the 95th turning, 3.75 and 9.0 fast, at 2x and 60 FPS), and the measure sees it at once.
+  God Hand's after-fix numbers were 0.000; this measure's floor is 0.03 because its reference takes a different
+  route by design.
+- Run ra (yaws stepped 45 degrees at a time, 1440 eyes) read the same: 0.025 mean still, 0.023 on the steps.
+
+### Not measured
+
+- Missed frames and real GPU load worn (forced runs can't show them). The wear test asks.
+- The identity gate (`SOTC_VR_EYE=identity`, left against right pixel for pixel) is built but wasn't run this round.
+- The HUD plane: the dumps' HUD pictures were empty in the ride (the game hides its gauges there); one at the shrine
+  had a little content. Its alpha and placing are unchecked on a gauge.
+- The controllers, the focus pause and recentring on a real head: all need the headset on.
 ## Known limits
 
-TBD
-
+- Culling: holes from about 45 degrees of head turn (Culling, above).
+- Billboards (particles, the light shafts) face the game camera, not each eye.
+- The motion trail is off in VR, and the screen blur (impact zooms) runs in each eye as on the flat screen.
+- The game's own camera moves the world: riding and the camera's follow swing are game camera motion the wearer sees
+  as it is. Comfort with that is for the wear test.
+- No VR settings page; every setting is an environment variable.
+- No rumble on the controllers yet (only the recentre buzz).
+- The `[vr-perf]` line's last field (`thread cpu`) is always 0; read the eye loop's `cpu`.
+- `celosia` exits when the session ends (SteamVR quits the app), rather than going back to a flat window.
 ## Feature evidence
 
-TBD
+| Feature | Build | Unattended evidence | Wearer evidence |
+| --- | --- | --- | --- |
+| OpenXR session on the GL renderer (GLX on Zink) | vr1, 2026-11-28 | session, swapchains, a projection layer every real frame in runs ra and rb | |
+| Per-eye replay at display rate from the newest frame | vr1 | eye frames 57 to 68 a second at 1024 while the game made 51 to 58 | |
+| Eye maths from the game's intrinsics, level horizon | vr1 | dumps at yaw 0, 45, 90, 180, -90 (ra): upright, level, parallax in the eye pair | |
+| Steadiness | vr1 | 0.025 to 0.029 degrees, flat with head speed, fresh and repeated frames alike (rb) | |
+| HUD plane | vr1 | HUD pictures solved from black and white (ra, rb) | |
+| Cinema screen with fades | vr1 | switches at the cutscenes' bars, screen dumps (ra) | |
+| Controllers as the pad, recentre on View | vr1 | bindings accepted, actions attached | |
+| Focus pause | vr1 | not exercised (forced runs never hold) | |

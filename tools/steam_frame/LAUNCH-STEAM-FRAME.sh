@@ -24,7 +24,9 @@ disc="$state/disc"
 case "$(basename "$here")" in
 *VR)
     : "${SOTC_VR:=1}"
-    export SOTC_VR
+    # 1024 x 1024 eyes: 1440 cost 10 to 12 ms of GPU an eye pair in the ride (docs/VR_ARCHITECTURE.md, Measured)
+    : "${SOTC_VR_EYE_SIZE:=1024}"
+    export SOTC_VR SOTC_VR_EYE_SIZE
     [ -f "$disc/SCUS_974.72" ] || disc="$XDG_DATA_HOME/$(basename "$here" VR)/disc"
     ;;
 esac
