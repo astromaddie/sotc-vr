@@ -4215,7 +4215,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // game camera's own view (the part head culling adds) that is small (bounding radius under `small` m) and
         // farther than `dist` m isn't drawn. Inside the game's own view nothing changes. SOTC_VR_EDGE_SMALL /
         // SOTC_VR_EDGE_DIST (0: off).
-        uint64_t vrEdgeCut = 0, vrEdgeSeen = 0;
+        uint64_t vrEdgeCut = 0, vrEdgeSeen = 0, vrEdgeHist[6][5] = {};
         bool vrEdge(const Draw &d, const Planned &p)
         {
             static const float small = std::getenv("SOTC_VR_EDGE_SMALL") ? static_cast<float>(std::atof(std::getenv("SOTC_VR_EDGE_SMALL"))) : 0.0f;
@@ -4265,6 +4265,13 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             for (int c = 0; c < 8; ++c)
                 rad = std::max(rad, (cam[c][0] - ctr[0]) * (cam[c][0] - ctr[0]) + (cam[c][1] - ctr[1]) * (cam[c][1] - ctr[1]) + (cam[c][2] - ctr[2]) * (cam[c][2] - ctr[2]));
             const float d2 = ctr[0] * ctr[0] + ctr[1] * ctr[1] + ctr[2] * ctr[2];
+            {
+                // what lies outside the game's own view, by size and distance (the [vr-edge] lines)
+                const float r = std::sqrt(rad), dd = std::sqrt(d2);
+                const int ri = r < 2 ? 0 : r < 5 ? 1 : r < 10 ? 2 : r < 20 ? 3 : r < 50 ? 4 : 5;
+                const int di = dd < 15 ? 0 : dd < 30 ? 1 : dd < 60 ? 2 : dd < 120 ? 3 : 4;
+                ++vrEdgeHist[ri][di];
+            }
             if (rad < small * small && d2 > dist * dist)
             {
                 ++vrEdgeCut;
@@ -4844,6 +4851,23 @@ void main()
             if (++renders % 2000u == 0u && vrEdgeSeen)
                 std::fprintf(stderr, "[vr-edge] %llu of %llu edge candidates not drawn (%.1f a frame)\n", static_cast<unsigned long long>(vrEdgeCut),
                              static_cast<unsigned long long>(vrEdgeSeen), vrEdgeCut / 2000.0), vrEdgeCut = vrEdgeSeen = 0;
+            if (renders % 2000u == 0u)
+            {
+                // outside the game's own view, a frame: radius rows (<2, <5, <10, <20, <50, more m), distance columns (<15, <30, <60, <120, more m)
+                std::string line = "[vr-edge] outside the game's view a frame, radius x distance:";
+                for (int a = 0; a < 6; ++a)
+                {
+                    line += " |";
+                    for (int b = 0; b < 5; ++b)
+                    {
+                        char n[16];
+                        std::snprintf(n, sizeof n, " %.0f", vrEdgeHist[a][b] / 2000.0);
+                        line += n;
+                        vrEdgeHist[a][b] = 0;
+                    }
+                }
+                std::fprintf(stderr, "%s\n", line.c_str());
+            }
             vrmv::alloc = true;
             static const bool fxWanted = std::getenv("SOTC_VR_MV_FX") && std::atoi(std::getenv("SOTC_VR_MV_FX")) != 0;
             if (fxWanted && vrMvQuad)

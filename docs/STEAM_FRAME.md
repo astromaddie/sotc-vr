@@ -234,3 +234,8 @@ forced runs with the head's culling (round 2: 31 to 51). The field ride still mi
 
 Run scripts now refuse to put a test build under the user's title unless `~/build/sotc-frame/package-shipped` is there
 with the shipped md5, and put that copy back and check its md5 before they release the booking.
+
+Second pass the same day: two full-size passes per eye fewer with the same pixels (the shadows' mask read from the
+stencil, the glow composited in the darkening's pass), checked against two-pass at 10 frames including the ride, and
+an edge cut for small far things outside the game's view (off: there are almost none, the extra draws are big far
+terrain). The field ride still reads 46 to 68 eye frames a second, so round 1 stays installed.

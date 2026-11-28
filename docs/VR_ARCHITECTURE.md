@@ -467,6 +467,78 @@ Steadiness (rT5, the scripted head): still 0.025 / 0.032 / 0.097, turning 0.031 
 / 0.101 degrees (mean / 95th / max), round 2's level (rB: 0.024 / 0.033 / 0.093, 0.032 / 0.077 / 0.448, 0.024 /
 0.033 / 0.083). The identity gate against the flat picture wasn't run this round.
 
+### Round 3, second pass: fewer passes with the same pixels, and the edge cut (2026-11-28)
+
+The frame's effects in gameplay (`SOTC_VR_EVENT_LOG`, every 600th stereo frame): fog at layer 4, the shadows and the
+glow both at layer 8, the refraction copy at 9, bloom at 20, the heat haze's copy at 23 in the ride. Draws land on
+layers 1 to 3 (most of them), 5 to 7, the glow layer 8 (drawn apart), 9 to 15. So the only effects with nothing
+drawn into the picture between them are the shadows, the glow and the refraction copy. Two things changed, both in
+the stereo eye pass only:
+
+- The shadows' 4 x 4 reduction counts the picture's stencil itself, through a stencil view of the eye's depth layer
+  (`GL_DEPTH_STENCIL_TEXTURE_MODE` = `GL_STENCIL_INDEX`), the same 0 or 1 a pixel the full-size mask held. The
+  full-size mask pass goes. (That pass also zeroed the count; nothing tests the stencil after the shadows.)
+- The glow layer and its chain are made before the darkening (they read the picture's depth only), so the darkening
+  and the glow's two composites draw one after the other on the picture: one pass of it instead of two.
+- Depth of field's 256 copy comes straight from the picture when no draw reads the full-size snapshot (no depth of
+  field on this route, so unmeasured here).
+
+Not fused: fog (layer 4), bloom (20) and the darkening each have draws between them and the next picture pass, so
+merging them changes the order the picture is drawn in. Folding two blended full-screen quads into one shader
+would need the blend unit's rounding reproduced in the shader, which I can't promise bit for bit, so I left those out.
+
+The A/B now draws the two-pass way only at the dump frames, with the two-pass slots started from the stereo slot's
+state (its targets' contents copied texel for texel, its flags), so the game keeps its pace. A blit or
+`glCopyImageSubData` from a layer's view didn't take on Zink (the first tries compared against stale history);
+drawing the copy with `texelFetch` did. Run rAB5, the route with the ride: 0 of 1 048 576 pixels differ in either
+eye at all 10 dump frames (game frames 7 386 to 17 163, the shrine, the steps outside, the ride across the field),
+two-pass against two-pass 0 too, no GL error after any of 124 000 multiview passes. Pictures:
+`rAB5-ab-mv-eye0-014400.png` (Agro in the field) and the 1:1 crops beside it, multiview and two-pass.
+
+The "array misses" were stale bindings: `vrMvBegin` rebound units 1 to 3 from what was last bound there, which the
+HUD's and the cinema's own slots had left (their backgroundSmall, reflection and refraction), and before the fog
+comes on the stale `bgSource`. Nothing sampled them (the pictures were identical). It now unbinds anything that
+isn't an eye picture; what's left is `bgSource` while the fog is off, where no draw reads the background.
+
+Measured (same route, scripted head, 1024 eyes, head culling at 15 degrees with per-side fov):
+
+| Run | What | Eye frames a second | GPU span | Draws | Zink threads |
+| --- | --- | --- | --- | --- | --- |
+| rT5 | round 3's first pass (the default before) | 55.2 to 67.4 | 11.5 to 14.8 ms | 870 to 1 460 | 53 / 34 |
+| rT6 | + the stencil reduction and the shadows-glow pass | 46.5 to 68.4 | 10.5 to 17.8 ms | 870 to 1 930 | 52 / 33 |
+| rP4 | the same again, with a trace | 47.1 to 68.2 | 10.8 to 17.4 ms | 870 to 1 950 | 53 / 31 |
+
+At matching draw counts that's 1 to 4 eye frames a second over rT5 (1 390 draws 66, against 57 to 62); windows over
+1 700 draws still read 46 to 50. The trace (rP4 against rD1, the same build without the two changes, same windows):
+the 1024 x 1024 passes went from about 16 800 to 14 200 per 10 s (15% fewer) but each takes 0.30 ms instead of 0.24,
+and the GPU stays 53 to 54% busy. So the passes that went were cheap; the frame is still the serial chain of Zink
+recording 1 300 to 2 000 draws (about 8.5 ms a frame) and the GPU's tail after it. Steadiness (rT6): still 0.024 /
+0.032 / 0.092, turning 0.030 / 0.074 / 0.474, fast 0.024 / 0.033 / 0.077 degrees, round 2's level.
+
+The edge cut (the user's call: outside the game's own view, small things only within a distance, or coarser LODs
+there). `SOTC_VR_EDGE_SMALL` / `SOTC_VR_EDGE_DIST` skip, in the stereo eye pass, a kept unskinned mesh wholly outside
+the game camera's own frustum whose bounding radius is under SMALL m and farther than DIST m; the game's own view is
+untouched. `[vr-edge]` counts what lies outside the game's view by size and distance. In the ride, a frame:
+
+| Radius \ distance | under 15 m | 15 to 30 | 30 to 60 | 60 to 120 | over 120 m |
+| --- | --- | --- | --- | --- | --- |
+| under 2 m | 0 to 3 | 0 to 3 | 0 to 1 | 0 to 2 | 0 to 3 |
+| 2 to 5 m | 0 | 0 to 1 | 0 to 5 | 2 to 12 | 6 to 22 |
+| 5 to 10 m | 0 | 0 to 2 | 0 to 9 | 1 to 14 | 8 to 30 |
+| 10 to 20 m | 0 | 0 to 2 | 0 to 18 | 2 to 31 | 37 to 104 |
+| 20 to 50 m | 0 | 0 to 2 | 0 to 19 | 4 to 67 | 136 to 350 |
+| over 50 m | 0 | 0 | 0 to 1 | 3 to 16 | 598 to 860 |
+
+About three quarters of what head culling adds are big pieces of the far landscape (over 20 m across, over 120 m
+away); there are almost no small things out there. At 4 m / 25 m the cut skipped 16 to 34 draws a frame (rT7), at
+15 m / 30 m 57 to 137 (rT8, rT9), worth 1 to 3 eye frames a second and still 55 to 68 in the ride. A coarser LOD
+outside the game's view (the level choice's distance scaled 2x, tried in rT9 and taken out again) changed nothing
+measurable: the far terrain pieces are one draw each whatever their level. Cutting them is holes in the landscape at
+the edge of the view, which isn't the compromise that was approved. So the cut stays off by default and I didn't
+take dumps of it.
+
+`SotCFrameVR` stays on round 1.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
