@@ -254,3 +254,21 @@ while the game thread and the hook worker were writing into it. It's been in the
 when a trim is due, which on the route lands at 105 to 110 s. The trim now runs at the hand-over on the game thread.
 `SOTC_TRIM_STRESS=1` (a trim at every hand-over, test only) crashed the old build at 85 s and ran clean for 305 s on
 the fixed one; five 300 s runs of the route with the defaults didn't crash (docs/VR_ARCHITECTURE.md).
+## VR round 4: a Vulkan path (2026-11-29)
+
+The VR title now has the start of a Vulkan renderer, behind `SOTC_VK` (docs/VR_ARCHITECTURE.md, Vulkan). It sits
+under the renderer's GL calls: every GL call is shadowed, and the stereo world passes, where the 2 000 draws are, are
+replayed on a Vulkan device of their own with the same shaders through glslang. GL still draws the eyes and presents;
+the Vulkan path only runs in test modes so far, so nothing changes for the installed title.
+
+- build.sh builds glslang 15.1.0 (pinned) with the Frame toolchain into `~/build/sotc-frame/glslang` and links it
+  statically; libvulkan is opened with dlopen at run time, so the ELF check's library list is unchanged. The package
+  gets `licenses/glslang.txt`.
+- `PS2X_VK` is set only when build.sh passes `PS2X_GLSLANG_DIR`, so the flat x86-64 host build, the Mac and the Vita
+  don't see any of it. It's a public define on the runtime, so turning it on rebuilds the whole recompiled game once
+  (about 25 minutes here).
+
+What it showed in forced runs: with the world passes' draws on Vulkan instead of Zink, the ride's heaviest windows
+hold the stand-in's 68.5 eye frames a second, and Zink's threads drop to about a tenth of a core each. But the
+picture check still finds the far scenery's passes different from GL's (the near geometry matches), so this is a
+bug hunt before anything ships. `SotCFrameVR` keeps fffabfad.

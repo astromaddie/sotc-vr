@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-28, rounds 1 to 3. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-29, rounds 1 to 4. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -241,6 +241,7 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_MV_FLUSH` | 1 | 0: no flush after each world pass |
 | `SOTC_VR_STEREO_AB` | off | every gameplay frame drawn multiview, two-pass and two-pass again; pixel diffs and dumps at the dump frames |
 | `SOTC_VR_MV_CHECK` | off | glGetError after every multiview pass, counts every 2000 |
+| `SOTC_VK`, `SOTC_VK_CHECK_EVERY`, `SOTC_VK_DUMPS` | off, 600, 48 | the Vulkan path's test modes `shadow`, `check`, `timing` (Vulkan, round 4) |
 
 A test run (forced render, a synthetic head, an input script or a run length) stops itself if the session goes visible
 or focused, and logs `[vr] SAFETY` three times. `[vr-perf]` every 10 s: eye frames a second, missed display frames,
@@ -629,6 +630,122 @@ Not shipped: the ride doesn't hold the ceiling at 2 000 draws.
   A/B rAB9: 0 of 1 048 576 pixels differ in either eye at all 9 dump frames (game frames 7 253 to 16 196), two-pass
   against two-pass 0, no GL error in 112 000 multiview passes.
 
+## Vulkan (round 4, 2026-11-29)
+
+The field ride's limit is Zink recording the world passes' 1 300 to 2 000 draws (about 8.5 to 10 ms of its thread a
+frame), and batching can't help. So the VR title gets a Vulkan path. How it's cut:
+
+- The boundary. The game side and the GL backend's recording, planning and hand-off don't change at all. What changes
+  is the layer under the renderer's GL calls: `native_vkgl.{h,cpp}` wraps every GL entry point native_renderer_gl.cpp
+  uses that touches state, resources or draws (about 60, by macro after the GL header, plus the six it takes from
+  glXGetProcAddress). Each wrapper keeps a shadow of the GL state and passes the call on. Between `passBegin` and
+  `passEnd` (the multiview world passes, `vrMvBegin` / `vrMvEnd`) each draw is also recorded into a Vulkan command
+  buffer with the state it sees. So the Vulkan path draws exactly what GL is asked to draw, in the same order, with the
+  same shaders, which is where "the same pictures" has to come from in a renderer this size (render() is 3 000 lines
+  of passes and effects; a second hand-written copy would drift).
+- Shaders. The GL sources (with every variant the GL path makes at run time: multiview, the draw data, skinning) are
+  compiled by glslang into SPIR-V when a program is first drawn with: `#version 450`, `gl_ViewID_OVR` to
+  `gl_ViewIndex`, loose uniforms into the default uniform block (glslang's relaxed Vulkan rules, offsets from its
+  reflection), the samplers turned into indices into bindless arrays, the varyings given locations by name as GL links
+  them, the byte colour read as `uvec4`. glslang 15.1.0 is built for the Frame by build.sh (static, libc++; the
+  sysroot's own is built against libstdc++). It isn't build-time SPIR-V: the variants are made by string edits at run
+  time, so compiling them where they're made was the honest way to keep them identical. A disk cache is next.
+- Pipelines: one per (program, attachment formats and view mask, vertex layout, blend, colour mask, depth clamp,
+  topology), hashed and cached. Depth test, write and compare, stencil test, ops, masks and reference, cull mode,
+  viewport and scissor are dynamic state, so a draw's depth or stencil change never makes a new pipeline.
+- Descriptors: one bindless set that doesn't change per draw (`sampler2D[16384]`, `sampler2DArray[1024]`,
+  `samplerBuffer[64]`, `usampler2D[256]`, update-after-bind, partially bound). A GL texture name with its sampler state
+  gets a slot the first time it's drawn; the draw's slots go in push constants (8 words). The default uniform block
+  goes into a ring per command buffer at a dynamic offset, copied only when the program's values changed.
+- Per-draw data: the GL path's draw data ring (24 vec4 a draw, written on the CPU) is mirrored into a Vulkan buffer
+  read through a texel buffer, at the same index from the instanced attribute and the draw's first instance. So the
+  multiview programs don't need a uniform per draw on Vulkan either.
+- Passes: dynamic rendering, multiview (view mask 3) on the two-layer eye targets, every image in `GENERAL`, a
+  barrier at each rendering start. GL's depth range through `VK_EXT_depth_clip_control` (-1..1, as Zink does it),
+  the front face clockwise (Vulkan's area has the other sign for the same rows), no y flip (GL's row 0 is the bottom,
+  and with the standard viewport Vulkan's row 0 is NDC -1 too, so the images are the same in memory).
+- Resources: every GL texture and buffer has a Vulkan copy made at its first use; uploads go through a staging ring;
+  `glBufferData` on a buffer the GPU may still read orphans it as GL does; deletes wait for the frames that used them.
+- Pacing and the XR binding: in this round GL still presents (the GLX binding), and the Vulkan device is a second one
+  on the same GPU. The one-frame-ahead order and `XR_KHR_vulkan_enable2` come with the Vulkan path presenting
+  (below).
+
+Three switches, all forced-run test modes (`SOTC_VK`):
+
+- `shadow`: every stereo world pass replayed on Vulkan as well. Its own CPU and GPU per frame in `[vk]` lines.
+- `check`: the same, and every `SOTC_VK_CHECK_EVERY`-th stereo frame each world pass starts on Vulkan from GL's
+  pictures (the eye targets and the arrays it reads, read back from GL just before the pass) and the two results are
+  compared pixel for pixel (`[vk-check]`, and GL, Vulkan and the difference x16 as dumps).
+- `timing`: the world passes' draws go to Vulkan and not to GL, the effects stay on GL. The eyes show no world, so it
+  only answers what the eye frame costs with the draws off Zink.
+
+### Round 4 measured (2026-11-29, forced render in standby, 1024 eyes, head culling at 15 degrees, the scripted head)
+
+Same route as rounds 2 and 3 (the shrine, the steps, the ride across the field to Agro).
+
+The check (run rC1, `SOTC_VK=check`, every 900th stereo frame, 13 checked frames from the shrine to the ride, both
+eyes each). The world passes come in order each frame; what differs, per pass, against GL from the same starting
+pictures:
+
+| Pass | Size | Draws | Pixels differing, each eye | Largest difference |
+| --- | --- | --- | --- | --- |
+| 1, the mirror | 256 x 256 | 132 to 190 | 1 360 to 36 313 of 65 536 | 250 |
+| 2, the picture to the fog (sky, far scenery, ground) | 1024 x 1024 | 735 to 1 779 | 102 802 to 459 619 | 250 |
+| 3, the picture after the fog | 1024 x 1024 | 1 614 to 3 802 | 5 160 to 104 449 | 255 |
+| 4 | 1024 x 1024 | 122 to 177 | 0 to 8 | 1 |
+| 5, 9, 10 | 1024 x 1024 | 1 to 4 | 0 | 0 |
+| 8, the glow layer | 1024 x 1024 | 24 to 284 | 1 to 335 | 214 (one frame; else 1) |
+
+So it isn't the same picture yet, and that's a bug to find, not a tolerance. I looked at the dumps of game frame
+3 600's passes (`vk-003600-p*-sheet.png`, GL, Vulkan and the difference x16 side by side, and the 1:1 crops):
+
+- Pass 3 at the shrine: the floor, the altar, the pillars and arches are the same; the differences are the far
+  landscape seen through the arches (lighter and hazier on Vulkan) and the top right.
+- Pass 2: the sky and the far ridge line match. Below the horizon GL has the flat fog colour where Vulkan has dark
+  ground in vertical bands with the fog colour between them, and Vulkan has scenery GL doesn't (a tree at the top
+  right, more of the cliffs on the left).
+- Pass 1 (the mirror): the same but for a band at the horizon where GL has the far scenery and Vulkan has the clear
+  colour.
+
+Every difference is in or behind the far scenery: the layer 1 draws (the sky's own projection, near plane 170 m,
+cut by `uGuard` in the fragment stage) and what's drawn against them. The passes with only near geometry match to
+the last bit. The likeliest causes are the layer 1 cut or its depth reset (the mid-pass depth clear before layer 2);
+next is to narrow it to a draw by checking after every draw instead of every pass.
+
+The cost (runs rT1 and rT2, `SOTC_VK=timing`: the world passes' draws on Vulkan only, the effects on GL, so the eyes
+have no world in them and this is a cost model, not the picture): gameplay windows, 10 s each.
+
+| Run | Eye frames a second (stand-in max about 68.5) | Draws a game frame | Vulkan's CPU a frame (the eye thread) | Vulkan's GPU a frame (world passes) | GL's GPU span | Zink threads (% of a core) | Eye thread |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| rT1 | 68.3 to 68.6 in all 18 windows | 874 to 1 979 | 2.5 to 5.7 ms (2 100 to 5 600 draws) | 2.5 to 4.7 ms | 9.8 to 13.7 ms | 11, 8 | 72% |
+| rT2 | 67.7 to 68.6 in all 18 windows | 869 to 2 103 | 3.1 to 6.2 ms (3 000 to 6 000 draws) | 3.2 to 4.9 ms | 11.3 to 13.8 ms | 11 | 46% |
+| rT13 (round 3, GL only) | 54.0 to 68.5 | 870 to 2 030 | | | 12.8 to 17.5 ms | 63, 35 | |
+
+The Vulkan draw counts are per stereo frame and count every world pass (the mirror and the glow layer too), so
+they're higher than `[vr-perf]`'s world draws a game frame. With the draws off Zink the ride's heaviest windows (1 900
+to 2 100 draws) hold the ceiling (67.7 at the lowest), and Zink's two threads fall from 63 / 35% to about 11 / 8% of a core. The Vulkan
+recording costs about 1 ms per 1 000 draws on the eye thread, against Zink's 8.5 to 10 ms for 2 000. What this
+doesn't show: the effects on Vulkan, and the real frame with one device and no GL in it.
+
+Steadiness doesn't move (GL still presents; the eye maths are the same): rT1 still 0.024 / 0.033 / 0.110, turning
+0.028 / 0.067 / 0.448, fast 0.024 / 0.033 / 0.092 degrees (mean / 95th / max); rC1 the same within 0.002.
+
+Not shipped: the pictures don't match yet, and the Vulkan path doesn't draw the eyes by itself.
+
+### What's next for the Vulkan path
+
+1. The far scenery's difference, found with a per-draw check.
+2. The effects: the same replay for every pass of the stereo render (the full-screen programs, the stencil views, the
+   copies), so the whole eye picture comes from Vulkan and the check covers it.
+3. Vulkan presents: `XR_KHR_vulkan_enable2` (God Hand's StereoXR has the binding on Turnip), the eye pictures copied
+   into the swapchain images there, the one-ahead order kept (a fence per turn instead of glClientWaitSync), and the
+   HUD and cinema through the same replay. GL then only keeps its context for the host window.
+4. A SPIR-V cache on disk and the programs and pipelines warmed at start (the first frames now build 6 programs and
+   10 pipelines in about 160 ms, one hitch).
+5. Foveation once Vulkan owns the eye passes: a fragment density map on the multiview world passes
+   (`VK_EXT_fragment_density_map` with `VK_VALVE_fragment_density_map_layered` for the two layers, the offset
+   extensions for the gaze), as in foveation.md.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -657,3 +774,4 @@ Not shipped: the ride doesn't hold the ceiling at 2 000 draws.
 | The game culls for the head | vr2 | dumps at 0 to 180 degrees and up / down at the shrine and in the field, game's and head's culling in turn (rA, rB) | |
 | Rumble on the controllers | vr2 | built; forced runs never buzz | |
 | Single-pass stereo (multiview world passes) | vr3 | 0 pixels differ from two-pass in 15 dump frames, half the draw calls, no GL errors (rAB, rAB2) | |
+| Vulkan replay of the world passes (test modes) | vk1 | 13 checked frames: passes with near geometry match to 0 or 1, the far scenery's passes don't (rC1); the draws off Zink hold 68.3 to 68.6 eye frames a second in the ride (rT1, rT2) | |
