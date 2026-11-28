@@ -19,12 +19,19 @@
 #include "runtime/ps2_stats.h"
 #include "runtime/ps2_thread_load.h"
 
-#if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM))
+#if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM)) || (defined(__linux__) && !defined(__ANDROID__))
 
 #if defined(__APPLE__)
 #define GL_SILENCE_DEPRECATION
 #include <OpenGL/gl3.h>
 #include <malloc/malloc.h>
+#elif defined(__linux__)
+// Linux (the Steam Frame build, and x86-64 for the module capture): desktop GL 3.3 core
+// through libGL (Mesa; Zink on the Frame), entry points linked directly.
+#define GL_GLEXT_PROTOTYPES 1
+#include <GL/glcorearb.h>
+#include <malloc.h>
+#define PS2X_NATIVE_LINUX 1
 #else
 #include <mutex>
 #include <malloc.h>
@@ -375,12 +382,78 @@ namespace
     {
 #if defined(PS2X_NATIVE_VITA)
         return mallinfo().uordblks;
+#elif defined(PS2X_NATIVE_LINUX)
+        return static_cast<uint32_t>(mallinfo().uordblks); // glibc 2.31 floor: no mallinfo2
 #else
         malloc_statistics_t stats{};
         malloc_zone_statistics(nullptr, &stats);
         return stats.size_in_use;
 #endif
     }
+
+#if defined(PS2X_NATIVE_LINUX)
+    // Linux (the Steam Frame build): the GPU's time for each frame's passes, GL_TIME_ELAPSED around render() read back
+    // a few frames later so nothing waits on it, and a [gpu] line every 120 frames. SOTC_GPU_TIMER=0: off.
+    struct GpuFrameTimer
+    {
+        static constexpr int kRing = 4;
+        GLuint q[kRing] = {};
+        bool pending[kRing] = {};
+        int next = 0;
+        uint64_t sumNs = 0, maxNs = 0, n = 0;
+        static bool on()
+        {
+            static const bool v = []
+            {
+                const char *e = ps2_diag::env("SOTC_GPU_TIMER");
+                return !e || std::atoi(e) != 0;
+            }();
+            return v;
+        }
+        void begin()
+        {
+            if (!on())
+                return;
+            if (!q[0])
+                glGenQueries(kRing, q);
+            if (pending[next])
+                collect(next, true);
+            glBeginQuery(GL_TIME_ELAPSED, q[next]);
+        }
+        void end()
+        {
+            if (!on())
+                return;
+            glEndQuery(GL_TIME_ELAPSED);
+            pending[next] = true;
+            const int just = next;
+            next = (next + 1) % kRing;
+            for (int k = 0; k < kRing; ++k)
+                if (pending[k] && k != just)
+                    collect(k, false);
+        }
+        void collect(int i, bool wait)
+        {
+            if (!wait)
+            {
+                GLint ready = 0;
+                glGetQueryObjectiv(q[i], GL_QUERY_RESULT_AVAILABLE, &ready);
+                if (!ready)
+                    return;
+            }
+            GLuint64 ns = 0;
+            glGetQueryObjectui64v(q[i], GL_QUERY_RESULT, &ns);
+            pending[i] = false;
+            sumNs += ns;
+            maxNs = std::max<uint64_t>(maxNs, ns);
+            if (++n == 120)
+            {
+                std::fprintf(stderr, "[gpu] 120 frames: %.2f ms a frame on the GPU (slowest %.2f)\n", sumNs / 1e6 / n, maxNs / 1e6);
+                sumNs = maxNs = n = 0;
+            }
+        }
+    };
+#endif
 
     // vitaGL puts what does not fit its GPU pools (CDRAM, then its share of
     // main RAM) into the newlib heap (use_extra_mem): textures there are
@@ -9922,7 +9995,16 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                             r->selfCheck(width, height);
                         }
                         else
+                        {
+#if defined(PS2X_NATIVE_LINUX)
+                            static GpuFrameTimer gpuTimer;
+                            gpuTimer.begin();
                             r->render(width, height);
+                            gpuTimer.end();
+#else
+                            r->render(width, height);
+#endif
+                        }
                     }
                     const uint64_t drawn = native_renderer::nowUs();
                     r->stats.drawUs += (drawn - uploaded) - (r->stats.presentUs - present);

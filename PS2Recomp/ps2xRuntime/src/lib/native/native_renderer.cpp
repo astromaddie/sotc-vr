@@ -41,7 +41,7 @@ extern "C" int ps2x_c1_core3();                       // ps2_vita_runtime.cpp (r
 extern "C" int ps2x_k3_state();                       // ps2_vita_runtime.cpp (round K3): 0 off, 1 wanted / core 3 off, 2 core 3 ours
 #endif
 
-#if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM))
+#if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM)) || (defined(__linux__) && !defined(__ANDROID__))
 #define PS2X_NATIVE_GL 1
 #endif
 
@@ -94,6 +94,17 @@ namespace native_renderer
         // round 38 turns them on (Tuning::bodyShadows' default, a menu item).
         // Round 36: the particle sacrifice on by default (half the emitters'
         // work in particle-heavy scenes): the Vita's High preset has it.
+#elif defined(__linux__) && !defined(__ANDROID__)
+        // Linux (the Steam Frame): the OpenGL renderer threaded as on the
+        // Vita (it draws and shows on its own thread, textures and meshes
+        // built on a worker, the model hooks' host work beside the game
+        // thread, shaders compiled at start), since one Frame core is well
+        // under the Mac's. Each has its variable to turn it off.
+        d.renderThread = true;
+        d.asyncBuilds = true;
+        d.hookWorker = true;
+        d.holdIncomplete = true;
+        d.warmShaders = true;
 #endif
         return d;
     }
@@ -1249,8 +1260,8 @@ namespace
 
     bool wantGl()
     {
-#if defined(__vita__)
-        return true;
+#if defined(__vita__) || (defined(__linux__) && !defined(__ANDROID__))
+        return true; // no Metal here: OpenGL is the native renderer
 #else
         const char *gl = ps2_diag::env("SOTC_NATIVE_GL");
         return gl && (std::atoi(gl) != 0 || std::string(gl) == "check");

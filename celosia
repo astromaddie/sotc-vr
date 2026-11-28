@@ -11,6 +11,9 @@
 #   CELOSIA_JOBS   parallel compile jobs             (default: CPU count)
 #   CELOSIA_MEMCARDS  memory card images              (default: ./memcards)
 #   CELOSIA_CMAKE_ARGS  extra arguments for the CMake configure step
+#   CELOSIA_EXCLUDE  regex of runner sources left out at every stage (default on x86-64:
+#                    game/overrides/, whose NEON code builds on ARM only; an x86-64 Linux
+#                    host runs setup for the Steam Frame build, docs/STEAM_FRAME.md)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -41,7 +44,6 @@ check_tools() {
     need python3 "install Python 3.9+"
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' ||
         die "python3 is $(python3 -V 2>&1); the tools need Python 3.9+ (brew install python)"
-    need bsdtar "ships with macOS; on Linux: apt install libarchive-tools"
     need pkg-config "brew install pkg-config"
 }
 
@@ -73,7 +75,11 @@ cmd_extract() {
         ;;
     esac
     say "extracting $(basename "$iso") to $DISC"
-    bsdtar -xf "$iso" -C "$DISC"
+    if command -v bsdtar >/dev/null 2>&1; then
+        bsdtar -xf "$iso" -C "$DISC"
+    else
+        python3 "$ROOT/tools/iso9660.py" "$iso" "$DISC"   # Linux without libarchive-tools
+    fi
     rm -rf "$BUILD/iso"
     check_disc
 }
@@ -101,12 +107,18 @@ build_target() {
 # The lifted batches (game/overrides/decomp_lift*_NN.cpp, tools/lift_d1.py) call recompiled
 # functions of every module by name: they build only once the whole game is recompiled.
 LIFTED_REGEX='/overrides/decomp_lift(d[0-9]+|alt)_[0-9]+[.]cpp$'
+# The game overrides (hand-written natives) use NEON directly: an x86-64 host builds the
+# recompiled game alone, enough to capture the modules and collect the VU1 microcode.
+case $(uname -m) in
+x86_64 | amd64) EXCLUDE_ALWAYS=${CELOSIA_EXCLUDE-/game/overrides/} ;;
+*) EXCLUDE_ALWAYS=${CELOSIA_EXCLUDE-} ;;
+esac
 
 # Recompiles a stage directory (config.toml + functions.csv) into the runner.
 # $2: "partial" while only some modules are recompiled (setup's early stages).
 recompile() {
-    local dir=$1 exclude=""
-    [ "${2:-full}" = partial ] && exclude=$LIFTED_REGEX
+    local dir=$1 exclude=$EXCLUDE_ALWAYS
+    if [ "${2:-full}" = partial ] && [ -z "$exclude" ]; then exclude=$LIFTED_REGEX; fi
     build_target ps2_recomp
     say "recompiling $(basename "$dir")"
     rm -rf "$dir/output"
