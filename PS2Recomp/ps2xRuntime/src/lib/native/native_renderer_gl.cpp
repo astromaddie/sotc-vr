@@ -1545,7 +1545,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
     {
         bool alloc = false;      // makeTarget makes two-layer targets (the stereo slot is in)
         bool mvPass = false;     // a multiview pass: bindTarget binds mvFbo, bindTexture binds the eye pictures' arrays
-        bool fx = false;         // the whole stereo render() multiview, the effects' full-screen passes too (SOTC_VR_MV_FX, default on)
+        bool fx = false;         // the whole stereo render() multiview, the effects' full-screen passes too (SOTC_VR_MV_FX=1; off by default: it measured slower on Turnip)
         GLuint bound2D[8] = {};  // what bindTexture last put on each unit
         uint64_t arrayMisses = 0;
         std::unordered_map<GLuint, GLuint> arrayOf, twinOf; // a layer's view: its array; the other layer's view
@@ -4424,9 +4424,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             std::swap(mainProgram, vrMvMain);
             std::swap(skinProgram, vrMvSkin);
             boundProgram = boundFbo = ~0u;
-            // SOTC_VR_MV_FLUSH=1: each world pass handed to the GPU as soon as it's recorded (the GPU starts on the
+            // Each world pass (SOTC_VR_MV_FLUSH=0: not) handed to the GPU as soon as it's recorded (the GPU starts on the
             // frame while the driver records the rest).
-            static const bool flush = std::getenv("SOTC_VR_MV_FLUSH") && std::atoi(std::getenv("SOTC_VR_MV_FLUSH")) != 0;
+            static const bool flush = !std::getenv("SOTC_VR_MV_FLUSH") || std::atoi(std::getenv("SOTC_VR_MV_FLUSH")) != 0;
             if (flush)
                 glFlush();
             static const bool check = std::getenv("SOTC_VR_MV_CHECK") != nullptr;
@@ -4576,7 +4576,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             std::memcpy(vr.G, G0, sizeof(vr.G));
             vr.in = in;
             vrmv::alloc = true;
-            static const bool fxWanted = !std::getenv("SOTC_VR_MV_FX") || std::atoi(std::getenv("SOTC_VR_MV_FX")) != 0;
+            static const bool fxWanted = std::getenv("SOTC_VR_MV_FX") && std::atoi(std::getenv("SOTC_VR_MV_FX")) != 0;
             if (fxWanted && vrMvQuad)
             {
                 // Everything multiview: the world programs and the full-screen one in for the whole render().
