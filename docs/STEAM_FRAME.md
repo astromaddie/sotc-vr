@@ -248,3 +248,9 @@ installed.
 Fourth pass (2026-11-29): bindless textures and merging the far landscape's draws were measured and wouldn't buy
 enough without changing pixels or draw order (docs/VR_ARCHITECTURE.md). Two runs of builds with the eyes drawn
 ahead and the draw data aborted on a heap corruption, cause not found yet. Round 1 stays installed.
+
+Heap corruption found (2026-11-29): the eye loop trimmed the game thread's recording (`trimRecording`) at its pick-up
+while the game thread and the hook worker were writing into it. It's been in the VR path since round 1 and only fires
+when a trim is due, which on the route lands at 105 to 110 s. The trim now runs at the hand-over on the game thread.
+`SOTC_TRIM_STRESS=1` (a trim at every hand-over, test only) crashed the old build at 85 s and ran clean for 305 s on
+the fixed one; five 300 s runs of the route with the defaults didn't crash (docs/VR_ARCHITECTURE.md).

@@ -602,10 +602,32 @@ Not shipped: the ride doesn't hold the ceiling at 2 000 draws.
   crashed at 110 s (below). Ride eye dumps of the default: `rAB8-ride-sheet.png` and the `rAB8-ride-eye*` pictures in
   the round's scratch (the steps, the opening to the field, the run across the field to Agro).
 - Two runs ended in a heap corruption abort: rT12 (multi-draws on) at 255 s, "double free or corruption", and rT15
-  (the default) at 110 s, "corrupted size vs. prev_size", found in the hook worker's upload queue. Both builds have
-  the eyes drawn ahead and the draw data; none of the about 20 runs before them crashed, and rT10, rT11, rT13, rT14
-  with the same changes didn't. I haven't found the cause. It needs bisecting (`SOTC_VR_AHEAD=0`,
-  `SOTC_VR_DRAW_DATA=0`) and an address-sanitized host run before these two defaults can be trusted.
+  (the default) at 110 s, "corrupted size vs. prev_size", in the hook worker's upload queue (rT15) and a free on the
+  render thread (rT12). Neither was the culprit. The eye loop's pick-up (`vrPickUp`) called `trimRecording`, which
+  gives back the room a bigger frame left in the recording: it reallocates `m_rec`'s arenas and swaps its draw list
+  for an empty one. In VR that ran on the render thread while the game thread and the hook worker were recording into
+  `m_rec` (the flat path trims on the game thread at the hand-over, where the recording is empty). It's been there
+  since round 1; it only fires when a trim is due, once or twice a run, and on the route that lands at 105 to 110 s.
+
+  Evidence, with a `[gl-trim]` count of the trims and what the recording held at each:
+
+  | Run | Build | Trims | Recording in use at the trim | Result |
+  | --- | --- | --- | --- | --- |
+  | rN1 | old, defaults | 1, at about 107 s | 306 draws, 3 830 vertices | 315 s, no crash that time |
+  | rS1 | old, `SOTC_TRIM_STRESS=1` (a trim every hand-over) | 3 logged | 721, 816, 1 987 draws | "double free or corruption (out)" at 85 s, render thread in `applyUploadList` |
+  | rS2 | fixed, the same stress | 6 600 | 0 | 305 s, no crash |
+  | rF1 to rF5 | fixed, defaults | 1 to 3 each | 0 | 302 to 305 s each, no crash |
+
+  The fix: `endFrameVr` trims on the game thread under the lock, right after the swap, on the empty recording, with
+  the handed-over frame's sizes (`trimRecording` takes them now; the flat path passes the render thread's as before).
+  `SOTC_TRIM_STRESS=1` stays as a test switch. No sanitizer run: the stereo path needs an OpenXR session and the host
+  build hasn't one, and the stress run reproduced it on the Frame in 85 s instead.
+
+  The fixed build, same route, scripted head, 1024 eyes: rF1 to rF5 62.5 / 58.5 / 59.4 / 46.4 / 60.0 to 68.5 eye
+  frames a second (rT14 before: 58.9 to 68.5; the low window is the most-draws stretch of the ride, as rT13's 54),
+  steadiness still 0.024 to 0.026 / 0.032 to 0.037 / 0.10, turning 0.029 to 0.031 / 0.067 to 0.070 / 0.41 to 0.46.
+  A/B rAB9: 0 of 1 048 576 pixels differ in either eye at all 9 dump frames (game frames 7 253 to 16 196), two-pass
+  against two-pass 0, no GL error in 112 000 multiview passes.
 
 ## Known limits
 
