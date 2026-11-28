@@ -4572,7 +4572,7 @@ namespace sotc_native
             ++g.applies;
             float bars;
             std::memcpy(&bars, g_ram + 0x01465A68u, 4);
-            float q[4], t[2];
+            float q[4], t[4]; // tangents left, right, up, down
             if (bars > 0.0f || !native_vr::cullView(q, t))
                 return;
             native_vr::FrameCamera fc;
@@ -4598,8 +4598,12 @@ namespace sotc_native
                     B[c * 4 + r] = in.sign[r] * Bc[r * 3 + c] * in.sign[c];
             B[15] = 1.0;
             double D[16] = {};
-            D[0] = std::min(1.0, 1.0 / (t[0] * std::fabs(in.fx)));
-            D[5] = std::min(1.0, 1.0 / (t[1] * std::fabs(in.fy)));
+            // The eyes' own asymmetric reach: clip x' = (2 x / d - (tR - tL)) / (tL + tR) in the head's frame, the
+            // game's clip x being |fx| x / d (centred, cx 0): x' = a / |fx| x_clip + b w, b = (tL - tR) / (tL + tR).
+            D[0] = 2.0 / ((t[0] + t[1]) * std::fabs(in.fx));
+            D[12] = (t[0] - t[1]) / (t[0] + t[1]);
+            D[5] = 2.0 / ((t[2] + t[3]) * std::fabs(in.fy));
+            D[13] = (t[3] - t[2]) / (t[2] + t[3]);
             D[10] = D[15] = 1.0;
             double P[16], Pi[16], Wm[16], Wi[16], tmp[16];
             toD(g.saved[kF1E0], P);
@@ -4663,8 +4667,9 @@ namespace sotc_native
             if (logged < 2)
             {
                 ++logged;
-                std::fprintf(stderr, "[vr-cull] the game culls for the head: half angles %.1f x %.1f deg (game %.1f x %.1f), widening %.3f x %.3f\n",
+                std::fprintf(stderr, "[vr-cull] the game culls for the head: left %.1f right %.1f up %.1f down %.1f deg (game %.1f x %.1f), widening %.3f x %.3f\n",
                              std::atan(t[0]) * 180.0 / 3.14159265358979, std::atan(t[1]) * 180.0 / 3.14159265358979,
+                             std::atan(t[2]) * 180.0 / 3.14159265358979, std::atan(t[3]) * 180.0 / 3.14159265358979,
                              std::atan(1.0 / std::fabs(in.fx)) * 180.0 / 3.14159265358979, std::atan(1.0 / std::fabs(in.fy)) * 180.0 / 3.14159265358979, D[0], D[5]);
             }
         }

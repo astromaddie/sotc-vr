@@ -234,11 +234,11 @@ namespace native_vr
     {
         std::mutex g_cullMutex;
         float g_cullQuat[4] = {0, 0, 0, 1};
-        float g_cullTan[2] = {0, 0};
+        float g_cullTan[4] = {0, 0, 0, 0};
         bool g_cullValid = false;
         std::atomic<uint64_t> g_gameFrames{0}, g_gameWide{0}, g_gameCpuUs{0};
     }
-    bool cullView(float quat[4], float tanHalf[2])
+    bool cullView(float quat[4], float tanSide[4])
     {
         const Settings &s = settings();
         if (!s.cullHead || s.eyeMode != EyeMode::Gameplay)
@@ -259,7 +259,8 @@ namespace native_vr
         if (!g_cullValid)
             return false;
         std::memcpy(quat, g_cullQuat, sizeof(g_cullQuat));
-        tanHalf[0] = g_cullTan[0], tanHalf[1] = g_cullTan[1];
+        for (int i = 0; i < 4; ++i)
+            tanSide[i] = g_cullTan[i];
         return true;
     }
     void noteGameFrame(double cpuMs, bool wide)
@@ -1547,19 +1548,22 @@ namespace native_vr
         }
         if (located)
         {
-            // The culling view for the game thread: the widest the two eyes reach either way, horizontally and
-            // vertically, plus the margin, kept short of 90 degrees.
-            float h = 0, v = 0;
+            // The culling view for the game thread: on each side (left, right, up, down) the furthest either eye
+            // reaches, plus the margin, kept short of 90 degrees. (The eyes' own fov: the left eye reaches further
+            // left than right, the Frame's look further down than up.)
+            float side[4] = {0, 0, 0, 0};
             for (int e = 0; e < 2; ++e)
             {
-                h = std::max({h, std::fabs(f.eye[e].fov[0]), std::fabs(f.eye[e].fov[1])});
-                v = std::max({v, std::fabs(f.eye[e].fov[2]), std::fabs(f.eye[e].fov[3])});
+                side[0] = std::max(side[0], -f.eye[e].fov[0]);
+                side[1] = std::max(side[1], f.eye[e].fov[1]);
+                side[2] = std::max(side[2], f.eye[e].fov[2]);
+                side[3] = std::max(side[3], -f.eye[e].fov[3]);
             }
             const float m = s.cullMarginDeg * static_cast<float>(kPi / 180.0), cap = static_cast<float>(84.0 * kPi / 180.0);
             std::lock_guard<std::mutex> lock(g_cullMutex);
             std::memcpy(g_cullQuat, f.head.quat, sizeof(g_cullQuat));
-            g_cullTan[0] = std::tan(std::min(h + m, cap));
-            g_cullTan[1] = std::tan(std::min(v + m, cap));
+            for (int i = 0; i < 4; ++i)
+                g_cullTan[i] = std::tan(std::clamp(side[i] + m, 0.05f, cap));
             g_cullValid = true;
         }
         // head_translation: the head centre's movement scaled, the eye offsets kept.

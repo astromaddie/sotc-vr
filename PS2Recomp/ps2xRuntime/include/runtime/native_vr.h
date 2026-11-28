@@ -30,9 +30,9 @@ namespace native_vr
         float wideInv[16] = {};  // their clip back to the game camera's (see noteFrameCamera)
     };
     // The game's view for culling and level of detail (game thread, once a game frame): the newest head orientation
-    // (play space) and the tangents of the half angles the culling camera must cover (the eyes' widest fov plus the
-    // cull margin, horizontal and vertical). False: no head yet, or not wanted (cull=game, the identity gate).
-    bool cullView(float quat[4], float tanHalf[2]);
+    // (play space) and the tangents of the angles the culling camera must cover left, right, up and down (the two eyes'
+    // own fov on each side plus the cull margin). False: no head yet, or not wanted (cull=game, the identity gate).
+    bool cullView(float quat[4], float tanSide[4]);
     // The game thread's CPU over its last frame and whether that frame used the wide camera ([vr-perf]).
     void noteGameFrame(double cpuMs, bool wide);
     FrameCamera takeFrameCamera(); // the GL backend's endFrame: what was noted for the frame it hands over
