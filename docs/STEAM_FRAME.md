@@ -217,3 +217,11 @@ ssh frame /opt/steamvr/bin/linuxarm64/vrcmd --set-settings-float steam.app.<appi
   `SOTC_VR_FORCE_RENDER=1` and the other test keys (VR_ARCHITECTURE.md, Settings and diagnostics). A test run quits by
   itself if the session goes visible or focused.
 - `tools/steam_frame/vr_steady.py steady.txt` makes the steadiness table from a run's `SOTC_VR_STEADY` file.
+## VR round 2 (2026-11-28)
+
+The game culls for where the head looks (docs/VR_ARCHITECTURE.md, Culling): no more holes when you turn, but at 1024
+eyes the eye loop runs 27 to 55 frames a second in forced runs (GPU span 9.6 to 19.4 ms, the draws two to three times
+round 1's), so `SotCFrameVR` stays on round 1's build. `SOTC_VR_CULL=game` in diag.env gives round 1's culling.
+
+Test builds go under the user's title only inside one booking, with the shipped package put back and hash-checked before
+the release (scratch `vrun.sh`); `SOTC_VR_CULL_AB=1` with a diag list gets before and after dumps in one run.

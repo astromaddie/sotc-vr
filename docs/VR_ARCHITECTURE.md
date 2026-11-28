@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-28, round 1. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-28, rounds 1 and 2. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -86,20 +86,75 @@ recentred play space. The draw's eye clip is `G * CM`, made on the CPU per draw 
 | Other 2D (HUD gauges, subtitles, menus, windows) | flat overlays | the HUD plane, below |
 | Every draw while the cinema bars are up, or a frame with no 3D at all | cutscenes, logos, title, loading | the cinema, below |
 
-## Culling
+## Culling (round 2, 2026-11-28)
 
-The game culls models to its own frustum before they ever reach the renderer (the clip test at camera context
-+0x5E0, modelDisp's walk and the lane's out-of-view test), and its camera is narrow: 50.6 by 41.2 degrees from the
-frame's intrinsics (`[vr] game camera: fx 2.1124 fy 2.6556`). The eyes see about 110 degrees, so a replay can't draw
-what the game never sent. The eye dumps from a fixed head at several yaws (run ra, at the shrine):
+The game culls to its own camera, 50.6 by 41.2 degrees, while the eyes see about 110 and the head turns anywhere.
+Round 1's dumps had walls ending in mid-air and floors gone from about 45 degrees of head turn. Every cull and level of
+detail choice the display makes reads the camera context (`*(0x122A8F0 + 4 * *0x118FE4C)`), which
+`update_camera_context` builds each frame from the camera object (called from `doit_cameraman_manager`, then
+`gluUpdateCameraContext` points the gl block at it). What reads what:
 
-- yaw 0: the whole picture is there, the edges included (the shrine's big pieces are a few large models).
-- yaw 45: the floor to the left is gone (white sky through it) and walls end in mid-air.
-- yaw 90 and 180: large terrain pieces are there, smaller ones and parts of pillars aren't.
+| Decision | Where | Reads |
+| --- | --- | --- |
+| Model sphere test (modelClipSolid, modelClipSkin through modelClipPoint, the walk's clip83 / d1w copies) | decomp_walk.cpp, decomp_modelclip.cpp | +0x5A0 (clip), +0x1E0's x row for the radius margin |
+| Model root box test, far cull | the walk (clipByMinMaxCube inline), the LOD record's +0x30 | +0x5A0 x model; the eye distance |
+| Part culling (modelDisp's tree, the lane) | sotc_native.cpp modelDispState / mdslane | +0x5A0 x model |
+| LOD level | modelClipSolid's modes | the 3D or ground distance, or the view depth keys from +0x1A0 |
+| Particle systems (clipBySphere, ClipPoint, clip_particle_geodisp) | recompiled / worker | +0x5A0, +0x1E0 |
+| Off-screen particle systems put off (ptcl79, a port optimisation) | decomp_hot47e.cpp | +0x5A0's planes |
+| Immediate primitives (glVertex's kick, the haze strips) | decomp_walk.cpp | +0x5E0 (scissor x view), +0x660 |
+| Effects (dischargeMain, fallenLeafMain: clipByMinMaxCube) | recompiled | +0x5A0 |
+| Sky, far scenery, shadow volumes | VU1 packets | +0x40, +0x4A0 / +0x4E0 / +0x520 |
+| Character update rate off screen (ViewIntervalClip), AI frame sampling (AI_OptFloatFrameSample) | game logic | GetScreenRadius: +0x1A0 and +0xC0 |
+| AI view tests (AI_CheckViewInCameraClipVolume) | game logic | the camera object's WVC matrix, not the context |
+| Hiding Wander or Agro when the camera clips into them (+0xCC0 `nico_hyde*ByNearClip`) | the walk's visibility change | the clip results above |
 
-So the view holds to about 30 degrees of head turn either way and shows holes from about 45. Widening the game's
-cull frustum (the +0x5E0 clip test, scaled out in VR before the display walk reads it) is the next round's job; the
-draws themselves need nothing more, since each is taken to the eye from its own camera.
+What I chose: a widened forward frustum that follows the head, not an omnidirectional cull. Right after the camera
+manager builds the context (`decomp_hot47e`'s camera native calls `sotc_native::vrAfterCamera`), the VR title turns
+the context's display projections to where the head looks now and widens them to the eyes' widest fov plus a margin
+(`cull_margin`, 15 degrees by default, capped at 84): every projection-like matrix M (+0x40, +0x100, +0x220, +0x260,
++0x2A0, +0x360, +0x420, +0x5A0, +0x5E0) becomes `Wm x M` with `Wm = D x P x B x P^-1` (P the game's projection
++0x1E0, B the head's turn from the levelled game camera, D the widening in clip x and y), the screen products
+(+0x4A0, +0x4E0, +0x520, +0x560, +0x660) are made again from them, and +0x1E0 itself gets `D x P` (it's only read for
+a sphere's margin and by the solar flare, and a turned one would shrink the margin by the turn's cosine). The view
+(+0x1A0), the eye (+0x140), the lens factor (+0xC), +0x80 and +0xC0 stay the game's, so ViewIntervalClip,
+AI_OptFloatFrameSample, the camera finalizer and the AI's own view tests see exactly the camera they saw before. Game
+logic is unchanged; the near-clip hide still comes from the same tests along the head's axis.
+
+- Every reader follows at once, recompiled, lifted, typed or native, since it's the guest data that changed.
+- The frame's draws carry the wide camera's clip. `noteFrameCamera` gets the game's own clip and `Wm^-1`; the eye
+  path's inverse becomes `inv x Q` (Q the x, y, w block of `Wm^-1`; its z column is 0 for a perspective camera), so
+  the eye maths and the steadiness reference are as in round 1.
+- Depth keys and LOD by view depth use the head's view (`B x view`, `vrHeadView`) in the walk and modelClipPoint
+  natives, so what's behind the game camera isn't all at the finest level with negative sort keys.
+- cameraBlur and depthOfField run with the game's matrices swapped back for their call; the bloom and DoF depth
+  conversions read the game's +0x4A0 (`vrGameMatrix`). Without the swap the radial blur read a look-at point off the
+  picture and smeared the whole view when the head was turned.
+- Not while the cinema bars are up, in the identity gate, or with `SOTC_VR_CULL=game`. A frame made wide whose bars
+  came up later in the same frame stays in the eyes instead of going on the cinema screen.
+- The head the game culls for is the one the eye loop last located; the margin covers the head moving while that
+  frame is shown (15 degrees is about 300 degrees a second over 50 ms).
+
+Evidence (forced runs, fixed head, the stage 1 route). Run rA went through the turns 0, 45, 90, 135, 180, 0 down 55
+and 0 up 50, 4 s each, once with the game's culling and once with the head's, in turn, at the shrine and in the open
+field (`SOTC_VR_CULL_AB`, a dump 3 s into each turn). I looked at all of them:
+
+- Game's culling at the shrine (game frames 6 515 to 7 675): yaw 45 the floor to the left is white sky, yaw 90 only a
+  wedge of wall, yaw 135 and 180 nearly all white, looking up the tops of the pillars cut off.
+- Head's culling at the shrine (8 041 to 8 846): floor and walls complete at every turn, behind included; looking up and
+  down complete. Run rB's dump at yaw 40 (game frame 7 659) is the same spot as round 1's yaw 45 hole, now whole.
+- Open field: the game's culling lost terrain pieces and the shrine's walls at 90 and 135; the head's had the full
+  landscape at every turn.
+
+World draws a game frame (from the dumps; the game's view against the head's at the same places):
+
+| Place | Game's culling | Head's culling |
+| --- | --- | --- |
+| Shrine, turns 0 to 180 | 438 to 461 | 950 to 1 821 |
+| Field, riding | 277 to 1 299 | 623 to 2 305 |
+
+Game thread CPU a frame (the `[vr-perf]` game field, run rB): 2.1 to 2.4 ms with the game's culling, 3.2 to 4.0 ms
+with the head's. Its cost is on the GPU: see Measured.
 ## The headset
 
 - Binding: `XR_KHR_opengl_enable` with the GLX binding, from the render thread's current context (glXGetCurrentDisplay,
@@ -174,6 +229,10 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_DUMP_EVERY`, `SOTC_VR_DUMP_DIR` | off | both eye images and the HUD as PPMs every n eye frames |
 | `SOTC_VR_STEADY` | off | the steadiness measure, a line per displayed frame |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
+| `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
+| `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
+| `SOTC_VR_DIAG_YAW_LIST` | | turns as `yaw[/pitch],...:seconds` |
+| `SOTC_VR_DUMP_TURNS` | off | the eye pictures once per turn of the diag list, 3 s into it |
 
 A test run (forced render, a synthetic head, an input script or a run length) stops itself if the session goes visible
 or focused, and logs `[vr] SAFETY` three times. `[vr-perf]` every 10 s: eye frames a second, missed display frames,
@@ -245,15 +304,53 @@ matrix, not the eye path's intrinsics). "Repeated" is a display frame where no n
 - The HUD plane: the dumps' HUD pictures were empty in the ride (the game hides its gauges there); one at the shrine
   had a little content. Its alpha and placing are unchecked on a gauge.
 - The controllers, the focus pause and recentring on a real head: all need the headset on.
+
+## Measured, round 2 (2026-11-28, forced render in standby, 1024 eyes)
+
+Same route and setup as round 1, the scripted head (still, smooth turns, sharp turns), the head's culling at the
+default 15 degree margin (half angles 73.9 x 75.0 degrees against the game's 25.3 x 20.6). Two runs read the same.
+
+| Culling | Eye frames a second (stand-in max about 68.5) | GPU span per frame | Eye loop CPU | World draws a game frame | Game thread CPU a frame |
+| --- | --- | --- | --- | --- | --- |
+| game's (round 1, run rb) | 57.1 to 68.4 | 6.8 to 9.5 ms | 0.9 to 1.6 ms | 350 to 1 000 | 2.1 to 2.4 ms |
+| head's, margin 15 (runs rB, rB2) | 27.1 to 55.1 | 9.6 to 19.4 ms | 1.7 to 4.2 ms | 900 to 2 240 | 3.0 to 4.0 ms |
+
+The eye pictures now cost what the draws cost: the span grows with the draw count (about 8 ms a frame per 1 000
+draws, both eyes). The heaviest windows are riding in the open field (2 200 draws, 19 ms). That fails 72 Hz at 1024
+eyes; I didn't install it. Where the time goes per pass (a Turnip trace) and an invisible saving that would win this
+back are still to do: the eye loop replays every draw twice, so draw count is the lever (a narrower margin, the eyes'
+own asymmetric fov instead of the widest half angle both ways, a distance limit on small objects outside the game's
+own view), and those change what pops in at the edge of a fast turn. Foveation (below) wouldn't touch a draw-bound
+frame.
+
+Steadiness with the head's culling (run rB, the scripted head):
+
+| Head | Eye frames | Error mean / 95th / max (deg) |
+| --- | --- | --- |
+| still | 4204 | 0.024 / 0.033 / 0.093 |
+| turning | 3567 | 0.032 / 0.077 / 0.448 |
+| fast | 429 | 0.024 / 0.033 / 0.083 |
+
+Still and fast are round 1's floor. Turning reads a little higher (round 1: 0.029 / 0.058 / 0.180); the eye loop ran
+at about 47 frames a second here, not 68, and the repeated frames (97 of them) carry most of it (0.066 mean). Nothing
+follows head speed.
+
+Foveation: eye-tracked foveation on the Frame is a Vulkan fragment density map. This renderer is GL 3.3 on Zink;
+The Frame's Vulkan driver has it (`VK_EXT_fragment_density_map`, `VK_VALVE_fragment_density_map_layered`,
+`VK_QCOM_fragment_density_map_offset`, `VK_KHR_fragment_shading_rate` in vulkaninfo), but the GL side doesn't pass it
+on: eglinfo on the Frame lists no shading rate, density map or foveation GL extension. So it isn't reachable from this
+renderer without a Vulkan renderer or new Zink work. And it would buy little here: the eye time is set by the draw count, not by pixels.
+
 ## Known limits
 
-- Culling: holes from about 45 degrees of head turn (Culling, above).
+- Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz.
 - Billboards (particles, the light shafts) face the game camera, not each eye.
+- Reflections and the characters' off-screen update rate (ViewIntervalClip) still follow the game camera: game logic.
 - The motion trail is off in VR, and the screen blur (impact zooms) runs in each eye as on the flat screen.
 - The game's own camera moves the world: riding and the camera's follow swing are game camera motion the wearer sees
   as it is. Comfort with that is for the wear test.
 - No VR settings page; every setting is an environment variable.
-- No rumble on the controllers yet (only the recentre buzz).
+- The game's rumble goes to both controllers (scePadSetActDirect), unchecked on a real head: forced runs never buzz.
 - The `[vr-perf]` line's last field (`thread cpu`) is always 0; read the eye loop's `cpu`.
 - `celosia` exits when the session ends (SteamVR quits the app), rather than going back to a flat window.
 ## Feature evidence
@@ -268,3 +365,5 @@ matrix, not the eye path's intrinsics). "Repeated" is a display frame where no n
 | Cinema screen with fades | vr1 | switches at the cutscenes' bars, screen dumps (ra) | |
 | Controllers as the pad, recentre on View | vr1 | bindings accepted, actions attached | |
 | Focus pause | vr1 | not exercised (forced runs never hold) | |
+| The game culls for the head | vr2 | dumps at 0 to 180 degrees and up / down at the shrine and in the field, game's and head's culling in turn (rA, rB) | |
+| Rumble on the controllers | vr2 | built; forced runs never buzz | |
