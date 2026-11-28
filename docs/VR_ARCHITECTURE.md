@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-28, rounds 1 and 2. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-28, rounds 1 to 3. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -37,7 +37,10 @@ with that frame's predicted head pose. The game's frames only change what's draw
   frame before is still pending (the eye loop takes one at every display frame, so that's less than one period), never
   for a picture. The eviction of meshes and textures nobody drew for a long time (every 256 frames) waits for the eye
   loop to be between passes, since it walks the render thread's maps.
-- Per eye, the whole picture pipeline runs again (`Renderer::vrRender`): the world passes, the shadow volumes, the
+- Both eyes in one go (round 3, `Renderer::vrRenderStereo`, below): every recorded draw goes through the driver
+  once for both eyes; the effects still run per eye. `SOTC_VR_STEREO=twopass` gives round 2's way, described next.
+- Two-pass (rounds 1 and 2, and the HUD and the cinema now): per eye, the whole picture pipeline runs again
+  (`Renderer::vrRender`): the world passes, the shadow volumes, the
   background and sky image, reflections, water refraction, the bloom chain, the glow, depth of field and the screen
   blur. Each eye has its own set of every picture-sized target and every bit of history that goes from one frame to the
   next (`VrSlot`, swapped in for its pass): the bloom's temporal history and the background's alternating copy are
@@ -233,6 +236,11 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
 | `SOTC_VR_DIAG_YAW_LIST` | | turns as `yaw[/pitch],...:seconds` |
 | `SOTC_VR_DUMP_TURNS` | off | the eye pictures once per turn of the diag list, 3 s into it |
+| `SOTC_VR_STEREO` | multiview | `twopass`: each eye its own render() (round 2) |
+| `SOTC_VR_MV_FX` | 0 | 1: the effects' full-screen passes multiview too (measured slower) |
+| `SOTC_VR_MV_FLUSH` | 1 | 0: no flush after each world pass |
+| `SOTC_VR_STEREO_AB` | off | every gameplay frame drawn multiview, two-pass and two-pass again; pixel diffs and dumps at the dump frames |
+| `SOTC_VR_MV_CHECK` | off | glGetError after every multiview pass, counts every 2000 |
 
 A test run (forced render, a synthetic head, an input script or a run length) stops itself if the session goes visible
 or focused, and logs `[vr] SAFETY` three times. `[vr-perf]` every 10 s: eye frames a second, missed display frames,
@@ -374,9 +382,95 @@ The Frame's Vulkan driver has it (`VK_EXT_fragment_density_map`, `VK_VALVE_fragm
 on: eglinfo on the Frame lists no shading rate, density map or foveation GL extension. So it isn't reachable from this
 renderer without a Vulkan renderer or new Zink work. And it would buy little here: the eye time is set by the draw count, not by pixels.
 
+## Single-pass stereo (round 3, 2026-11-28)
+
+Zink on the Frame has `GL_OVR_multiview`, `GL_OVR_multiview2` and `GL_ARB_texture_view` (the run log's `[vr-mv]` line;
+the context reports GL 4.3 core). How the eye picture is made now:
+
+- The stereo slot (`vrSlots[6]`) holds every eye-sized target as a two-layer array (`glTexStorage3D`), with a 2D view
+  of each layer (`glTextureView`), a framebuffer on each view and a multiview one on both
+  (`glFramebufferTextureMultiviewOVR`). Depth and stencil the same way. A `Target` carries both layers
+  (`texture` / `fbo` / `depth` the eye in use, `tex2` / `fbo2` / `depth2` the other, `mvFbo`); `vrEye(e)` turns
+  every target and the pictures render() keeps by name to eye e's layer.
+- The world passes (mirror, background, the picture's scenes between effects, the glow layer) draw each recorded draw
+  once into both layers: multiview copies of the 11 world programs (`vrBuildMv`) take both eyes' `uClip` and pick
+  theirs by `gl_ViewID_OVR`, and read the eye pictures they sample (background, mirror, refraction) as arrays at the
+  view's layer. The planning, the arena upload and the per-draw state work happen once a frame, not once per eye.
+- The effects (bloom chain, fog, depth of field, the shadows' mask and darkening, glow, refraction copies, screen
+  blur) run per eye on the layer views (`vrBoth`): eye 0, then eye 1 from the same state, render()'s own flags and
+  picture names put back between them. Multiview effects are built too (`SOTC_VR_MV_FX=1`: a multiview copy of the
+  full-screen program reading arrays, one pass for both eyes) but read slower, below.
+- Each world pass is flushed as soon as it's recorded, so the GPU starts on the frame while Zink records the rest.
+- In VR the shadows' darkening, the glow composite and the screen blur draw on the picture's colour alone
+  (`colorPlain`): those passes test neither depth nor stencil, so they no longer load and store the eye's depth.
+- What stayed per eye: the effects, the copy into each swapchain image, the HUD plane drawn into each eye. The HUD's
+  two pictures and the cinema are once per game frame and stay two-pass.
+
+Double-wide (both eyes side by side in one 2048 x 1024 image) would give the same thing as the multiview effects: one
+full-screen pass covering both eyes, the same bytes through GMEM. Measured here as multiview, that didn't pay, and
+double-wide would also need every blur, bloom tap and the screen blur's rotation clamped to its half and the fixed
+256 / 128 / 64 bloom and mirror targets doubled. Layers keep each eye's sampling exactly as on the flat screen, so I
+kept layered multiview.
+
+### The pictures (A/B in the same frames)
+
+`SOTC_VR_STEREO_AB=1` draws every gameplay frame three ways: multiview, two-pass, and two-pass again into its own
+slots (the run-to-run floor), and compares them at the dump frames. Runs rAB (world multiview, effects per eye) and
+rAB2 (effects multiview too), the stage 1 route, the scripted head, 1024 eyes:
+
+| Run | Dump frames (both eyes) | Pixels differing, multiview vs two-pass | Two-pass vs two-pass | Draw calls |
+| --- | --- | --- | --- | --- |
+| rAB | 7: the shrine turning, Wander at the altar | 0 of 1 048 576 in every one | 0 | multiview exactly half (838 / 1 676 to 2 998 / 5 996) |
+| rAB2 | 8: the same, and Wander running to Agro in the bright | 0 of 1 048 576 in every one | 0 | half (839 / 1 678 to 3 627 / 7 254) |
+
+`SOTC_VR_MV_CHECK`: no GL error after any multiview pass in either run (28 000 passes in rAB), so no draw was dropped. I looked at the
+dumps and 1:1 crops of the far pillars and the carved wall outside the shrine, multiview and two-pass side by side: the
+same pixels. The `array misses` the check counts are bindings to units 1-4 of something that isn't an eye picture;
+nothing samples them (the pictures are identical).
+
+### Timing (forced render in standby, 1024 eyes, head culling at 15 degrees with the eyes' own fov per side)
+
+Same route and scripted head as round 2. Gameplay windows with the head's camera (10 s `[vr-perf]`), top -H in the
+ride (15 s):
+
+| Run | Stereo | Eye frames a second (stand-in max about 68.5) | GPU span | World draws a game frame | Zink threads (% of a core) | Game thread a frame |
+| --- | --- | --- | --- | --- | --- | --- |
+| rb (round 1) | two-pass, the game's culling | 57.1 to 68.4 | 6.8 to 9.5 ms | 350 to 1 000 | 38, 25 | 2.1 to 2.4 ms |
+| rD (round 2) | two-pass | 31.5 to 51.4 | 10.2 to 16.7 ms | 870 to 1 770 | 58, 38 (rP) | 3.2 to 4.1 ms |
+| rT1 | world multiview, no flush | 37.2 to 59.7 | 6.9 to 11.1 ms | 850 to 1 650 | 40, 25 | 3.2 to 3.9 ms |
+| rT4 | the same again | 36.6 to 50.6 | 9.3 to 11.6 ms | 870 to 1 710 | 42, 27 | 3.3 to 3.9 ms |
+| rT2 | world multiview, flush per pass | 53.4 to 67.9 | 11.1 to 15.2 ms | 870 to 1 670 | 52, 32 | 3.4 to 3.9 ms |
+| rT5 | the same again (the default) | 55.2 to 67.4 | 11.5 to 14.8 ms | 870 to 1 460 | 53, 34 | 3.3 to 3.9 ms |
+| rT3 | effects multiview too, flush | 40.4 to 63.4 | 11.9 to 20.6 ms | 870 to 2 070 | 46, 29 | 3.4 to 3.9 ms |
+
+At the same draw counts rT3 runs 2 to 3 eye frames a second under rT5 (1 140 draws 63 against 64, 1 390 draws 58
+against 57 to 62, and it falls to 40 at 2 070), so the multiview effects stay off. The flush gave the most: without it
+the GPU waited for the whole frame to be recorded. With it the GPU span is the frame (the GPU starts early and ends
+last), so the span now reads as a busy-time upper bound again.
+
+Where the time goes now (run rP3, `MESA_GPU_TRACES`, world multiview, effects per eye, flush): the GPU busy 53 to 56%
+of the wall time at about 60 eye frames a second, about 9 ms a frame; about 28 render passes a frame at 1024 x 1024
+taking 0.24 ms each (6.7 ms: the world's scenes once, the effects' full-size passes twice), about 38 at 256 x 256
+(0.02 ms each), the HUD's 1024 x 896 ones and the 64 / 128 chain small. Round 2's trace had 26 passes at 0.33 to 0.50.
+The Zink recording thread is at 53% of a core (about 8.5 ms a frame at 62), the submit thread 34%.
+
+So single-pass stereo halved the draw calls and took the Zink threads from 58 / 38% down to 40 / 25% at the same
+frame rate, and with the flush the eye loop gained 10 to 20 frames a second over round 2 in the same places. It
+doesn't reach the stand-in's 68.5 in the field ride: 55 to 62 with 1 300 to 1 700 draws. I didn't install it.
+What's left is GPU time in full-size passes (each 0.24 ms, about 20 of the 28 per frame are the effects run per eye)
+and Zink's recording of 1 300 to 2 000 draws (8 ms). Fewer full-size passes in the effect chain (the darkening, the
+bloom add, fog and depth of field each a pass on the picture; they could share one pass where nothing is drawn
+between them), a smaller eye, or fewer draws at the edge of the head cull would close it; each changes the picture or
+what pops in, so they're decisions, not tweaks. 1280 eyes weren't tried: there's no room at 1024.
+
+Steadiness (rT5, the scripted head): still 0.025 / 0.032 / 0.097, turning 0.031 / 0.074 / 0.440, fast 0.025 / 0.031
+/ 0.101 degrees (mean / 95th / max), round 2's level (rB: 0.024 / 0.033 / 0.093, 0.032 / 0.077 / 0.448, 0.024 /
+0.033 / 0.083). The identity gate against the flat picture wasn't run this round.
+
 ## Known limits
 
-- Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz.
+- Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
+  single-pass stereo (round 3) the field ride reads 55 to 62 eye frames a second against the stand-in's 68.5.
 - Billboards (particles, the light shafts) face the game camera, not each eye.
 - Reflections and the characters' off-screen update rate (ViewIntervalClip) still follow the game camera: game logic.
 - The motion trail is off in VR, and the screen blur (impact zooms) runs in each eye as on the flat screen.
@@ -400,3 +494,4 @@ renderer without a Vulkan renderer or new Zink work. And it would buy little her
 | Focus pause | vr1 | not exercised (forced runs never hold) | |
 | The game culls for the head | vr2 | dumps at 0 to 180 degrees and up / down at the shrine and in the field, game's and head's culling in turn (rA, rB) | |
 | Rumble on the controllers | vr2 | built; forced runs never buzz | |
+| Single-pass stereo (multiview world passes) | vr3 | 0 pixels differ from two-pass in 15 dump frames, half the draw calls, no GL errors (rAB, rAB2) | |

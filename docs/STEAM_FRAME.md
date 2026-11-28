@@ -225,3 +225,12 @@ round 1's), so `SotCFrameVR` stays on round 1's build. `SOTC_VR_CULL=game` in di
 
 Test builds go under the user's title only inside one booking, with the shipped package put back and hash-checked before
 the release (scratch `vrun.sh`); `SOTC_VR_CULL_AB=1` with a diag list gets before and after dumps in one run.
+## VR round 3 (2026-11-28)
+
+Both eyes in one pass with `GL_OVR_multiview` (docs/VR_ARCHITECTURE.md, Single-pass stereo): the same pixels as
+two-pass, half the draw calls, and with a flush after each world pass the eye loop reads 55 to 67 frames a second in
+forced runs with the head's culling (round 2: 31 to 51). The field ride still misses the stand-in's 68.5, so
+`SotCFrameVR` stays on round 1's build.
+
+Run scripts now refuse to put a test build under the user's title unless `~/build/sotc-frame/package-shipped` is there
+with the shipped md5, and put that copy back and check its md5 before they release the booking.
