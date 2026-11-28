@@ -1546,6 +1546,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
     {
         bool alloc = false;      // makeTarget makes two-layer targets (the stereo slot is in)
         bool mvPass = false;     // a multiview pass: bindTarget binds mvFbo, bindTexture binds the eye pictures' arrays
+        void (*batchFlush)() = nullptr; // set while the multiview draws are batched (vrBatch): bindTexture / setBlend issue them first
         bool fx = false;         // the whole stereo render() multiview, the effects' full-screen passes too (SOTC_VR_MV_FX=1; off by default: it measured slower on Turnip)
         GLuint bound2D[8] = {};  // what bindTexture last put on each unit
         uint64_t arrayMisses = 0;
@@ -3017,6 +3018,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         {
             if (p == boundProgram)
                 return;
+#if defined(PS2X_VR)
+            vrBatchFlush();
+#endif
             glUseProgram(p);
             boundProgram = p;
             for (int i = 0; i < kMainSlots; ++i)
@@ -3921,6 +3925,10 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // lives there; blending, not glColorMask, which vitaGL did not hold).
         static void setBlend(native_renderer::Blend blend, bool keepAlpha = false)
         {
+#if defined(PS2X_VR)
+            if (vrmv::batchFlush)
+                vrmv::batchFlush();
+#endif
             const GLenum alphaSrc = keepAlpha ? GL_ZERO : GL_ONE, alphaDst = keepAlpha ? GL_ONE : GL_ZERO;
             switch (blend)
             {
@@ -3955,6 +3963,10 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         void bindTarget(const Target &t)
         {
 #if defined(PS2X_VR)
+            if (vrBatchCount && (vrmv::mvPass && t.mvFbo ? t.mvFbo : t.fbo) != boundFbo)
+                vrBatchFlush();
+#endif
+#if defined(PS2X_VR)
             const GLuint fbo = vrmv::mvPass && t.mvFbo ? t.mvFbo : t.fbo; // a multiview pass: both layers
 #else
             const GLuint fbo = t.fbo;
@@ -3973,6 +3985,10 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
 
         static void bindTexture(int unit, GLuint texture)
         {
+#if defined(PS2X_VR)
+            if (vrmv::batchFlush)
+                vrmv::batchFlush();
+#endif
             glActiveTexture(GL_TEXTURE0 + unit);
 #if defined(PS2X_VR)
             if (unit >= 0 && unit < 8)
@@ -4250,10 +4266,94 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 vrRecFence[vrRecRegion] = nullptr;
             }
             vrRecN = 0;
+            vrBatchUsed = vrBatchCount = 0;
         }
         void vrRecFrameEnd()
         {
             vrRecFence[vrRecRegion] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
+        // VR round 3 (vrBatch, SOTC_VR_BATCH, default on): consecutive multiview draws with no GL state change between
+        // them (same program, textures, blend, depth, buffers) issued as one indirect multi-draw, in order; each
+        // command's base instance still names its record. The commands go into a persistently mapped ring like the
+        // draw data's.
+        bool vrBatchOn = false, vrBatchReady = false, vrBatching = false;
+        int vrBatchKind = 0; // 1 arrays, 2 elements
+        GLuint vrBatchEb = 0, vrBatchBuf = 0;
+        uint32_t *vrBatchMap = nullptr;
+        uint32_t vrBatchFirst = 0, vrBatchCount = 0, vrBatchUsed = 0; // in the current region, in commands of 5 words
+        uint64_t vrBatchDraws = 0, vrBatchCalls = 0;
+        void (*vrMultiArrays)(GLenum, const void *, GLsizei, GLsizei) = nullptr;
+        void (*vrMultiElements)(GLenum, GLenum, const void *, GLsizei, GLsizei) = nullptr;
+        static Renderer *&vrBatchSelf()
+        {
+            static Renderer *self = nullptr;
+            return self;
+        }
+        static void vrBatchFlushStatic()
+        {
+            if (Renderer *r = vrBatchSelf())
+                r->vrBatchFlush();
+        }
+        bool vrBatchSetup()
+        {
+            static const bool off = std::getenv("SOTC_VR_BATCH") && std::atoi(std::getenv("SOTC_VR_BATCH")) == 0;
+            auto bufferStorage = reinterpret_cast<void (*)(GLenum, GLsizeiptr, const void *, GLbitfield)>(vrmv::proc("glBufferStorage"));
+            vrMultiArrays = reinterpret_cast<void (*)(GLenum, const void *, GLsizei, GLsizei)>(vrmv::proc("glMultiDrawArraysIndirect"));
+            vrMultiElements = reinterpret_cast<void (*)(GLenum, GLenum, const void *, GLsizei, GLsizei)>(vrmv::proc("glMultiDrawElementsIndirect"));
+            if (off || !bufferStorage || !vrMultiArrays || !vrMultiElements)
+                return false;
+            const GLsizeiptr bytes = static_cast<GLsizeiptr>(3u) * kRecCap * 20u;
+            glGenBuffers(1, &vrBatchBuf);
+            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, vrBatchBuf);
+            bufferStorage(GL_DRAW_INDIRECT_BUFFER, bytes, nullptr, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+            vrBatchMap = static_cast<uint32_t *>(glMapBufferRange(GL_DRAW_INDIRECT_BUFFER, 0, bytes, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT));
+            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+            std::fprintf(stderr, "[vr-batch] indirect multi-draws: %s\n", vrBatchMap ? "on" : "off (no mapping)");
+            return vrBatchMap != nullptr;
+        }
+        void vrBatchAdd(int kind, GLuint eb, GLuint count, GLuint first, GLuint at)
+        {
+            if (vrBatchCount && (kind != vrBatchKind || eb != vrBatchEb))
+                vrBatchFlush();
+            if (vrBatchUsed >= kRecCap)
+            {
+                // (never expected: as many commands as records) the ring's region full: drawn on its own
+                vrBatchFlush();
+                if (kind == 1)
+                    vrDrawArraysBI(GL_TRIANGLES, static_cast<GLint>(first), static_cast<GLsizei>(count), 1, at);
+                else
+                    vrDrawElementsBI(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(static_cast<uintptr_t>(first) * 4u), 1, at);
+                return;
+            }
+            if (!vrBatchCount)
+                vrBatchFirst = vrBatchUsed, vrBatchKind = kind, vrBatchEb = eb;
+            uint32_t *c = vrBatchMap + (static_cast<size_t>(vrRecRegion) * kRecCap + vrBatchUsed) * 5u;
+            if (kind == 1)
+                c[0] = count, c[1] = 1u, c[2] = first, c[3] = at, c[4] = 0u; // count, instances, first, base instance
+            else
+                c[0] = count, c[1] = 1u, c[2] = first, c[3] = 0u, c[4] = at; // count, instances, first index, base vertex, base instance
+            ++vrBatchUsed;
+            ++vrBatchCount;
+            ++vrBatchDraws;
+        }
+        void vrBatchFlush()
+        {
+            if (!vrBatchCount || vrBatching)
+                return;
+            vrBatching = true;
+            const uint32_t n = vrBatchCount;
+            vrBatchCount = 0;
+            const uintptr_t offset = (static_cast<size_t>(vrRecRegion) * kRecCap + vrBatchFirst) * 20u;
+            ::glBindBuffer(GL_DRAW_INDIRECT_BUFFER, vrBatchBuf);
+            if (vrBatchKind == 1)
+                vrMultiArrays(GL_TRIANGLES, reinterpret_cast<const void *>(offset), static_cast<GLsizei>(n), 20);
+            else
+            {
+                ::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vrBatchEb);
+                vrMultiElements(GL_TRIANGLES, GL_UNSIGNED_INT, reinterpret_cast<const void *>(offset), static_cast<GLsizei>(n), 20);
+            }
+            ++vrBatchCalls;
+            vrBatching = false;
         }
         GLuint vrRecPush()
         {
@@ -4797,6 +4897,12 @@ void main()
                 glEnableVertexAttribArray(6);
                 cache.buffer = ~0u;
                 vrRecOn = true;
+                if (vrBatchReady)
+                {
+                    vrBatchOn = true;
+                    vrBatchSelf() = this;
+                    vrmv::batchFlush = &Renderer::vrBatchFlushStatic;
+                }
             }
             std::swap(mainProgram, vrMvMain);
             std::swap(skinProgram, vrMvSkin);
@@ -4824,6 +4930,12 @@ void main()
                 return;
             vrmv::mvPass = false;
             mains = mainsStore[0];
+            if (vrBatchOn)
+            {
+                vrBatchFlush();
+                vrBatchOn = false;
+                vrmv::batchFlush = nullptr;
+            }
             if (vrRecOn)
             {
                 glDisableVertexAttribArray(6);
@@ -4890,6 +5002,7 @@ void main()
             vrMvState = -1;
             MainSlot *m = mainsStore[1];
             vrRecReady = vrRecSetup();
+            vrBatchReady = vrRecReady && vrBatchSetup();
             const std::string vs = vrRecReady ? vrRecVertex(vrMvSource(kMainVertex, true)) : vrMvSource(kMainVertex, true);
             if (vs.find("VIEW4 + 3") == std::string::npos)
             {
@@ -5021,6 +5134,10 @@ void main()
                              static_cast<unsigned long long>(vrRecDraws), static_cast<unsigned long long>(vrRecValues), vrRecValues / static_cast<double>(vrRecDraws),
                              static_cast<unsigned long long>(vrRecOverflow));
                 vrRecDraws = vrRecValues = 0;
+                if (vrBatchCalls)
+                    std::fprintf(stderr, "[vr-batch] %llu draws in %llu driver draw calls (%.2f a call)\n", static_cast<unsigned long long>(vrBatchDraws),
+                                 static_cast<unsigned long long>(vrBatchCalls), vrBatchDraws / static_cast<double>(vrBatchCalls));
+                vrBatchDraws = vrBatchCalls = 0;
             }
             vrmv::alloc = true;
             static const bool fxWanted = std::getenv("SOTC_VR_MV_FX") && std::atoi(std::getenv("SOTC_VR_MV_FX")) != 0;
@@ -5159,12 +5276,23 @@ void main()
                 drawArrays(firstVertex, static_cast<GLsizei>(count));
                 return;
             }
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer);
+#if defined(PS2X_VR)
+            if (vrBatchOn && vrBatchCount && (vrBatchKind != 2 || vrBatchEb != (mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer)))
+                vrBatchFlush(); // (the batched draws read the element buffer bound now)
+            if (!vrBatchOn || vrBatchCount == 0)
+#endif
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer);
             const uintptr_t first = mesh.dynamic ? mesh.firstIndex : 0u;
 #if defined(PS2X_VR)
             if (vrRecOn)
             {
+                const GLuint eb = mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer;
                 const GLuint at = vrRecPush();
+                if (vrBatchOn)
+                {
+                    vrBatchAdd(2, eb, static_cast<GLuint>(count), static_cast<GLuint>(first), at);
+                    return;
+                }
                 vrDrawElementsBI(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(first * sizeof(uint32_t)), 1, at);
                 return;
             }
@@ -5177,6 +5305,11 @@ void main()
             if (vrRecOn)
             {
                 const GLuint at = vrRecPush();
+                if (vrBatchOn)
+                {
+                    vrBatchAdd(1, 0, static_cast<GLuint>(count), static_cast<GLuint>(first), at);
+                    return;
+                }
                 vrDrawArraysBI(GL_TRIANGLES, first, count, 1, at);
                 return;
             }
@@ -7365,6 +7498,34 @@ void main()
         // glow composite after it) left for the picture's next scene, which
         // runs it before its draws (see maskFuse below).
         std::function<void()> pendingResolve;
+#if defined(PS2X_VR)
+        // VR round 3 (vrBatch): inside the world passes, any GL state change first issues the draws batched so far.
+#define glActiveTexture(...) (vrBatchFlush(), ::glActiveTexture(__VA_ARGS__))
+#define glBindBuffer(...) (vrBatchFlush(), ::glBindBuffer(__VA_ARGS__))
+#define glBlendEquation(...) (vrBatchFlush(), ::glBlendEquation(__VA_ARGS__))
+#define glBlendFunc(...) (vrBatchFlush(), ::glBlendFunc(__VA_ARGS__))
+#define glClear(...) (vrBatchFlush(), ::glClear(__VA_ARGS__))
+#define glClearColor(...) (vrBatchFlush(), ::glClearColor(__VA_ARGS__))
+#define glClearDepth(...) (vrBatchFlush(), ::glClearDepth(__VA_ARGS__))
+#define glClearStencil(...) (vrBatchFlush(), ::glClearStencil(__VA_ARGS__))
+#define glColorMask(...) (vrBatchFlush(), ::glColorMask(__VA_ARGS__))
+#define glDepthFunc(...) (vrBatchFlush(), ::glDepthFunc(__VA_ARGS__))
+#define glDepthMask(...) (vrBatchFlush(), ::glDepthMask(__VA_ARGS__))
+#define glDisable(...) (vrBatchFlush(), ::glDisable(__VA_ARGS__))
+#define glDisableVertexAttribArray(...) (vrBatchFlush(), ::glDisableVertexAttribArray(__VA_ARGS__))
+#define glEnable(...) (vrBatchFlush(), ::glEnable(__VA_ARGS__))
+#define glEnableVertexAttribArray(...) (vrBatchFlush(), ::glEnableVertexAttribArray(__VA_ARGS__))
+#define glStencilFunc(...) (vrBatchFlush(), ::glStencilFunc(__VA_ARGS__))
+#define glStencilFuncSeparate(...) (vrBatchFlush(), ::glStencilFuncSeparate(__VA_ARGS__))
+#define glStencilMask(...) (vrBatchFlush(), ::glStencilMask(__VA_ARGS__))
+#define glStencilOp(...) (vrBatchFlush(), ::glStencilOp(__VA_ARGS__))
+#define glStencilOpSeparate(...) (vrBatchFlush(), ::glStencilOpSeparate(__VA_ARGS__))
+#define glTexParameteri(...) (vrBatchFlush(), ::glTexParameteri(__VA_ARGS__))
+#define glUniform4fv(...) (vrBatchFlush(), ::glUniform4fv(__VA_ARGS__))
+#define glVertexAttribPointer(...) (vrBatchFlush(), ::glVertexAttribPointer(__VA_ARGS__))
+#define glReadPixels(...) (vrBatchFlush(), ::glReadPixels(__VA_ARGS__))
+#define glTexImage2D(...) (vrBatchFlush(), ::glTexImage2D(__VA_ARGS__))
+#endif
         auto pass = [&](Target &target, bool backgroundOnly, uint32_t fromOrder = 0, uint32_t toOrder = ~0u, bool load = false, bool mirror = false,
                         bool apart = false)
         {
@@ -8410,6 +8571,33 @@ void main()
             for (GLuint i = 1; i < 6; ++i)
                 glDisableVertexAttribArray(i);
         };
+#if defined(PS2X_VR)
+#undef glActiveTexture
+#undef glBindBuffer
+#undef glBlendEquation
+#undef glBlendFunc
+#undef glClear
+#undef glClearColor
+#undef glClearDepth
+#undef glClearStencil
+#undef glColorMask
+#undef glDepthFunc
+#undef glDepthMask
+#undef glDisable
+#undef glDisableVertexAttribArray
+#undef glEnable
+#undef glEnableVertexAttribArray
+#undef glStencilFunc
+#undef glStencilFuncSeparate
+#undef glStencilMask
+#undef glStencilOp
+#undef glStencilOpSeparate
+#undef glTexParameteri
+#undef glUniform4fv
+#undef glVertexAttribPointer
+#undef glReadPixels
+#undef glTexImage2D
+#endif
 
         // Round 88 (Tuning glMirror88, a console A/B candidate): the mirror
         // drawn into a 256 x 256 target (the PS2's size, the Mac's), made at
