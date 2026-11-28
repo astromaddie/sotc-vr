@@ -185,6 +185,9 @@ namespace native_vr
             if (const char *e = env("SOTC_VR_EYE"))
                 v.eyeMode = std::strcmp(e, "identity") == 0 ? EyeMode::Identity : EyeMode::Gameplay;
             v.runSeconds = envF("SOTC_RUN_SECONDS", 0.0f);
+            if (const char *c = env("SOTC_VR_CULL"))
+                v.cullHead = std::strcmp(c, "game") != 0;
+            v.cullMarginDeg = std::clamp(envF("SOTC_VR_CULL_MARGIN", 15.0f), 0.0f, 40.0f);
             return v;
         }();
         return s;
@@ -213,7 +216,7 @@ namespace native_vr
         std::mutex g_camMutex;
         FrameCamera g_cam;
     }
-    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame)
+    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv)
     {
         std::lock_guard<std::mutex> lock(g_camMutex);
         std::memcpy(g_cam.clip, clip, sizeof(g_cam.clip));
@@ -221,6 +224,49 @@ namespace native_vr
         g_cam.bars = bars;
         g_cam.gameFrame = gameFrame;
         g_cam.valid = true;
+        g_cam.wide = wideInv != nullptr;
+        if (wideInv)
+            std::memcpy(g_cam.wideInv, wideInv, sizeof(g_cam.wideInv));
+    }
+
+    // ---------------------------------------------------------------- the culling view (render thread -> game thread)
+    namespace
+    {
+        std::mutex g_cullMutex;
+        float g_cullQuat[4] = {0, 0, 0, 1};
+        float g_cullTan[2] = {0, 0};
+        bool g_cullValid = false;
+        std::atomic<uint64_t> g_gameFrames{0}, g_gameWide{0}, g_gameCpuUs{0};
+    }
+    bool cullView(float quat[4], float tanHalf[2])
+    {
+        const Settings &s = settings();
+        if (!s.cullHead || s.eyeMode != EyeMode::Gameplay)
+            return false;
+        if (env("SOTC_VR_CULL_AB"))
+        {
+            // A/B in one forced run: through the diag list once with the game's culling, once with the head's, in turn.
+            const char *list = env("SOTC_VR_DIAG_YAW_LIST");
+            long items = 1;
+            for (const char *p = list; p && *p && *p != ':'; ++p)
+                items += *p == ',' ? 1 : 0;
+            double into = 0;
+            const long turn = diagTurn(nowS(), into);
+            if (turn < 0 || (turn / items) % 2 == 0)
+                return false;
+        }
+        std::lock_guard<std::mutex> lock(g_cullMutex);
+        if (!g_cullValid)
+            return false;
+        std::memcpy(quat, g_cullQuat, sizeof(g_cullQuat));
+        tanHalf[0] = g_cullTan[0], tanHalf[1] = g_cullTan[1];
+        return true;
+    }
+    void noteGameFrame(double cpuMs, bool wide)
+    {
+        g_gameFrames.fetch_add(1, std::memory_order_relaxed);
+        g_gameWide.fetch_add(wide ? 1u : 0u, std::memory_order_relaxed);
+        g_gameCpuUs.fetch_add(static_cast<uint64_t>(std::max(0.0, cpuMs) * 1e3), std::memory_order_relaxed);
     }
     FrameCamera takeFrameCamera()
     {
@@ -303,6 +349,21 @@ namespace native_vr
         }
         in.pitchDeg = static_cast<float>(std::asin(std::clamp(fu, -1.0f, 1.0f)) * 180.0 / kPi);
         in.rollDeg = static_cast<float>(std::atan2(up[0], up[1]) * 180.0 / kPi);
+        if (cam.wide)
+        {
+            // The frame's draws came through the head's wide camera: their clip x, y and w rows go back to the game
+            // camera's through wideInv's x, y, w block (its z column is 0 for a perspective camera: clip z never feeds
+            // x, y or w), so canonical camera space = inv x Q x (clip x, y, w) of a wide draw.
+            const int idx[3] = {0, 1, 3};
+            float Q[9], iq[9];
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    Q[r * 3 + c] = cam.wideInv[idx[c] * 4 + idx[r]];
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    iq[r * 3 + c] = inv[r * 3] * Q[c] + inv[r * 3 + 1] * Q[3 + c] + inv[r * 3 + 2] * Q[6 + c];
+            std::memcpy(in.inv, iq, sizeof(iq));
+        }
         in.ok = true;
         return in;
     }
@@ -400,6 +461,13 @@ namespace native_vr
         float cinv[16];
         if (n <= 0 || !in.ok || !invert4(cam.clip, cinv))
             return;
+        if (cam.wide)
+        {
+            // the draws' clip is the wide camera's: back to the game camera's first (clip_game = wideInv x clip_wide)
+            float t[16];
+            mul4(cinv, cam.wideInv, t);
+            std::memcpy(cinv, t, sizeof(t));
+        }
         const Settings &s = settings();
         const float qi[4] = {-eye.quat[0], -eye.quat[1], -eye.quat[2], eye.quat[3]};
         const float tl = std::tan(eye.fov[0]), tr = std::tan(eye.fov[1]), tu = std::tan(eye.fov[2]), td = std::tan(eye.fov[3]);
@@ -602,6 +670,8 @@ namespace native_vr
             int64_t lastDisplay = 0;
             uint32_t eyeW = 0, eyeH = 0;
             uint64_t scenes[3] = {};
+            uint64_t worldDraws = 0, drawFrames = 0;
+            uint64_t gameFrames0 = 0, gameWide0 = 0, gameCpuUs0 = 0;
             // SAFETY
             bool safety = false;
             FILE *steady = nullptr;
@@ -784,9 +854,13 @@ namespace native_vr
             int logged = 0;
             double viewSince = -1;
             bool viewFired = false;
+            double rumbleSent = -1;
+            bool rumbleLogged = false;
             bool triggers[2] = {};
         } g_pl;
 
+        std::atomic<float> g_rumbleAmp{0.0f};
+        std::atomic<double> g_rumbleAt{-1.0};
         void haptic(int hand, float amplitude, double seconds)
         {
             if (!g_act.attached || !g_act.haptic)
@@ -883,6 +957,20 @@ namespace native_vr
             }
             else
                 g_pl.viewSince = -1, g_pl.viewFired = false;
+            // The game's rumble on both hands: refreshed every 40 ms while the game keeps a motor on (it writes its
+            // motors every frame), so it stops within 60 ms of the game stopping it; never in a forced run.
+            {
+                const float amp = g_rumbleAmp.load(std::memory_order_relaxed);
+                const double at = g_rumbleAt.load(std::memory_order_relaxed);
+                if (live && amp > 0.02f && now - at < 0.25 && now - g_pl.rumbleSent >= 0.04)
+                {
+                    g_pl.rumbleSent = now;
+                    haptic(0, amp, 0.06);
+                    haptic(1, amp, 0.06);
+                    if (!g_pl.rumbleLogged)
+                        g_pl.rumbleLogged = true, std::fprintf(stderr, "[vr] rumble: the game's motors on the controllers (%.2f)\n", amp);
+                }
+            }
             // Live input: a control acts only once it's been seen released since input went live.
             if (!live)
             {
@@ -940,23 +1028,33 @@ namespace native_vr
         {
             const Settings &s = settings();
             double yaw = s.diagYaw, pitch = s.diagPitch;
-            if (const char *list = env("SOTC_VR_DIAG_YAW_LIST")) // "<deg>,<deg>,...[:<seconds each>]" (eye dumps at several yaws)
+            if (const char *list = env("SOTC_VR_DIAG_YAW_LIST")) // "<yaw>[/<pitch>],...[:<seconds each>]" (eye dumps at several turns)
             {
-                std::vector<double> yaws;
+                std::vector<double> yaws, pitches;
                 double each = 6.0;
                 const char *p = list;
                 while (*p && *p != ':')
                 {
                     yaws.push_back(std::atof(p));
-                    while (*p && *p != ',' && *p != ':')
+                    pitches.push_back(0.0);
+                    while (*p && *p != ',' && *p != ':' && *p != '/')
                         ++p;
+                    if (*p == '/')
+                    {
+                        pitches.back() = std::atof(++p);
+                        while (*p && *p != ',' && *p != ':')
+                            ++p;
+                    }
                     if (*p == ',')
                         ++p;
                 }
                 if (*p == ':')
                     each = std::max(0.5, std::atof(p + 1));
                 if (!yaws.empty())
-                    yaw += yaws[static_cast<size_t>(std::max(0.0, t) / each) % yaws.size()];
+                {
+                    const size_t i = static_cast<size_t>(std::max(0.0, t) / each) % yaws.size();
+                    yaw += yaws[i], pitch += pitches[i];
+                }
             }
             if (s.headPath)
             {
@@ -971,6 +1069,13 @@ namespace native_vr
             float off[3];
             quatRotate(q, neck, off);
             pos[0] = off[0], pos[1] = 1.5f + off[1], pos[2] = off[2];
+        }
+
+        double diagEach()
+        {
+            const char *list = env("SOTC_VR_DIAG_YAW_LIST");
+            const char *c = list ? std::strchr(list, ':') : nullptr;
+            return list ? (c ? std::max(0.5, std::atof(c + 1)) : 6.0) : -1.0;
         }
 
         void tripSafety(int state)
@@ -1043,14 +1148,20 @@ namespace native_vr
             if (x.perfSince <= 0 || span < 10.0)
                 return;
             const double n = std::max<double>(1.0, static_cast<double>(x.frames));
+            const uint64_t gAll = g_gameFrames.load(std::memory_order_relaxed), gw = g_gameWide.load(std::memory_order_relaxed),
+                           gc = g_gameCpuUs.load(std::memory_order_relaxed);
+            const uint64_t gf = gAll - x.gameFrames0;
             // GPU: that frame's timestamps (begin of the first eye to the end of the last copy), read 3 frames later.
             std::fprintf(stderr,
                          "[vr-perf] fps=%.1f missed=%llu cpu=%.2fms gpu=%.2fms wait=%.2fms eye=%ux%u period=%.2fms fresh=%.1f/s submitted=%llu paced=%llu "
-                         "scenes play %llu cinema %llu flat %llu | thread cpu %.2fms\n",
+                         "scenes play %llu cinema %llu flat %llu | thread cpu %.2fms | draws=%.0f game=%.2fms wide=%.2f\n",
                          x.frames / span, static_cast<unsigned long long>(x.missed), x.eyeCpuS / n * 1e3, x.gpuN ? x.gpuS / static_cast<double>(x.gpuN) * 1e3 : 0.0,
                          x.waitS / n * 1e3, x.eyeW, x.eyeH, x.periodMs, x.fresh / span, static_cast<unsigned long long>(x.submitted),
                          static_cast<unsigned long long>(x.paced), static_cast<unsigned long long>(x.scenes[0]), static_cast<unsigned long long>(x.scenes[1]),
-                         static_cast<unsigned long long>(x.scenes[2]), x.cpuS / n * 1e3);
+                         static_cast<unsigned long long>(x.scenes[2]), x.cpuS / n * 1e3, x.drawFrames ? static_cast<double>(x.worldDraws) / x.drawFrames : 0.0,
+                         gf ? (gc - x.gameCpuUs0) / 1e3 / gf : 0.0, gf ? static_cast<double>(gw - x.gameWide0) / gf : 0.0);
+            x.gameFrames0 = gAll, x.gameWide0 = gw, x.gameCpuUs0 = gc;
+            x.worldDraws = x.drawFrames = 0;
             x.perfSince = now;
             x.frames = x.missed = x.submitted = x.fresh = x.paced = x.gpuN = 0;
             x.waitS = x.cpuS = x.gpuS = x.eyeCpuS = x.eyeWaitS = 0;
@@ -1434,6 +1545,23 @@ namespace native_vr
             std::memcpy(f.head.quat, q, sizeof(q));
             std::memcpy(f.head.pos, p, sizeof(p));
         }
+        if (located)
+        {
+            // The culling view for the game thread: the widest the two eyes reach either way, horizontally and
+            // vertically, plus the margin, kept short of 90 degrees.
+            float h = 0, v = 0;
+            for (int e = 0; e < 2; ++e)
+            {
+                h = std::max({h, std::fabs(f.eye[e].fov[0]), std::fabs(f.eye[e].fov[1])});
+                v = std::max({v, std::fabs(f.eye[e].fov[2]), std::fabs(f.eye[e].fov[3])});
+            }
+            const float m = s.cullMarginDeg * static_cast<float>(kPi / 180.0), cap = static_cast<float>(84.0 * kPi / 180.0);
+            std::lock_guard<std::mutex> lock(g_cullMutex);
+            std::memcpy(g_cullQuat, f.head.quat, sizeof(g_cullQuat));
+            g_cullTan[0] = std::tan(std::min(h + m, cap));
+            g_cullTan[1] = std::tan(std::min(v + m, cap));
+            g_cullValid = true;
+        }
         // head_translation: the head centre's movement scaled, the eye offsets kept.
         if (s.headTranslation != 1.0f)
             for (int e = 0; e < 2; ++e)
@@ -1506,8 +1634,10 @@ namespace native_vr
         ok(a.xrEndFrame(x.session, &ei), "xrEndFrame");
     }
 
-    void notePerf(double cpuMs, double gpuMs, double waitMs, bool fresh, uint32_t, uint32_t, const char *scene)
+    void notePerf(double cpuMs, double gpuMs, double waitMs, bool fresh, uint32_t, uint32_t, const char *scene, uint32_t worldDraws)
     {
+        if (fresh)
+            x.worldDraws += worldDraws, ++x.drawFrames;
         x.eyeCpuS += cpuMs / 1e3;
         x.cpuS += threadS() * 0.0; // (the thread's CPU is sampled from /proc by the run scripts)
         if (gpuMs > 0)
@@ -1516,6 +1646,17 @@ namespace native_vr
         x.fresh += fresh ? 1u : 0u;
         if (scene)
             ++x.scenes[scene[0] == 'p' ? 0 : scene[0] == 'c' ? 1 : 2];
+    }
+
+    long diagTurn(double now, double &into)
+    {
+        const double each = diagEach();
+        into = 0;
+        if (each <= 0 || x.t0 < 0 || !settings().forceRender)
+            return -1;
+        const double t = std::max(0.0, now - x.t0);
+        into = t - std::floor(t / each) * each;
+        return static_cast<long>(t / each);
     }
 
     void steadyLine(const char *line)
@@ -1590,6 +1731,15 @@ namespace native_vr
         std::fprintf(stderr, "[vr] headset focused: the game goes on (held %.1f s)\n", nowS() - start);
     }
 
+    void rumble(float small, float large)
+    {
+        static int logged = 0;
+        if ((small > 0.0f || large > 0.0f) && logged < 3)
+            ++logged, std::fprintf(stderr, "[vr] the game's motors: small %.0f large %.2f\n", small, large);
+        g_rumbleAmp.store(std::clamp(std::max(small * 0.6f, large), 0.0f, 1.0f), std::memory_order_relaxed);
+        g_rumbleAt.store(nowS(), std::memory_order_relaxed);
+    }
+
     bool pad(uint32_t &buttons, float axes[4])
     {
         std::lock_guard<std::mutex> lock(g_padMutex);
@@ -1605,10 +1755,13 @@ namespace native_vr
 namespace native_vr
 {
     bool enabled() { return false; }
-    void noteFrameCamera(const float *, const float *, float, uint64_t) {}
+    void noteFrameCamera(const float *, const float *, float, uint64_t, const float *) {}
+    bool cullView(float *, float *) { return false; }
+    void noteGameFrame(double, bool) {}
     FrameCamera takeFrameCamera() { return {}; }
     void holdWhileUnfocused() {}
     bool held() { return false; }
+    void rumble(float, float) {}
     bool pad(uint32_t &buttons, float axes[4])
     {
         buttons = 0;

@@ -10489,6 +10489,7 @@ void main()
             uint64_t lastGameFrame = 0;
             native_vr::Intrinsics in;
             int qi = 0;
+            uint32_t worldDraws = 0;
             for (;;)
             {
                 native_vr::Frame f;
@@ -10507,7 +10508,9 @@ void main()
                     uint32_t world = 0;
                     for (const Draw &d : r->draws)
                         world += !d.state.screen ? 1u : 0u;
-                    const bool cinemaNow = s.eyeMode == EyeMode::Identity || !in.ok || world == 0u || (s.cinema && r->vrCam.bars > 0.02f);
+                    worldDraws = world;
+                    // (a frame made through the head's wide camera stays in the eyes: the bars came up after its camera)
+                    const bool cinemaNow = s.eyeMode == EyeMode::Identity || !in.ok || world == 0u || (s.cinema && r->vrCam.bars > 0.02f && !r->vrCam.wide);
                     const int want = cinemaNow ? 1 : 0;
                     if (scene < 0)
                         scene = want, switchAt = f.now;
@@ -10616,7 +10619,16 @@ void main()
                         }
                     }
                     GLuint image[2] = {native_vr::acquire(0), native_vr::acquire(1)};
-                    const bool dumpNow = s.dumpEvery && s.dumpDir && f.index % static_cast<uint64_t>(s.dumpEvery) == 0u;
+                    bool dumpNow = s.dumpEvery && s.dumpDir && f.index % static_cast<uint64_t>(s.dumpEvery) == 0u;
+                    {
+                        // SOTC_VR_DUMP_TURNS: once per turn of the diag list, 3 s into it
+                        static const bool turns = std::getenv("SOTC_VR_DUMP_TURNS") != nullptr;
+                        static long dumpedTurn = -1;
+                        double into = 0;
+                        const long turn = turns && s.dumpDir ? native_vr::diagTurn(f.now, into) : -1;
+                        if (turn >= 0 && turn != dumpedTurn && into >= 3.0)
+                            dumpNow = true, dumpedTurn = turn;
+                    }
                     double steadyStats[2][6] = {};
                     int steadyN = 0;
                     for (int e = 0; e < 2 && image[0] && image[1]; ++e)
@@ -10684,9 +10696,9 @@ void main()
                         if (dumpNow)
                         {
                             char note[160];
-                            std::snprintf(note, sizeof note, "(%s, game frame %llu, eye frame %llu, head yaw %.1f)", scene ? "cinema" : "gameplay",
+                            std::snprintf(note, sizeof note, "(%s, game frame %llu, eye frame %llu, head yaw %.1f, %s camera, world draws %u)", scene ? "cinema" : "gameplay",
                                           static_cast<unsigned long long>(r->vrCam.gameFrame), static_cast<unsigned long long>(f.index),
-                                          native_vr::headYaw(f.head) * 57.29578);
+                                          native_vr::headYaw(f.head) * 57.29578, r->vrCam.wide ? "head" : "game", worldDraws);
                             vrDump(e ? "vr-eye1" : "vr-eye0", f.index, ew, eh, note);
                             if (e == 1 && scene == 0 && hudValid)
                             {
@@ -10734,7 +10746,7 @@ void main()
                     native_vr::endFrame(f, drawn, ew, eh);
                 const double cpu1 = [] { timespec t{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
                 if (began)
-                    native_vr::notePerf((cpu1 - cpu0) * 1e3, gpuMs, 0.0, fresh, ew, eh, !drawn ? "flat" : scene ? "cinema" : "play");
+                    native_vr::notePerf((cpu1 - cpu0) * 1e3, gpuMs, 0.0, fresh, ew, eh, !drawn ? "flat" : scene ? "cinema" : "play", worldDraws);
             }
             (void)lastGameFrame;
             native_vr::stop();

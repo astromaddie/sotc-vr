@@ -18,6 +18,12 @@
 
 #include <cstring>
 
+namespace sotc_native
+{
+    // The VR title (sotc_native.cpp, vrwide): the camera context's view turned to where the head looks, for the depth
+    // keys and levels of detail of a frame culled for the head; nullptr otherwise (the game's own +0x1a0 then).
+    const float *vrHeadView(uint32_t context);
+}
 namespace decomp_modelclip
 {
     using sotc_decomp::returnTo;
@@ -131,9 +137,10 @@ namespace decomp_modelclip
         const __m128 l2 = q(t2);
         vfOut[2] = l2;
         __m128 n11[4];
+        const float *const headView = sotc_native::vrHeadView(t0);
         for (int i = 0; i < 4; ++i)
         {
-            const __m128 l = q(t0b + 0x10u * i);
+            const __m128 l = headView ? _mm_loadu_ps(headView + 4 * i) : q(t0b + 0x10u * i);
             vfOut[11 + i] = l;
             n11[i] = PS2X_VU_IN(l);
         }
@@ -243,8 +250,9 @@ namespace decomp_modelclip
         vf[27] = _mm_blendv_ps(vf[27], PS2_VADD(vf[27], lane<0>(vf[26])), w);
         ctx->vu0_clip_flags = ((ctx->vu0_clip_flags << 6) | ps2VuClipFlags(vf[27], vf[27])) & 0xFFFFFFu;
         vf[2] = q(t2);
+        const float *const headView = sotc_native::vrHeadView(t0);
         for (int i = 0; i < 4; ++i)
-            vf[11 + i] = q(t0b + 0x10u * i);
+            vf[11 + i] = headView ? _mm_loadu_ps(headView + 4 * i) : q(t0b + 0x10u * i);
         const uint32_t v1 = ctx->vu0_clip_flags & 0x00FFFFFFu;
         // The four products are done twice by the game, on the same inputs.
         for (int i = 0; i < 4; ++i)
@@ -381,9 +389,10 @@ namespace decomp_modelclip
         io.clip = ((io.clip << 6) | clipFlagsVec(vf[27])) & 0xFFFFFFu;
         vf[2] = m.q(t2 & ~0xFu);
         __m128 n11[4];
+        const float *const headView = sotc_native::vrHeadView(t0);
         for (int i = 0; i < 4; ++i)
         {
-            vf[11 + i] = m.q((t0b + 0x10u * i) & ~0xFu);
+            vf[11 + i] = headView ? _mm_loadu_ps(headView + 4 * i) : m.q((t0b + 0x10u * i) & ~0xFu);
             n11[i] = ps2VuOperand(vf[11 + i]);
         }
         const uint32_t v1 = io.clip & 0x00FFFFFFu;

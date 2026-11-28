@@ -246,6 +246,7 @@ namespace decomp_leaves
 namespace sotc_native
 {
     void getCameraContextHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    const float *vrGameMatrix(uint32_t context, uint32_t off); // the VR title's wide camera (vrwide)
     bool a10CamHookHolds(); // below (the hook installed over gluCameraContext and still in the slot)
 }
 static void a10FlagsNow()
@@ -3542,6 +3543,8 @@ namespace sotc_native
         b.threshold = static_cast<float>(word(0x118C094u));
         b.zA = real(g_cameraContext + 0x4A0u + 10u * 4u);
         b.zB = real(g_cameraContext + 0x4A0u + 14u * 4u);
+        if (const float *own = vrGameMatrix(g_cameraContext, 0x4A0u)) // the VR title's wide camera: the game's depth
+            b.zA = own[10], b.zB = own[14];
         for (int i = 0; i < 3; ++i)
             b.maskColor[i] = static_cast<float>(word(0x118C0D0u + i * 4u) & 0xFFu) / 255.0f;
         for (int i = 0; i < 3; ++i)
@@ -4452,6 +4455,306 @@ namespace sotc_native
         applied = want;
         at = g_frame;
     }
+#if defined(PS2X_VR)
+    // ---- The VR title: the game culls and picks its levels of detail for where the head looks (docs/VR_ARCHITECTURE.md) ----
+    // The game culls every model, part, particle system and immediate primitive against its camera context's matrices,
+    // and its camera is 50 x 41 degrees while the eyes see about 110 and turn anywhere. Right after the camera manager
+    // builds the context (doit_cameraman_manager: update_camera_context), the context's display projections are turned
+    // to where the head looks now and widened to the eyes' fov plus a margin: every projection-like matrix M (clip out)
+    // becomes Wm x M with Wm = D x P x B x P^-1 (P the game's projection +0x1E0, B the head's turn from the game
+    // camera in camera space, D the widening in clip x and y), and the screen products are made again from them. The
+    // view (+0x1A0), the eye (+0x140), the lens factor (+0xC) and +0x80 / +0xC0 stay the game's: they're what the
+    // game's logic reads from the context (GetScreenRadius for ViewIntervalClip and AI_OptFloatFrameSample, the camera
+    // finalizer); the AI's own view tests read the camera object, which isn't touched. The frame's draws then carry
+    // the wide camera's clip; the eye path maps them back with Wm^-1 (native_vr intrinsics). Not while the cinema bars
+    // are up, in the identity gate or with SOTC_VR_CULL=game.
+    namespace vrwide
+    {
+        constexpr uint32_t kFields[] = {0x40u, 0x100u, 0x1E0u, 0x220u, 0x260u, 0x2A0u, 0x360u, 0x420u, 0x4A0u, 0x4E0u, 0x520u, 0x560u, 0x5A0u, 0x5E0u, 0x660u};
+        constexpr int kN = static_cast<int>(sizeof(kFields) / sizeof(kFields[0]));
+        enum : int { kF40, kF100, kF1E0, kF220, kF260, kF2A0, kF360, kF420, kF4A0, kF4E0, kF520, kF560, kF5A0, kF5E0, kF660 };
+        struct State
+        {
+            uint32_t ctx = 0;
+            bool wide = false;          // the context holds our matrices (written)
+            bool ranThisFrame = false;
+            float saved[kN][16] = {};   // the game's own, as the camera manager left them
+            float written[16] = {};     // our +0x1E0 (to tell a context the game rebuilt from ours)
+            alignas(16) float headView[16] = {}; // B x the view: depth keys and levels of detail along the head's look
+            float wideInv[16] = {};
+            uint64_t applies = 0, wides = 0, rebuiltMiss = 0;
+        };
+        State g;
+        inline void load(uint32_t a, float m[16]) { std::memcpy(m, g_ram + (a & 0x1FFFFFCu), 64); }
+        inline void store(uint32_t a, const float m[16]) { std::memcpy(const_cast<uint8_t *>(g_ram) + (a & 0x1FFFFFCu), m, 64); }
+        inline uint32_t raw32(uint32_t a)
+        {
+            uint32_t v;
+            std::memcpy(&v, g_ram + (a & 0x1FFFFFCu), 4);
+            return v;
+        }
+        // 4 x 4, column-major as the PS2 keeps them (element r, c at [c * 4 + r])
+        inline void mul(const double a[16], const double b[16], double o[16])
+        {
+            double t[16];
+            for (int c = 0; c < 4; ++c)
+                for (int r = 0; r < 4; ++r)
+                    t[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+            std::memcpy(o, t, sizeof(t));
+        }
+        bool inv(const double m[16], double o[16])
+        {
+            double a[4][8];
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
+                    a[r][c] = m[c * 4 + r], a[r][c + 4] = r == c ? 1.0 : 0.0;
+            for (int c = 0; c < 4; ++c)
+            {
+                int p = c;
+                for (int r = c + 1; r < 4; ++r)
+                    if (std::fabs(a[r][c]) > std::fabs(a[p][c]))
+                        p = r;
+                if (std::fabs(a[p][c]) < 1e-12)
+                    return false;
+                if (p != c)
+                    for (int k = 0; k < 8; ++k)
+                        std::swap(a[p][k], a[c][k]);
+                const double d = 1.0 / a[c][c];
+                for (int k = 0; k < 8; ++k)
+                    a[c][k] *= d;
+                for (int r = 0; r < 4; ++r)
+                    if (r != c)
+                    {
+                        const double f = a[r][c];
+                        for (int k = 0; k < 8; ++k)
+                            a[r][k] -= f * a[c][k];
+                    }
+            }
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
+                    o[c * 4 + r] = a[r][c + 4];
+            return true;
+        }
+        inline void toD(const float m[16], double o[16])
+        {
+            for (int i = 0; i < 16; ++i)
+                o[i] = m[i];
+        }
+        inline void toF(const double m[16], float o[16])
+        {
+            for (int i = 0; i < 16; ++i)
+                o[i] = static_cast<float>(m[i]);
+        }
+
+        // After the camera manager (decomp_hot47e's cameraEarly95), and at a frame's end when it didn't run that frame.
+        void apply()
+        {
+            g.ranThisFrame = true;
+            const uint32_t cam = raw32(0x0122A8F0u + (raw32(0x0118FE4Cu) << 2));
+            if (!cam || (cam & 0xFu) != 0u || cam + 0x6A0u > PS2_RAM_SIZE)
+            {
+                g.wide = false;
+                return;
+            }
+            float cur[16];
+            load(cam + 0x1E0u, cur);
+            if (g.wide && g.ctx == cam && std::memcmp(cur, g.written, 64) == 0)
+            {
+                // not built again since we wrote it: the game's own back first
+                for (int i = 0; i < kN; ++i)
+                    store(cam + kFields[i], g.saved[i]);
+                ++g.rebuiltMiss;
+            }
+            g.wide = false;
+            g.ctx = cam;
+            for (int i = 0; i < kN; ++i)
+                load(cam + kFields[i], g.saved[i]);
+            ++g.applies;
+            float bars;
+            std::memcpy(&bars, g_ram + 0x01465A68u, 4);
+            float q[4], t[2];
+            if (bars > 0.0f || !native_vr::cullView(q, t))
+                return;
+            native_vr::FrameCamera fc;
+            std::memcpy(fc.clip, g.saved[kF5A0], 64);
+            load(cam + 0x1A0u, fc.view);
+            fc.valid = true;
+            const native_vr::Intrinsics in = native_vr::intrinsics(fc);
+            if (!in.ok || !(std::fabs(in.fx) > 1e-3f) || !(std::fabs(in.fy) > 1e-3f))
+                return;
+            // The head's turn (play space, x right, y up, z back) from the levelled game camera: B maps a game camera
+            // space point to where the same direction from the head lies in front of the game camera.
+            const double x = q[0], y = q[1], z = q[2], w = q[3];
+            const double R[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+                                 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+                                 2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}; // rows: play from head
+            double Bc[9]; // canonical (game camera, x right, y up, z back) -> the head's: R^T x level
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    Bc[r * 3 + c] = R[0 * 3 + r] * in.level[0 * 3 + c] + R[1 * 3 + r] * in.level[1 * 3 + c] + R[2 * 3 + r] * in.level[2 * 3 + c];
+            double B[16] = {};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    B[c * 4 + r] = in.sign[r] * Bc[r * 3 + c] * in.sign[c];
+            B[15] = 1.0;
+            double D[16] = {};
+            D[0] = std::min(1.0, 1.0 / (t[0] * std::fabs(in.fx)));
+            D[5] = std::min(1.0, 1.0 / (t[1] * std::fabs(in.fy)));
+            D[10] = D[15] = 1.0;
+            double P[16], Pi[16], Wm[16], Wi[16], tmp[16];
+            toD(g.saved[kF1E0], P);
+            if (!inv(P, Pi))
+                return;
+            mul(D, P, tmp);
+            mul(tmp, B, tmp);
+            mul(tmp, Pi, Wm);
+            if (!inv(Wm, Wi))
+                return;
+            // clip-out matrices: Wm x M
+            float out[kN][16];
+            for (int i = 0; i < kN; ++i)
+                std::memcpy(out[i], g.saved[i], 64);
+            for (int i : {kF40, kF100, kF220, kF260, kF2A0, kF360, kF420, kF5A0, kF5E0})
+            {
+                double m[16];
+                toD(g.saved[i], m);
+                mul(Wm, m, m);
+                toF(m, out[i]);
+            }
+            // +0x1e0 itself is read only for a sphere's margin (its x row times (r, 0, 0, 1): clipBySphere,
+            // modelClipPoint, the walk) and by the solar flare: the widened projection, not turned (a turned one would
+            // shrink the margin by the turn's cosine)
+            {
+                double m[16];
+                mul(D, P, m);
+                toF(m, out[kF1E0]);
+            }
+            // screen products: X = S x Y made again as S x Y' (S kept): X' = X x Y^-1 x Wm x Y
+            const auto again = [&](int xi, int yi)
+            {
+                double X[16], Y[16], Yi[16], r[16];
+                toD(g.saved[xi], X);
+                toD(g.saved[yi], Y);
+                if (!inv(Y, Yi))
+                    return false;
+                mul(X, Yi, r);
+                mul(r, Wm, r);
+                mul(r, Y, r);
+                toF(r, out[xi]);
+                return true;
+            };
+            if (!again(kF4A0, kF1E0) || !again(kF4E0, kF1E0) || !again(kF520, kF1E0) || !again(kF560, kF420) || !again(kF660, kF5A0))
+                return;
+            for (int i = 0; i < kN; ++i)
+                store(cam + kFields[i], out[i]);
+            std::memcpy(g.written, out[kF1E0], 64);
+            toF(Wi, g.wideInv);
+            {
+                double V[16];
+                float vf[16];
+                load(cam + 0x1A0u, vf);
+                toD(vf, V);
+                mul(B, V, V);
+                toF(V, g.headView);
+            }
+            g.wide = true;
+            ++g.wides;
+            static int logged = 0;
+            if (logged < 2)
+            {
+                ++logged;
+                std::fprintf(stderr, "[vr-cull] the game culls for the head: half angles %.1f x %.1f deg (game %.1f x %.1f), widening %.3f x %.3f\n",
+                             std::atan(t[0]) * 180.0 / 3.14159265358979, std::atan(t[1]) * 180.0 / 3.14159265358979,
+                             std::atan(1.0 / std::fabs(in.fx)) * 180.0 / 3.14159265358979, std::atan(1.0 / std::fabs(in.fy)) * 180.0 / 3.14159265358979, D[0], D[5]);
+            }
+        }
+
+        // The screen effects that measure the game camera's own motion and focus (cameraBlur: the radial blur from
+        // the look-at point's move on screen; depthOfField: its focus), run with the game's matrices back in the
+        // context for their call: through the head's camera they'd read a look-at point off the picture.
+        PS2Runtime::RecompiledFunction g_cameraBlur = nullptr, g_depthOfField = nullptr;
+        template <PS2Runtime::RecompiledFunction *Fn>
+        void withGameCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t cam = g.ctx;
+            float cur[16];
+            const bool swap = g.wide && cam && (load(cam + 0x1E0u, cur), std::memcmp(cur, g.written, 64) == 0);
+            float mine[kN][16];
+            if (swap)
+                for (int i = 0; i < kN; ++i)
+                    load(cam + kFields[i], mine[i]), store(cam + kFields[i], g.saved[i]);
+            (*Fn)(rdram, ctx, runtime);
+            if (swap)
+                for (int i = 0; i < kN; ++i)
+                    store(cam + kFields[i], mine[i]);
+        }
+
+        // The frame's end: whether the context the frame was drawn with holds the wide camera (the game's own clip out,
+        // and the map back); then, if the camera manager didn't run this frame (a pause), the context turned again for
+        // the head now, for the next frame's culling.
+        bool frameEnd(uint32_t ctx, float origClip[16], float wideInv[16])
+        {
+            bool wide = false;
+            if (g.wide && g.ctx == ctx)
+            {
+                float cur[16];
+                load(ctx + 0x1E0u, cur);
+                if (std::memcmp(cur, g.written, 64) == 0)
+                {
+                    std::memcpy(origClip, g.saved[kF5A0], 64);
+                    std::memcpy(wideInv, g.wideInv, 64);
+                    wide = true;
+                }
+            }
+            if (!g.ranThisFrame && g.wide)
+                apply();
+            g.ranThisFrame = false;
+            if (g_frame % 1800u == 0u)
+                std::fprintf(stderr, "[vr-cull] frame %llu: camera turns %llu, wide %llu, not rebuilt %llu\n", (unsigned long long)g_frame,
+                             (unsigned long long)g.applies, (unsigned long long)g.wides, (unsigned long long)g.rebuiltMiss);
+            return wide;
+        }
+    }
+#endif
+    // The game's own matrix at camera context + off while the context holds the head's wide camera (nullptr: read the
+    // context): the depth conversions (zA / zB of +0x4a0) stay the game camera's.
+    const float *vrGameMatrix(uint32_t context, uint32_t off)
+    {
+#if defined(PS2X_VR)
+        if (vrwide::g.wide && context == vrwide::g.ctx)
+            for (int i = 0; i < vrwide::kN; ++i)
+                if (vrwide::kFields[i] == off)
+                {
+                    float p0;
+                    std::memcpy(&p0, g_ram + ((context + 0x1E0u) & 0x1FFFFFCu), 4);
+                    return std::memcmp(&p0, &vrwide::g.written[0], 4) == 0 ? vrwide::g.saved[i] : nullptr;
+                }
+#endif
+        (void)context, (void)off;
+        return nullptr;
+    }
+    const float *vrHeadView(uint32_t context)
+    {
+#if defined(PS2X_VR)
+        if (vrwide::g.wide && context == vrwide::g.ctx)
+        {
+            float p0;
+            std::memcpy(&p0, g_ram + ((context + 0x1E0u) & 0x1FFFFFCu), 4);
+            if (std::memcmp(&p0, &vrwide::g.written[0], 4) == 0)
+                return vrwide::g.headView;
+        }
+#endif
+        (void)context;
+        return nullptr;
+    }
+    void vrAfterCamera()
+    {
+#if defined(PS2X_VR)
+        if (native_vr::enabled() && g_ram)
+            vrwide::apply();
+#endif
+    }
+
     void endFrame()
     {
         if (g_frame == 0)
@@ -5183,11 +5486,13 @@ namespace sotc_native
             {
                 const float focus = static_cast<float>(static_cast<int32_t>(word(0x11862DCu)));
                 const uint32_t m = g_cameraContext + 0x4A0u;
-                const float w = real(m + 11u * 4u) * focus + real(m + 15u * 4u);
+                const float *own = vrGameMatrix(g_cameraContext, 0x4A0u); // the VR title's wide camera: the game's depth
+                const auto at = [&](int i) { return own ? own[i] : real(m + static_cast<uint32_t>(i) * 4u); };
+                const float w = at(11) * focus + at(15);
                 dof.enabled = w != 0.0f;
-                dof.zA = real(m + 10u * 4u);
-                dof.zB = real(m + 14u * 4u);
-                dof.focusZ = dof.enabled ? static_cast<uint32_t>(std::max(0.0f, (real(m + 10u * 4u) * focus + real(m + 14u * 4u)) / w)) : 0u;
+                dof.zA = at(10);
+                dof.zB = at(14);
+                dof.focusZ = dof.enabled ? static_cast<uint32_t>(std::max(0.0f, (at(10) * focus + at(14)) / w)) : 0u;
                 dof.slices = std::clamp(static_cast<int32_t>(word(0x11862D8u)), 0, 8);
                 dof.rounds = std::clamp(static_cast<int32_t>(word(0x11862D4u)), 0, 4);
             }
@@ -5220,11 +5525,22 @@ namespace sotc_native
         {
             // The VR title: the camera this frame was drawn with, handed over with its draws (the eye maths read the
             // game's intrinsics and its up from it), and the cinema bars' amount (*0x1465A68: getDemoBarFade's 1 - x).
-            float clipM[16], viewM[16];
+            float clipM[16], viewM[16], wideInv[16];
             for (uint32_t i = 0; i < 16u; ++i)
             {
                 clipM[i] = real(g_cameraContext + 0x5A0u + i * 4u);
                 viewM[i] = real(g_cameraContext + 0x1A0u + i * 4u);
+            }
+            // drawn through the head's wide camera: the game's own clip, and the way back (vrwide)
+            const bool wide = vrwide::frameEnd(g_cameraContext, clipM, wideInv);
+            {
+                timespec ts{};
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+                const double nowS = ts.tv_sec + ts.tv_nsec * 1e-9;
+                static double lastS = -1.0;
+                if (lastS >= 0.0)
+                    native_vr::noteGameFrame((nowS - lastS) * 1e3, wide);
+                lastS = nowS;
             }
             const float bars = real(0x01465A68u);
             static float lastBars = -1.0f;
@@ -5233,7 +5549,7 @@ namespace sotc_native
                 std::fprintf(stderr, "[vr] cinema bars %.2f at game frame %llu\n", bars, (unsigned long long)g_frame);
                 lastBars = bars;
             }
-            native_vr::noteFrameCamera(clipM, viewM, bars, g_frame);
+            native_vr::noteFrameCamera(clipM, viewM, bars, g_frame, wide ? wideInv : nullptr);
         }
 #endif
         {
@@ -8530,7 +8846,9 @@ namespace sotc_native
     {
         if (!g_cameraContext)
             return 1.0f;
-        const float zA = real(g_cameraContext + 0x4A0u + 10u * 4u), zB = real(g_cameraContext + 0x4A0u + 14u * 4u);
+        float zA = real(g_cameraContext + 0x4A0u + 10u * 4u), zB = real(g_cameraContext + 0x4A0u + 14u * 4u);
+        if (const float *own = vrGameMatrix(g_cameraContext, 0x4A0u))
+            zA = own[10], zB = own[14];
         const float d = static_cast<float>(z) - zA;
         const float w = d > 0.0f ? zB / d : 1e6f;
         return std::isfinite(w) ? std::clamp(w, 0.11f, 1e6f) : 1e6f;
@@ -16138,6 +16456,16 @@ namespace b10switch
 // After sotc_decomp::install (the natives at these addresses wrapped too).
 void installSotcNativeLate(PS2Runtime &runtime)
 {
+#if defined(PS2X_VR)
+    if (native_vr::enabled())
+    {
+        using namespace sotc_native::vrwide;
+        if (runtime.hasFunction(0x0108B188u))
+            g_cameraBlur = runtime.lookupFunction(0x0108B188u), runtime.registerFunction(0x0108B188u, withGameCamera<&g_cameraBlur>);
+        if (runtime.hasFunction(0x010874E8u))
+            g_depthOfField = runtime.lookupFunction(0x010874E8u), runtime.registerFunction(0x010874E8u, withGameCamera<&g_depthOfField>);
+    }
+#endif
     decomp_collcensus::install(runtime); // round 63, SOTC_COLL_CENSUS=1
     decomp_readcensus::install(runtime); // round 64, SOTC_READ_CENSUS=<subsystem> (the Mac)
     a1record::install(runtime);          // round A1, SOTC_A1_RECORD=1 (the Mac)
