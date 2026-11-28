@@ -18,6 +18,13 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+# libc, libm, librt and libpthread by name (zig's glibc 2.31 stubs), never the sysroot's own: its libm.so needs glibc
+# private symbols zig doesn't have. GLFW's CMake asks for these.
+set(RT_LIBRARY rt CACHE STRING "" FORCE)
+set(MATH_LIBRARY m CACHE STRING "" FORCE)
+set(pthread pthread CACHE STRING "" FORCE)
+# No GLU (raylib doesn't use it, and the sysroot's libGLU needs libstdc++).
+set(OPENGL_glu_LIBRARY "" CACHE FILEPATH "" FORCE)
 set(ENV{PKG_CONFIG_SYSROOT_DIR} "$ENV{SOTC_FRAME_SYSROOT}")
 set(ENV{PKG_CONFIG_LIBDIR} "$ENV{SOTC_FRAME_SYSROOT}/usr/lib/aarch64-linux-gnu/pkgconfig:$ENV{SOTC_FRAME_SYSROOT}/usr/share/pkgconfig")
 

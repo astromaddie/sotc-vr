@@ -24,8 +24,8 @@ INTERPRETER = '/lib/ld-linux-aarch64.so.1'
 BASE_RUNTIME = {
     'libc.so.6', 'libm.so.6', 'libdl.so.2', 'libpthread.so.0', 'librt.so.1',
     'ld-linux-aarch64.so.1',
-    # Steam Linux Runtime 4 and SteamOS both have these (the native renderer links libGL; the scene recorder libz).
-    'libGL.so.1', 'libz.so.1',
+    # Steam Linux Runtime 4 and SteamOS both have these (the native renderer's GL through glvnd; the scene recorder's libz).
+    'libGL.so.1', 'libOpenGL.so.0', 'libGLX.so.0', 'libz.so.1',
 }
 
 

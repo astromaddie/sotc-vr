@@ -64,7 +64,7 @@ cmake -S "$src/PS2Recomp" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     "-DCMAKE_TOOLCHAIN_FILE=$src/tools/steam_frame/linux-arm64-frame.cmake" \
     -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_ANALYZER=OFF \
     -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_FFMPEG=OFF -DPS2X_ENABLE_LTO=OFF -DPS2X_ENABLE_CCACHE=OFF \
-    -DPS2X_ENABLE_SCCACHE=OFF \
+    -DPS2X_ENABLE_SCCACHE=OFF -DCMAKE_EXE_LINKER_FLAGS= \
     "-DPS2X_RUNNER_DIRS=$host/runner;$host/vu1rec;$src/game/overrides" "${deps[@]}"
 cmake --build "$build" --target ps2EntryRunner --parallel "$jobs"
 

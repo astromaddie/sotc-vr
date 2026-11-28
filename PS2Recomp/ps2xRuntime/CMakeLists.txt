@@ -457,7 +457,14 @@ add_library(ps2_runtime STATIC
 # SOTC_NATIVE_GL=1, the Vita through vitaGL).
 target_sources(ps2_runtime PRIVATE src/lib/native/native_renderer.cpp src/lib/native/native_renderer_gl.cpp src/lib/native/native_recorder.cpp)
 # The scene recorder's blocks are zlib-compressed (the Vita SDK has libz).
-target_link_libraries(ps2_runtime PUBLIC z)
+if(PS2X_STEAM_FRAME)
+    # zig has no library search path of its own, and a -L into the sysroot would pull in its libc / libm too: libz by
+    # its full path in the sysroot.
+    find_library(PS2X_ZLIB NAMES z REQUIRED)
+    target_link_libraries(ps2_runtime PUBLIC "${PS2X_ZLIB}")
+else()
+    target_link_libraries(ps2_runtime PUBLIC z)
+endif()
 
 # GPU GS rasterizer (Metal) on macOS, the default there (PS2X_GS_GPU=0 = CPU).
 if(NOT APPLE)
