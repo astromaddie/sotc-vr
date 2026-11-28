@@ -122,7 +122,9 @@ start)
     ours
     guard
     remote "pgrep -f '$binary'" && { echo "our previous run is still alive" >&2; exit 1; }
-    remote "test -f ~/$state/disc/SCUS_974.72" || { echo "no disc on the Frame: frame.sh disc DIR first" >&2; exit 1; }
+    # (the VR title, SotCFrameVR, falls back to the flat title's disc: LAUNCH-STEAM-FRAME.sh)
+    remote "test -f ~/$state/disc/SCUS_974.72 || test -f ~/.local/share/${title%VR}/disc/SCUS_974.72" ||
+        { echo "no disc on the Frame: frame.sh disc DIR first" >&2; exit 1; }
     remote "rm -rf ~/$test && mkdir -p ~/$test/shots"
     [[ -f "$tools/vpad" ]] && scp -q "$tools/vpad" "$host:$test/vpad"
     # One-shot: the launcher sources this and deletes it. Values go in single quotes (the input script has ; and :).

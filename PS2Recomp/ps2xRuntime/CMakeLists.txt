@@ -462,6 +462,11 @@ if(PS2X_STEAM_FRAME)
     # its full path in the sysroot.
     find_library(PS2X_ZLIB NAMES z REQUIRED)
     target_link_libraries(ps2_runtime PUBLIC "${PS2X_ZLIB}")
+    # The VR title (SOTC_VR=1, the SotCFrameVR folder): OpenXR on the native renderer's GL context. The loader is opened
+    # with dlopen at run time (lib/libopenxr_loader.so.1 in the package), so the flat title never loads it.
+    target_sources(ps2_runtime PRIVATE src/lib/native/native_vr.cpp)
+    target_include_directories(ps2_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/openxr/include")
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_VR=1)
 else()
     target_link_libraries(ps2_runtime PUBLIC z)
 endif()

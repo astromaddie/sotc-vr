@@ -15,6 +15,7 @@ extern "C" void rlSetBlendFactors(int glSrcFactor, int glDstFactor, int glEquati
 #include "runtime/ps2_vu1_native.h"
 #include "ps2_runtime.h"
 #include "runtime/native_renderer.h"
+#include "runtime/native_vr.h"
 #include <filesystem>
 #include "runtime/native_tuning.h"
 #include "runtime/host_menu.h"
@@ -1041,6 +1042,14 @@ namespace
 
     void spu2AudioCallback(void *buffer, unsigned int frames)
     {
+#if defined(PS2X_VR)
+        // The VR title's focus pause (the game holds while the headset isn't focused): silence, the SPU2 not run.
+        if (native_vr::held())
+        {
+            std::memset(buffer, 0, static_cast<size_t>(frames) * 4u);
+            return;
+        }
+#endif
         ps2_resume::testWait(); // (SOTC_TEST_SUSPEND: the audio output held as long as the suspend)
         namespace as = ps2x::iop::audio_stats;
         // audio_stats: the gap since the last call (the device's period is

@@ -18,6 +18,11 @@
 #include "runtime/native_tuning.h"
 #include "runtime/ps2_stats.h"
 #include "runtime/ps2_thread_load.h"
+#include "runtime/native_vr.h"
+#if defined(PS2X_VR)
+#include <sys/stat.h>
+#include <time.h>
+#endif
 
 #if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM)) || (defined(__linux__) && !defined(__ANDROID__))
 
@@ -2443,6 +2448,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             glUniform4fv(location, count, v);
         }
 #define G1U4(slot, v, count) (g1Fast ? uniform4g1((slot), (v), (count)) : uniform4((slot), (v), (count)))
+#if defined(PS2X_VR)
+#define VR_CLIP(d) vrClip(d) // the VR title's eye passes: the draw's clip taken to the eye
+#else
+#define VR_CLIP(d) (d).clip
+#endif
         // This frame's dynamic vertices (and the indices of the indexed ones).
         // Grown without clearing what is added (frameMesh hands out room
         // that is written once, in place).
@@ -3888,6 +3898,134 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             }
         }
 
+#if defined(PS2X_VR)
+        // ---- the VR title (runtime/native_vr.h): the recorded frame drawn again per eye at the display's rate ----
+        // A pass of render() for VR: Eye (the world with each draw's clip taken to the eye, the 2D left out except the
+        // full-screen veils), Hud (the 2D alone, over black or white, no effects), Cinema (everything, the eye matrix
+        // from the game's own camera and projection, from +-32 mm).
+        enum VrMode : int { kVrEye = 0, kVrHud = 1, kVrCinema = 2 };
+        struct VrPass
+        {
+            bool on = false;
+            int mode = kVrEye;
+            bool white = false; // a HUD pass over white (the other over black: the HUD's alpha from the two)
+            float G[16] = {};
+            native_vr::Intrinsics in;
+            uint64_t skipped2d = 0, veils = 0, eyeDraws = 0;
+        } vr;
+        float vrClipOut[16] = {};
+        uint64_t vrArenaUploaded = ~0ull; // the frame whose arena is in the GPU's buffer (the replays don't send it again)
+        native_vr::FrameCamera vrCam;     // the frame's camera (handed over with its draws)
+        // The draw's matrix for this pass.
+        const float *vrClip(const Draw &d)
+        {
+            if (!vr.on || d.state.screen || vr.mode == kVrHud)
+                return d.clip;
+            native_vr::eyeClip(vr.G, vr.in, d.clip, vrClipOut);
+            ++vr.eyeDraws;
+            return vrClipOut;
+        }
+        // A 2D draw over the whole screen (fades, the pause dim, the front fog): it stays in the eyes in VR.
+        bool vrVeil(const Planned &p) const
+        {
+            const Mesh *m = p.mesh;
+            if (!m || !m->dynamic || m->indexed || m->count == 0 || static_cast<size_t>(m->first) + m->count > arena.size())
+                return false;
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            const native_renderer::Vertex *v = arena.data() + m->first;
+            for (uint32_t i = 0; i < m->count; ++i)
+                x0 = std::min(x0, v[i].x), x1 = std::max(x1, v[i].x), y0 = std::min(y0, v[i].y), y1 = std::max(y1, v[i].y);
+            return x0 <= -0.98f && x1 >= 0.98f && y0 <= -0.98f && y1 >= 0.98f;
+        }
+        bool vrSkip(const Draw &d, const Planned &p)
+        {
+            if (d.state.previousFrame)
+                return true; // the motion trail reads the last picture shown: another pose's (off in VR)
+            if (vr.mode == kVrCinema)
+                return false;
+            const bool flat2d = d.state.screen && !d.state.screenDepthTest && !d.state.screenCopy;
+            if (vr.mode == kVrHud)
+                return !flat2d || vrVeil(p);
+            if (!flat2d)
+                return false;
+            if (vrVeil(p))
+            {
+                ++vr.veils;
+                return false;
+            }
+            ++vr.skipped2d;
+            return true;
+        }
+        // Every picture-sized target and the history that goes from one frame to the next, as one set: each eye (and
+        // the HUD and the cinema's eyes) has its own, swapped in for its pass, so no pass reads another's last frame.
+        struct VrSlot
+        {
+            Target colorPlain, color, background, backgroundSmall, reflection, refraction, refractionHalf, snapshot, shadowMask;
+            Target backgroundLow, reflectionLow, previous, prefix[3], hazeSmall, shownFrame[2], colorAlt, colorAltPlain, glowPrefix;
+            Target blurOut, blurOutPlain, glowLayer, glowSmall[4], glowLayerAlt, bloomTex[3], gsBloom[7], fxAtlas[2], bloomAtlas;
+            Target backgroundLow94, bloomShow;
+            GLuint previousTexture = 0;
+            int shownIndex = 0;
+            bool bloomHistory = false, bloomAtlasHistory = false, bgFlip94 = false, gsBloomHistory = false;
+            uint32_t width = 0, height = 0;
+        };
+        VrSlot vrSlots[6]; // 0, 1 the eyes; 2 the HUD over black, 5 over white; 3, 4 the cinema's eyes
+        void vrSwap(VrSlot &s)
+        {
+            std::swap(s.colorPlain, colorPlain), std::swap(s.color, color), std::swap(s.background, background);
+            std::swap(s.backgroundSmall, backgroundSmall), std::swap(s.reflection, reflection), std::swap(s.refraction, refraction);
+            std::swap(s.refractionHalf, refractionHalf), std::swap(s.snapshot, snapshot), std::swap(s.shadowMask, shadowMask);
+            std::swap(s.backgroundLow, backgroundLow), std::swap(s.reflectionLow, reflectionLow), std::swap(s.previous, previous);
+            for (int i = 0; i < 3; ++i)
+                std::swap(s.prefix[i], prefix[i]), std::swap(s.bloomTex[i], bloomTex[i]);
+            std::swap(s.hazeSmall, hazeSmall), std::swap(s.shownFrame[0], shownFrame[0]), std::swap(s.shownFrame[1], shownFrame[1]);
+            std::swap(s.colorAlt, colorAlt), std::swap(s.colorAltPlain, colorAltPlain), std::swap(s.glowPrefix, glowPrefix);
+            std::swap(s.blurOut, blurOut), std::swap(s.blurOutPlain, blurOutPlain), std::swap(s.glowLayer, glowLayer);
+            for (int i = 0; i < 4; ++i)
+                std::swap(s.glowSmall[i], glowSmall[i]);
+            std::swap(s.glowLayerAlt, glowLayerAlt);
+            for (int i = 0; i < 7; ++i)
+                std::swap(s.gsBloom[i], gsBloom[i]);
+            std::swap(s.fxAtlas[0], fxAtlas[0]), std::swap(s.fxAtlas[1], fxAtlas[1]), std::swap(s.bloomAtlas, bloomAtlas);
+            std::swap(s.backgroundLow94, backgroundLow94), std::swap(s.bloomShow, bloomShow);
+            std::swap(s.previousTexture, previousTexture), std::swap(s.shownIndex, shownIndex);
+            std::swap(s.bloomHistory, bloomHistory), std::swap(s.bloomAtlasHistory, bloomAtlasHistory), std::swap(s.bgFlip94, bgFlip94);
+            std::swap(s.gsBloomHistory, gsBloomHistory), std::swap(s.width, width), std::swap(s.height, height);
+            boundFbo = boundProgram = ~0u;
+        }
+        // One VR pass of the frame held: its slot's targets in, render(), the picture left in colorPlain (returned), out.
+        GLuint vrRender(int slot, int mode, const float G[16], const native_vr::Intrinsics &in, uint32_t w, uint32_t h, bool white = false)
+        {
+            vrSwap(vrSlots[slot]);
+            vr.on = true;
+            vr.mode = mode;
+            vr.white = white;
+            std::memcpy(vr.G, G, sizeof(vr.G));
+            vr.in = in;
+            native_renderer::Fog savedFog = fog;
+            native_renderer::Bloom savedBloom = bloom;
+            native_renderer::GlowComposite savedGlow = glow;
+            native_renderer::DepthOfField savedDof = dof;
+            std::vector<native_renderer::ScreenBlur> savedBlurs;
+            if (mode == kVrHud)
+            {
+                // the 2D alone: no fog, bloom, glow, depth of field or screen blur over it
+                fog.enabled = fog.vertexFog = false;
+                bloom.enabled = glow.enabled = dof.enabled = false;
+                savedBlurs.swap(blurs);
+            }
+            render(w, h);
+            const GLuint picture = colorPlain.texture;
+            if (mode == kVrHud)
+            {
+                fog = savedFog, bloom = savedBloom, glow = savedGlow, dof = savedDof;
+                blurs.swap(savedBlurs);
+            }
+            vr.on = false;
+            vrSwap(vrSlots[slot]);
+            return picture;
+        }
+#endif
         void render(uint32_t w, uint32_t h);
         void selfCheck(uint32_t w, uint32_t h)
         {
@@ -6071,6 +6209,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             std::sort(drawOrder.begin(), drawOrder.end());
         }
         planFrame();
+#if defined(PS2X_VR)
+        if (vr.on && vr.mode != kVrHud)
+            for (Planned &p : plan) // their w bounds are the game camera's, not the eye's: not used in VR
+                p.minW = p.maxW = -1.0f;
+#endif
         fat116Check(); // round 116 (SOTC_FAT116_CHECK)
         // The draws a pass may draw (not merged into an earlier one), in order.
         leaders.clear();
@@ -6087,7 +6230,14 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         const uint64_t arenaStart = phases.on ? native_renderer::nowUs() : 0u;
         if (phases.on)
             phases.arenaBytes += arena.size() * sizeof(native_renderer::Vertex) + indexArena.size() * sizeof(uint32_t);
-        if (!arena.empty() || !indexArena.empty())
+#if defined(PS2X_VR)
+        const bool arenaSent = vr.on && vrArenaUploaded == arenaFrame; // a VR replay: the frame's arena is on the GPU already
+        if (vr.on)
+            vrArenaUploaded = arenaFrame;
+#else
+        const bool arenaSent = false;
+#endif
+        if ((!arena.empty() || !indexArena.empty()) && !arenaSent)
         {
             // One upload for every dynamic mesh of the frame (in place of one
             // buffer allocated and filled per mesh: 100-250 a frame).
@@ -6201,7 +6351,14 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 else if (backgroundOnly && bgClearFog()) // the GS's frame starts from a sprite in FOGCOL under the sky (round 65e)
                     glClearColor(fog.colour[0], fog.colour[1], fog.colour[2], 1.0f);
                 else
+                {
+#if defined(PS2X_VR)
+                    const float c = vr.on && vr.mode == kVrHud && vr.white ? 1.0f : 0.0f; // the VR HUD over white (its alpha from the two)
+                    glClearColor(c, c, c, 1.0f);
+#else
                     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+#endif
+                }
 #if defined(PS2X_NATIVE_VITA)
                 glClearDepthf(1.0f);
 #else
@@ -6379,6 +6536,10 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                     resolveShadows();
                 if (!planned.mesh)
                     continue;
+#if defined(PS2X_VR)
+                if (vr.on && vrSkip(d, planned))
+                    continue;
+#endif
                 static const int skipKind = ps2_diag::env("SOTC_GL_DRAW_SKIP") ? std::atoi(ps2_diag::env("SOTC_GL_DRAW_SKIP")) : 0; // debugging (round 65e)
                 static const uint32_t skipMask = ps2_diag::env("SOTC_GL_DRAW_SKIP_MASK") ? static_cast<uint32_t>(std::strtoul(ps2_diag::env("SOTC_GL_DRAW_SKIP_MASK"), nullptr, 16)) : 0u;
                 if (skipMask && planned.mesh->dynamic && !planned.mesh->indexed && ((skipMask >> (d.state.order & 31u)) & 1u))
@@ -6633,7 +6794,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                     }
                 };
                 sendPalette();
-                G1U4(uClip, d.clip, 4);
+                G1U4(uClip, VR_CLIP(d), 4);
                 if (d.state.lit || d.state.fresnel) // read by the vertex program only then
                 {
                     G1U4(uDirections, d.state.light, 4);
@@ -7079,7 +7240,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                         // Round 75: through the SOFT program (its own uniforms).
                         useProgram(softSecond);
                         sendPalette();
-                        G1U4(uClip, d.clip, 4);
+                        G1U4(uClip, VR_CLIP(d), 4);
                         if (d.state.lit || d.state.fresnel)
                         {
                             G1U4(uDirections, d.state.light, 4);
@@ -8734,6 +8895,16 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
 #else
         const bool previousIsShown = false;
 #endif
+#if defined(PS2X_VR)
+        if (vr.on)
+        {
+            // A VR pass: the picture stays in colorPlain for the eye loop (no motion trail copy, no host present).
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            boundFbo = boundProgram = ~0u;
+            phaseEnd();
+            return;
+        }
+#endif
         if (!previousIsShown)
         {
             copy(colorPlain, previous);
@@ -9062,6 +9233,13 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         void setDepthOfField(const native_renderer::DepthOfField &dof) override { m_rec.dof = dof; }
         void endFrame(uint32_t width, uint32_t height) override
         {
+#if defined(PS2X_VR)
+            if (m_vr)
+            {
+                endFrameVr(width, height);
+                return;
+            }
+#endif
             const bool timed = native_renderer::tuning().frameTiming();
             const uint64_t start = timed ? native_renderer::nowUs() : 0u;
             z4br::Part z4Lock(z4br::kHoLock); // round Z4
@@ -9230,6 +9408,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             bool hold = false;
             std::vector<Renderer::Upload> uploads; // kept until handed over (uploads come between frames too)
             std::vector<Renderer::FrameMesh> frameMeshes;
+#if defined(PS2X_VR)
+            native_vr::FrameCamera cam; // the camera its draws were made with
+#endif
         };
 
         void clearFrame()
@@ -9612,6 +9793,24 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 for (const Renderer::Upload &u : m_side) // flushed, not applied yet
                     if (meshes || u.kind == Renderer::Upload::TextureKind)
                         (u.kind == Renderer::Upload::TextureKind ? m_keepTextures : m_keepMeshes).insert(u.id);
+#if defined(PS2X_VR)
+                if (m_vr) // the VR eye loop: the frame waiting to be picked up (r has the one on show)
+                {
+                    for (const Draw &d : m_pending.draws)
+                    {
+                        if (meshes)
+                            m_keepMeshes.insert(d.mesh);
+                        if (d.state.texture)
+                            m_keepTextures.insert(d.state.texture);
+                    }
+                    if (meshes)
+                        for (const uint64_t mesh : m_pending.extraMeshes)
+                            m_keepMeshes.insert(mesh);
+                    for (const Renderer::Upload &u : m_pending.uploads)
+                        if (meshes || u.kind == Renderer::Upload::TextureKind)
+                            (u.kind == Renderer::Upload::TextureKind ? m_keepTextures : m_keepMeshes).insert(u.id);
+                }
+#endif
             };
             const bool s9 = native_renderer::g_s9Evict;
             if (!s9)
@@ -9827,6 +10026,14 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             if (makeCurrent)
                 makeCurrent();
             const bool ok = !initThere || r->init();
+#if defined(PS2X_VR)
+            // The VR title: the OpenXR session on this context (the eye loop below draws the eyes). No runtime: flat.
+            if (ok && native_vr::enabled())
+            {
+                m_vr = native_vr::start(m_eyeW, m_eyeH);
+                std::fprintf(stderr, "[vr] %s\n", m_vr ? "eye loop on the render thread" : "no OpenXR session: the game runs flat");
+            }
+#endif
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_started = true;
@@ -9835,6 +10042,13 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             m_idle.notify_all();
             if (!ok)
                 return;
+#if defined(PS2X_VR)
+            if (m_vr)
+            {
+                vrLoop();
+                return;
+            }
+#endif
             for (;;)
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
@@ -9992,6 +10206,554 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             }
         }
 
+#if defined(PS2X_VR)
+        // ---- the VR title's eye loop (runtime/native_vr.h; docs/VR_ARCHITECTURE.md) ----
+        bool m_vr = false;
+        uint32_t m_eyeW = 0, m_eyeH = 0;
+        Recording m_pending; // the newest frame handed over, waiting for the eye loop's next pick-up
+
+        // The game thread's hand-over: the frame goes into m_pending (the eye loop draws r's meanwhile, so the game
+        // never waits for a picture, only for the eye loop to have taken the frame before: at most a display frame).
+        void endFrameVr(uint32_t width, uint32_t height)
+        {
+            native_vr::holdWhileUnfocused();
+            m_rec.cam = native_vr::takeFrameCamera();
+            std::unique_lock<std::mutex> lock(m_mutex);
+            {
+                ps2_load::Wait waiting(ps2_load::kSiteRender);
+                while (m_queued)
+                    m_idle.wait_for(lock, kRecheck);
+            }
+            std::swap(m_pending.draws, m_rec.draws);
+            std::swap(m_pending.extraMeshes, m_rec.extraMeshes);
+            std::swap(m_pending.arena, m_rec.arena);
+            std::swap(m_pending.indexArena, m_rec.indexArena);
+            std::swap(m_pending.palettes, m_rec.palettes);
+            std::swap(m_pending.blurs, m_rec.blurs);
+            m_pending.frameMeshes.swap(m_rec.frameMeshes);
+            m_pending.uploads.swap(m_rec.uploads); // (the pick-up left m_pending's empty)
+            m_pending.fog = m_rec.fog;
+            m_pending.bloom = m_rec.bloom;
+            m_pending.glow = m_rec.glow;
+            m_pending.dof = m_rec.dof;
+            m_pending.hold = m_rec.hold;
+            m_pending.cam = m_rec.cam;
+            m_rec.hold = false;
+            clearFrame();
+            m_rec.uploads.clear();
+            m_uploadPeak = std::max(m_uploadPeak, m_frameUploadBytes + m_recUploadBytes);
+            m_frameUploadBytes = m_recUploadBytes = 0;
+            m_width = width;
+            m_height = height;
+            ++m_handOvers;
+            m_queued = true;
+            // What no frame drew for a long time goes (evictKept), with the eye loop between its passes: it walks the
+            // render thread's maps. Its own test is the frame count's (every 256 frames past 1800); the budget and the
+            // heap's high mark aren't set on Linux.
+            if ((r->arenaFrame + 1u) % 256u == 0u)
+            {
+                while (m_busy)
+                    m_idle.wait_for(lock, kRecheck);
+                evictKept();
+            }
+            m_work.notify_one();
+        }
+
+        // The eye loop's take of the newest frame (between display frames): true when a new one came.
+        bool vrPickUp(bool &held)
+        {
+            bool fresh = false;
+            held = false;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                if (!m_side.empty())
+                {
+                    m_sideApplying.swap(m_side);
+                    m_sideBytes = 0;
+                }
+                if (m_queued)
+                {
+                    if (m_pending.hold)
+                    {
+                        // held (holdFrame): its uploads only, the frame on show stays
+                        r->uploads.swap(m_pending.uploads);
+                        m_pending.uploads.clear();
+                        held = true;
+                    }
+                    else
+                    {
+                        std::swap(r->draws, m_pending.draws);
+                        std::swap(r->extraMeshes, m_pending.extraMeshes);
+                        std::swap(r->arena, m_pending.arena);
+                        std::swap(r->indexArena, m_pending.indexArena);
+                        std::swap(r->palettes, m_pending.palettes);
+                        std::swap(r->blurs, m_pending.blurs);
+                        r->uploads.swap(m_pending.uploads);
+                        r->frameMeshes.swap(m_pending.frameMeshes);
+                        r->fog = m_pending.fog;
+                        r->bloom = m_pending.bloom;
+                        r->glow = m_pending.glow;
+                        r->dof = m_pending.dof;
+                        r->vrCam = m_pending.cam;
+                        r->bloomGameFrame = ps2_stats::vif1Chains.load(std::memory_order_relaxed);
+                        ++r->arenaFrame;
+                        fresh = true;
+                    }
+                    m_pending.draws.clear();
+                    m_pending.extraMeshes.clear();
+                    m_pending.arena.clear();
+                    m_pending.indexArena.clear();
+                    m_pending.palettes.clear();
+                    m_pending.blurs.clear();
+                    m_pending.frameMeshes.clear();
+                    m_pending.uploads.clear();
+                    m_pending.hold = false;
+                    m_queued = false;
+                    trimRecording();
+                }
+                m_busy = true;
+                m_idle.notify_all();
+            }
+            if (!m_sideApplying.empty())
+                r->applyUploadList(m_sideApplying);
+            if (fresh || held)
+            {
+                r->applyUploads();
+                if (fresh)
+                {
+                    if (!native_renderer::tuning().glFat116)
+                        r->expandDraws();
+                    r->buildMembers();
+                }
+            }
+            return fresh;
+        }
+        void vrIdle()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_busy = false;
+            m_idle.notify_all();
+        }
+
+        // The eye loop's own GL: a program drawing a textured quad from four clip-space corners (the eye copy, the
+        // cinema screen, the HUD plane, the HUD's alpha from its two pictures), a framebuffer for the swapchain
+        // images, the HUD's picture, GPU timestamps.
+        struct VrGl
+        {
+            GLuint program = 0, vao = 0, fbo = 0;
+            GLint uCorner = -1, uUV = -1, uMode = -1, uScale = -1, uTex = -1, uTex2 = -1;
+            Target hud; // the HUD's picture with its alpha (premultiplied)
+            GLuint queries[8] = {};
+            uint64_t queryFrame[4] = {};
+            bool queryUsed[4] = {};
+        } m_vgl;
+        bool vrGlInit()
+        {
+            static const char *vs = R"(#version 330 core
+uniform vec4 uCorner[4];
+uniform vec4 uUV[4];
+out vec2 vUV;
+void main()
+{
+    gl_Position = uCorner[gl_VertexID];
+    vUV = uUV[gl_VertexID].xy;
+}
+)";
+            static const char *fs = R"(#version 330 core
+in vec2 vUV;
+uniform sampler2D uTex, uTex2;
+uniform int uMode;
+uniform float uScale;
+out vec4 oColor;
+void main()
+{
+    if (uMode == 0) // a picture, opaque (the eye copy, the cinema)
+        oColor = vec4(texture(uTex, vUV).rgb * uScale, 1.0);
+    else if (uMode == 1) // a premultiplied picture over what's there (the HUD plane)
+        oColor = texture(uTex, vUV) * uScale;
+    else // the HUD's colour and alpha from its picture over black (uTex) and over white (uTex2)
+    {
+        vec3 b = texture(uTex, vUV).rgb, w = texture(uTex2, vUV).rgb;
+        float a = clamp(1.0 - dot(w - b, vec3(1.0 / 3.0)), 0.0, 1.0);
+        oColor = vec4(b, a);
+    }
+}
+)";
+            m_vgl.program = Renderer::program(vs, fs, {});
+            if (!m_vgl.program)
+                return false;
+            m_vgl.uCorner = glGetUniformLocation(m_vgl.program, "uCorner");
+            m_vgl.uUV = glGetUniformLocation(m_vgl.program, "uUV");
+            m_vgl.uMode = glGetUniformLocation(m_vgl.program, "uMode");
+            m_vgl.uScale = glGetUniformLocation(m_vgl.program, "uScale");
+            m_vgl.uTex = glGetUniformLocation(m_vgl.program, "uTex");
+            m_vgl.uTex2 = glGetUniformLocation(m_vgl.program, "uTex2");
+            glGenVertexArrays(1, &m_vgl.vao);
+            glGenFramebuffers(1, &m_vgl.fbo);
+            glGenQueries(8, m_vgl.queries);
+            return true;
+        }
+        // A quad: corners (top left, top right, bottom left, bottom right) in the target's clip space.
+        void vrQuad(const float corners[4][4], int mode, float scale, GLuint tex, GLuint tex2 = 0)
+        {
+            static const float uv[16] = {0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+            glUseProgram(m_vgl.program);
+            glBindVertexArray(m_vgl.vao);
+            glUniform4fv(m_vgl.uCorner, 4, &corners[0][0]);
+            glUniform4fv(m_vgl.uUV, 4, uv);
+            glUniform1i(m_vgl.uMode, mode);
+            glUniform1f(m_vgl.uScale, scale);
+            glUniform1i(m_vgl.uTex, 0);
+            glUniform1i(m_vgl.uTex2, 1);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, tex2);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        void vrFullQuad(int mode, float scale, GLuint tex, GLuint tex2 = 0)
+        {
+            static const float full[4][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {-1, -1, 0, 1}, {1, -1, 0, 1}};
+            vrQuad(full, mode, scale, tex, tex2);
+        }
+        // A play-space rectangle into an eye's clip space.
+        static void vrPanel(const native_vr::View &eye, const float corners[4][3], float out[4][4])
+        {
+            for (int k = 0; k < 4; ++k)
+            {
+                native_vr::project(eye, corners[k], out[k]);
+                out[k][2] = 0.0f; // depth unused (no depth test); kept inside the near and far planes
+            }
+        }
+        void vrBindImage(GLuint texture, uint32_t w, uint32_t h)
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, m_vgl.fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+            glViewport(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_STENCIL_TEST);
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_BLEND);
+            glDisable(GL_FRAMEBUFFER_SRGB); // the pictures are gamma-encoded already: copied as they are
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        }
+        // SOTC_VR_DUMP_EVERY: an eye image as the headset gets it, to a PPM (with the share of pure black pixels).
+        void vrDump(const char *what, uint64_t index, uint32_t w, uint32_t h, const char *note)
+        {
+            const char *dir = native_vr::settings().dumpDir ? native_vr::settings().dumpDir : "vr-dumps";
+            std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4u);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            char path[512];
+            std::snprintf(path, sizeof path, "%s/%s-%06llu.ppm", dir, what, static_cast<unsigned long long>(index));
+            uint64_t black = 0;
+            if (FILE *f = std::fopen(path, "wb"))
+            {
+                std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+                std::vector<uint8_t> line(static_cast<size_t>(w) * 3u);
+                for (uint32_t y = 0; y < h; ++y)
+                {
+                    const uint8_t *src = &px[static_cast<size_t>(h - 1u - y) * w * 4u];
+                    for (uint32_t x = 0; x < w; ++x)
+                    {
+                        std::memcpy(&line[x * 3u], &src[x * 4u], 3);
+                        black += (src[x * 4u] | src[x * 4u + 1] | src[x * 4u + 2]) == 0 ? 1u : 0u;
+                    }
+                    std::fwrite(line.data(), 1, line.size(), f);
+                }
+                std::fclose(f);
+            }
+            std::fprintf(stderr, "[vr-dump] %s: %ux%u, black %.1f%% %s\n", path, w, h, 100.0 * black / (static_cast<double>(w) * h), note ? note : "");
+        }
+
+        void vrLoop()
+        {
+            ThreadNaming::SetCurrentThreadName("VREyes");
+            if (!vrGlInit())
+                std::fprintf(stderr, "[vr] the eye loop's GL program didn't build\n");
+            const native_vr::Settings &s = native_vr::settings();
+            if (s.dumpEvery && s.dumpDir)
+                mkdir(s.dumpDir, 0755);
+            using native_vr::EyeMode;
+            int scene = -1;          // shown: 0 gameplay, 1 cinema (cutscenes, menus without the world)
+            int wantCinema = 0;      // fresh frames in a row that want the other scene
+            double switchAt = -1;    // the fade's start
+            float cinemaYaw = 0, cinemaHeight = 0;
+            bool haveFrame = false, hudValid = false;
+            GLuint cinemaPic[2] = {0, 0};
+            float prevG[2][16] = {};
+            bool prevValid = false;
+            float prevHeadQ[4] = {0, 0, 0, 1};
+            double prevT = 0;
+            uint64_t lastGameFrame = 0;
+            native_vr::Intrinsics in;
+            int qi = 0;
+            for (;;)
+            {
+                native_vr::Frame f;
+                const bool began = native_vr::beginFrame(f);
+                if (!began && native_vr::quit())
+                    break;
+                const double cpu0 = [] { timespec t{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
+                bool held = false;
+                const bool fresh = vrPickUp(held);
+                if (fresh)
+                {
+                    haveFrame = true;
+                    hudValid = false;
+                    in = native_vr::intrinsics(r->vrCam);
+                    // The scene: the cinema while the cinema bars are up or the frame has no world (menus, logos).
+                    uint32_t world = 0;
+                    for (const Draw &d : r->draws)
+                        world += !d.state.screen ? 1u : 0u;
+                    const bool cinemaNow = s.eyeMode == EyeMode::Identity || !in.ok || world == 0u || (s.cinema && r->vrCam.bars > 0.02f);
+                    const int want = cinemaNow ? 1 : 0;
+                    if (scene < 0)
+                        scene = want, switchAt = f.now;
+                    else if (want != scene)
+                    {
+                        // into the cinema at once, back to gameplay after 8 frames without it (a cut's last frames)
+                        if (++wantCinema >= (want == 1 ? 1 : 8))
+                        {
+                            scene = want;
+                            switchAt = f.now;
+                            wantCinema = 0;
+                            std::fprintf(stderr, "[vr] scene: %s from game frame %llu (bars %.2f, world draws %u)\n", scene ? "cinema" : "gameplay",
+                                         static_cast<unsigned long long>(r->vrCam.gameFrame), r->vrCam.bars, world);
+                        }
+                    }
+                    else
+                        wantCinema = 0;
+                    if (scene == 1 && switchAt == f.now)
+                    {
+                        // the screen goes where the head looks as the cinema opens
+                        cinemaYaw = native_vr::headYaw(f.head);
+                        cinemaHeight = f.head.pos[1];
+                    }
+                }
+                if (f.recentred)
+                    cinemaYaw = 0.0f, cinemaHeight = f.head.pos[1];
+                bool drawn = false;
+                double gpuMs = 0.0;
+                const uint32_t ew = m_eyeW, eh = m_eyeH;
+                if (began && f.render && !(haveFrame && in.ok))
+                {
+                    // Nothing of the game's yet: the projection layer goes out black (never no layer at all).
+                    for (int e = 0; e < 2; ++e)
+                        if (const GLuint image = native_vr::acquire(e))
+                        {
+                            vrBindImage(image, ew, eh);
+                            glClearColor(0, 0, 0, 1);
+                            glClear(GL_COLOR_BUFFER_BIT);
+                        }
+                    glFinish();
+                    native_vr::release(0);
+                    native_vr::release(1);
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    r->boundFbo = r->boundProgram = ~0u;
+                    drawn = true;
+                }
+                if (began && f.render && haveFrame && in.ok)
+                {
+                    const float fade = switchAt < 0 ? 1.0f : static_cast<float>(std::clamp((f.now - switchAt - 0.25) / 0.35, 0.0, 1.0));
+                    // GPU timestamps around the frame's work, read 3 frames later
+                    const int slot = qi & 3;
+                    if (m_vgl.queryUsed[slot])
+                    {
+                        GLuint avail = 0;
+                        glGetQueryObjectuiv(m_vgl.queries[slot * 2 + 1], GL_QUERY_RESULT_AVAILABLE, &avail);
+                        if (avail)
+                        {
+                            GLuint64 t0 = 0, t1 = 0;
+                            glGetQueryObjectui64v(m_vgl.queries[slot * 2], GL_QUERY_RESULT, &t0);
+                            glGetQueryObjectui64v(m_vgl.queries[slot * 2 + 1], GL_QUERY_RESULT, &t1);
+                            gpuMs = t1 > t0 ? (t1 - t0) / 1e6 : 0.0;
+                        }
+                    }
+                    glQueryCounter(m_vgl.queries[slot * 2], GL_TIMESTAMP);
+                    // The pictures that follow only the game frame: the HUD (gameplay) and the cinema's two eyes.
+                    if (scene == 0 && !hudValid)
+                    {
+                        const uint32_t hw = static_cast<uint32_t>(512.0f * s.hudScale), hh = static_cast<uint32_t>(448.0f * s.hudScale);
+                        float none[16] = {};
+                        const GLuint overBlack = r->vrRender(2, Renderer::kVrHud, none, in, hw, hh, false);
+                        // the second picture over white goes into a slot of its own (5) so both stay
+                        const GLuint overWhite = r->vrRender(5, Renderer::kVrHud, none, in, hw, hh, true);
+                        if (m_vgl.hud.width != hw || m_vgl.hud.height != hh)
+                            Renderer::makeTarget(m_vgl.hud, hw, hh, false);
+                        vrBindImage(m_vgl.hud.texture, hw, hh);
+                        vrFullQuad(2, 1.0f, overBlack, overWhite);
+                        hudValid = true;
+                    }
+                    if (scene == 1 && (fresh || !cinemaPic[0]))
+                    {
+                        const EyeMode mode = s.eyeMode == EyeMode::Identity ? EyeMode::Identity : EyeMode::Cinema;
+                        for (int e = 0; e < 2; ++e)
+                        {
+                            float G[16];
+                            native_vr::eyeMatrix(in, f.eye[e], e, mode, G);
+                            // at most 2x (1024 x 896): the screen is about 60 degrees of an eye image
+                            const uint32_t cw = std::min<uint32_t>(m_width, 1024u), ch = std::min<uint32_t>(m_height, 896u);
+                            cinemaPic[e] = r->vrRender(3 + e, Renderer::kVrCinema, G, in, cw, ch);
+                        }
+                        if (s.eyeMode == EyeMode::Identity && s.dumpEvery && f.index % static_cast<uint64_t>(s.dumpEvery) == 0u)
+                        {
+                            // The replay's purity gate: both eyes drawn with the game's own view from their own targets
+                            // must be the same picture, pixel for pixel.
+                            const uint32_t cw = std::min<uint32_t>(m_width, 1024u), ch = std::min<uint32_t>(m_height, 896u);
+                            std::vector<uint8_t> a(static_cast<size_t>(cw) * ch * 4u), b(a.size());
+                            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                            glBindTexture(GL_TEXTURE_2D, cinemaPic[0]);
+                            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, a.data());
+                            glBindTexture(GL_TEXTURE_2D, cinemaPic[1]);
+                            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+                            uint64_t differ = 0;
+                            for (size_t i = 0; i < a.size(); i += 4)
+                                differ += (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) ? 1u : 0u;
+                            std::fprintf(stderr, "[vr-identity] game frame %llu: left and right differ in %llu of %u pixels\n",
+                                         static_cast<unsigned long long>(r->vrCam.gameFrame), static_cast<unsigned long long>(differ), cw * ch);
+                        }
+                    }
+                    GLuint image[2] = {native_vr::acquire(0), native_vr::acquire(1)};
+                    const bool dumpNow = s.dumpEvery && s.dumpDir && f.index % static_cast<uint64_t>(s.dumpEvery) == 0u;
+                    double steadyStats[2][6] = {};
+                    int steadyN = 0;
+                    for (int e = 0; e < 2 && image[0] && image[1]; ++e)
+                    {
+                        float G[16];
+                        if (scene == 0)
+                        {
+                            native_vr::eyeMatrix(in, f.eye[e], e, EyeMode::Gameplay, G);
+                            const GLuint pic = r->vrRender(e, Renderer::kVrEye, G, in, ew, eh);
+                            vrBindImage(image[e], ew, eh);
+                            vrFullQuad(0, fade, pic);
+                            if (hudValid)
+                            {
+                                float hc[4][3], q[4][4];
+                                native_vr::hudCorners(f.head, 0.75f, hc);
+                                vrPanel(f.eye[e], hc, q);
+                                glEnable(GL_BLEND);
+                                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                vrQuad(q, 1, fade, m_vgl.hud.texture);
+                                glDisable(GL_BLEND);
+                            }
+                            if (s.steady)
+                            {
+                                // The world's steadiness: static points of this frame's world as the eye shows them against
+                                // where they belong for the pose this eye goes out with (native_vr::steadyStats).
+                                std::vector<native_vr::SteadyPoint> pts;
+                                const size_t step = std::max<size_t>(1u, r->draws.size() / 24u);
+                                for (size_t k = 0; k < r->draws.size() && pts.size() < 192u; k += step)
+                                {
+                                    const Draw &d = r->draws[k];
+                                    if (d.state.screen || d.state.background || d.state.shadowVolume || d.state.reflectionSource || d.state.order < 2u ||
+                                        d.state.order > 7u)
+                                        continue;
+                                    const Mesh *m = r->meshes.find(d.mesh);
+                                    if (!m || m->dynamic || m->skinned || !m->box)
+                                        continue;
+                                    for (int c = 0; c < 8; ++c)
+                                    {
+                                        native_vr::SteadyPoint p;
+                                        p.clip = d.clip;
+                                        p.v[0] = (c & 1) ? m->hi[0] : m->lo[0];
+                                        p.v[1] = (c & 2) ? m->hi[1] : m->lo[1];
+                                        p.v[2] = (c & 4) ? m->hi[2] : m->lo[2];
+                                        pts.push_back(p);
+                                    }
+                                }
+                                if (!pts.empty())
+                                {
+                                    native_vr::steadyStats(in, r->vrCam, f.eye[e], G, prevValid ? prevG[e] : G, pts.data(), static_cast<int>(pts.size()), steadyStats[e]);
+                                    steadyN = static_cast<int>(pts.size());
+                                }
+                            }
+                            std::memcpy(prevG[e], G, sizeof(G));
+                        }
+                        else
+                        {
+                            vrBindImage(image[e], ew, eh);
+                            glClearColor(0, 0, 0, 1);
+                            glClear(GL_COLOR_BUFFER_BIT);
+                            float cc[4][3], q[4][4];
+                            native_vr::cinemaCorners(cinemaYaw, cinemaHeight, 0.75f, cc); // the picture is shown 4:3
+                            vrPanel(f.eye[e], cc, q);
+                            vrQuad(q, 0, fade, cinemaPic[e]);
+                        }
+                        if (dumpNow)
+                        {
+                            char note[160];
+                            std::snprintf(note, sizeof note, "(%s, game frame %llu, eye frame %llu, head yaw %.1f)", scene ? "cinema" : "gameplay",
+                                          static_cast<unsigned long long>(r->vrCam.gameFrame), static_cast<unsigned long long>(f.index),
+                                          native_vr::headYaw(f.head) * 57.29578);
+                            vrDump(e ? "vr-eye1" : "vr-eye0", f.index, ew, eh, note);
+                            if (e == 1 && scene == 0 && hudValid)
+                            {
+                                vrBindImage(m_vgl.hud.texture, m_vgl.hud.width, m_vgl.hud.height);
+                                vrDump("vr-hud", f.index, m_vgl.hud.width, m_vgl.hud.height, "(premultiplied colour)");
+                            }
+                        }
+                        glFlush(); // each eye handed to the GPU as soon as it's drawn
+                    }
+                    glQueryCounter(m_vgl.queries[slot * 2 + 1], GL_TIMESTAMP);
+                    m_vgl.queryUsed[slot] = true;
+                    ++qi;
+                    glFinish(); // SteamVR's GL path doesn't wait for our GL work itself (performance-and-graphics.md)
+                    native_vr::release(0);
+                    native_vr::release(1);
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    glBindVertexArray(r->vao);
+                    r->boundFbo = r->boundProgram = ~0u;
+                    drawn = image[0] && image[1];
+                    if (s.steady && scene == 0)
+                    {
+                        // head speed from the head's turn since the last eye frame
+                        const float *q = f.head.quat;
+                        const float dot = std::fabs(q[0] * prevHeadQ[0] + q[1] * prevHeadQ[1] + q[2] * prevHeadQ[2] + q[3] * prevHeadQ[3]);
+                        const double ang = 2.0 * std::acos(std::min(1.0f, dot)) * 57.29578;
+                        const double speed = prevT > 0 && f.now > prevT ? ang / (f.now - prevT) : 0.0;
+                        char line[256];
+                        std::snprintf(line, sizeof line, "S %llu %llu %d %.1f %d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                                      static_cast<unsigned long long>(f.index), static_cast<unsigned long long>(r->vrCam.gameFrame), fresh ? 1 : 0, speed, steadyN,
+                                      steadyStats[0][0], steadyStats[0][1], steadyStats[0][2], steadyStats[1][0], steadyStats[1][1], steadyStats[1][2],
+                                      steadyStats[0][3], steadyStats[0][4], steadyStats[0][5], steadyStats[1][3], steadyStats[1][4], steadyStats[1][5]);
+                        native_vr::steadyLine(line);
+                        prevValid = true;
+                    }
+                    std::memcpy(prevHeadQ, f.head.quat, sizeof(prevHeadQ));
+                    prevT = f.now;
+                }
+                if (fresh)
+                {
+                    r->evictUnused();
+                    lastGameFrame = r->vrCam.gameFrame;
+                }
+                vrIdle();
+                if (began)
+                    native_vr::endFrame(f, drawn, ew, eh);
+                const double cpu1 = [] { timespec t{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
+                if (began)
+                    native_vr::notePerf((cpu1 - cpu0) * 1e3, gpuMs, 0.0, fresh, ew, eh, !drawn ? "flat" : scene ? "cinema" : "play");
+            }
+            (void)lastGameFrame;
+            native_vr::stop();
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_busy = false;
+                m_idle.notify_all();
+            }
+            if (native_vr::testRun())
+            {
+                std::fprintf(stderr, "[vr] the run ends here\n");
+                std::fflush(nullptr);
+                std::_Exit(0);
+            }
+            // Otherwise the session ended (SteamVR quit the app): exit as the window's close would.
+            std::fflush(nullptr);
+            std::_Exit(0);
+        }
+#endif
         Renderer *r;
         // The game thread's.
         Recording m_rec;

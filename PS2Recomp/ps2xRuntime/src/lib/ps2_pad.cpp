@@ -11,6 +11,7 @@
 #include <vector>
 #include <cstdlib>
 #include "runtime/ps2_pad.h"
+#include "runtime/native_vr.h"
 #include "runtime/ps2_stats.h"
 #include "ps2_host_backend.h"
 #include <cstring>
@@ -198,6 +199,41 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         data[5] = toByte(ry);
     }
 
+#if defined(PS2X_VR)
+    // The VR title: the Frame's controllers through OpenXR (runtime/native_vr.h) as this pad, OR-ed with the gamepad
+    // and the keyboard, each stick whichever is further from rest.
+    {
+        uint32_t vb = 0;
+        float va[4] = {};
+        if (native_vr::pad(vb, va))
+        {
+            static const std::pair<uint32_t, uint16_t> kMap[] = {
+                {native_vr::kCross, PAD_CROSS}, {native_vr::kCircle, PAD_CIRCLE}, {native_vr::kSquare, PAD_SQUARE}, {native_vr::kTriangle, PAD_TRIANGLE},
+                {native_vr::kL1, PAD_L1},       {native_vr::kR1, PAD_R1},         {native_vr::kL2, PAD_L2},         {native_vr::kR2, PAD_R2},
+                {native_vr::kL3, PAD_L3},       {native_vr::kR3, PAD_R3},         {native_vr::kStart, PAD_START},   {native_vr::kSelect, PAD_SELECT},
+                {native_vr::kUp, PAD_UP},       {native_vr::kDown, PAD_DOWN},     {native_vr::kLeft, PAD_LEFT},     {native_vr::kRight, PAD_RIGHT},
+            };
+            for (const auto &[bit, pad] : kMap)
+                if (vb & bit)
+                    clearBit(pad);
+            const auto stick = [&](float x, float y, int xi, int yi)
+            {
+                const float m = std::sqrt(x * x + y * y), dz = 0.18f;
+                if (m <= dz)
+                    return;
+                const float k = std::min(1.0f, (m - dz) / (1.0f - dz)) / m;
+                const uint8_t bx = static_cast<uint8_t>(std::clamp(128.0f + x * k * 127.5f, 0.0f, 255.0f));
+                const uint8_t by = static_cast<uint8_t>(std::clamp(128.0f + y * k * 127.5f, 0.0f, 255.0f));
+                if (std::abs(bx - 128) > std::abs(static_cast<int>(data[xi]) - 128))
+                    data[xi] = bx;
+                if (std::abs(by - 128) > std::abs(static_cast<int>(data[yi]) - 128))
+                    data[yi] = by;
+            };
+            stick(va[0], va[1], 6, 7);
+            stick(va[2], va[3], 4, 5);
+        }
+    }
+#endif
     // Keyboard, laid out like an arcade panel (works alongside a gamepad):
     //   WASD = left stick, arrows = D-pad
     //   Y U I O = Square Triangle L1 L2 (top row)

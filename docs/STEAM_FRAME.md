@@ -199,3 +199,21 @@ From the settings table (`native_renderer::tuningItems`, the items marked Metal-
 - The shared-texture present is already the shape an eye swapchain needs: the render thread finishes a picture, fences
   it, and someone else consumes it. Two eyes at 3x would be about the GPU's whole budget going by the clock here, so
   plan for 2x or foveation.
+
+## The VR title (2026-11-28)
+
+The same package installs a second time as `SotCFrameVR` (app id 2994949721 on this Frame, per-app SteamVR refresh
+72 Hz). Its launcher turns VR on by the folder's name (`SOTC_VR=1`, 1024 x 1024 eyes) and plays from the flat title's
+disc when its own play folder has none. docs/VR_ARCHITECTURE.md has the design and the numbers.
+
+```sh
+FRAME_TITLE=SotCFrameVR tools/steam_frame/frame.sh install ~/build/sotc-frame/package/SotCFrame
+ssh frame /opt/steamvr/bin/linuxarm64/vrcmd --set-settings-float steam.app.<appid>.preferredRefreshRate 72   # once, booked
+```
+
+- build.sh also builds Khronos' OpenXR loader (SDK 1.1.63, the God Hand pin) into `lib/libopenxr_loader.so.1`; celosia
+  opens it with dlopen only in the VR title, so `SotCFrame` runs exactly as before.
+- Unattended VR runs go through frame.sh with `FRAME_TITLE=SotCFrameVR` and a diag.env carrying
+  `SOTC_VR_FORCE_RENDER=1` and the other test keys (VR_ARCHITECTURE.md, Settings and diagnostics). A test run quits by
+  itself if the session goes visible or focused.
+- `tools/steam_frame/vr_steady.py steady.txt` makes the steadiness table from a run's `SOTC_VR_STEADY` file.
