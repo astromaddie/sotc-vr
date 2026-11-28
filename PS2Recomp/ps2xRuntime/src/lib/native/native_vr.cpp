@@ -1398,6 +1398,13 @@ namespace native_vr
     bool running() { return x.exists; }
     bool quit() { return x.quit.load(); }
 
+    // SOTC_VR_AHEAD (default on): the GL backend draws the gameplay eyes one display frame ahead, so the views are
+    // located for the frame after this one's display time.
+    static bool aheadOn()
+    {
+        static const bool on = !std::getenv("SOTC_VR_AHEAD") || std::atoi(std::getenv("SOTC_VR_AHEAD")) != 0;
+        return on;
+    }
     bool beginFrame(Frame &f)
     {
         f = Frame{};
@@ -1473,7 +1480,7 @@ namespace native_vr
         {
             XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
             li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-            li.displayTime = f.displayTime;
+            li.displayTime = f.displayTime + (aheadOn() ? f.period : 0); // (drawn one frame ahead: located for the frame it goes out in)
             li.space = x.local;
             XrViewState vs{XR_TYPE_VIEW_STATE};
             uint32_t vn = 0;
@@ -1499,7 +1506,7 @@ namespace native_vr
         {
             if (x.t0 < 0)
                 x.t0 = now;
-            syntheticHead(now - x.t0, headQ, headP);
+            syntheticHead(now - x.t0 + (aheadOn() ? f.period / 1e9 : 0.0), headQ, headP);
             for (int e = 0; e < 2; ++e)
             {
                 const float off[3] = {e == 0 ? -0.032f : 0.032f, 0, 0};

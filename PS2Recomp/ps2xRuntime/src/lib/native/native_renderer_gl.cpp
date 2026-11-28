@@ -11476,6 +11476,11 @@ void main()
         // SOTC_VR_STEREO_AB (a test run): every gameplay frame drawn the two-pass way too (slots 0 / 1) and again
         // (slots 7 / 8: the run-to-run floor); at the dump frames, the pixels compared and the pictures dumped.
         uint64_t m_mvCalls = 0; // the last stereo render's draw calls
+        bool m_pend = false;         // SOTC_VR_AHEAD: pictures drawn last turn, waiting to go out
+        GLuint m_pendPics[2] = {0, 0};
+        native_vr::Frame m_pendF;    // the views they were drawn for
+        double m_fenceWaitS = 0;
+        uint64_t m_fenceWaits = 0, m_aheadFrames = 0;
         bool m_abReady = false;  // the A/B's two-pass slots have their targets
         void vrStereoAB(const float Gs[2][16], const native_vr::Intrinsics &in, uint32_t w, uint32_t h, const GLuint mv[2], bool dump, uint64_t index)
         {
@@ -11622,6 +11627,8 @@ void main()
                 if (f.recentred)
                     cinemaYaw = 0.0f, cinemaHeight = f.head.pos[1];
                 bool drawn = false;
+                native_vr::Frame submitF;
+                bool useSubmit = false;
                 double gpuMs = 0.0;
                 const uint32_t ew = m_eyeW, eh = m_eyeH;
                 if (began && f.render && !(haveFrame && in.ok))
@@ -11719,6 +11726,15 @@ void main()
                     // SOTC_VR_STEREO=twopass or it isn't available; then each eye copied out with its HUD.
                     float Gs[2][16];
                     GLuint pics[2] = {0, 0};
+                    // SOTC_VR_AHEAD (round 3): the gameplay eyes drawn one display frame ahead. Each turn copies out the
+                    // pictures drawn last turn (for this display time) and then records the next ones, so Zink records
+                    // frame N+1 while the GPU finishes N; the wait before the release only covers the copies.
+                    static const bool aheadOn = !std::getenv("SOTC_VR_AHEAD") || std::atoi(std::getenv("SOTC_VR_AHEAD")) != 0;
+                    const bool ahead = aheadOn && scene == 0;
+                    if (!ahead)
+                        m_pend = false;
+                    auto renderPics = [&]
+                    {
                     if (scene == 0 && image[0] && image[1])
                     {
                         static const bool twoPass = std::getenv("SOTC_VR_STEREO") && std::strcmp(std::getenv("SOTC_VR_STEREO"), "twopass") == 0;
@@ -11753,25 +11769,9 @@ void main()
                             m_abReady = true; // (the first one only makes the two-pass slots' targets)
                         }
                     }
-                    for (int e = 0; e < 2 && image[0] && image[1]; ++e)
+                    for (int e = 0; e < 2 && scene == 0 && image[0] && image[1]; ++e)
                     {
-                        float G[16];
-                        if (scene == 0)
-                        {
-                            std::memcpy(G, Gs[e], sizeof(G));
-                            const GLuint pic = pics[e];
-                            vrBindImage(image[e], ew, eh);
-                            vrFullQuad(0, fade, pic);
-                            if (hudValid)
-                            {
-                                float hc[4][3], q[4][4];
-                                native_vr::hudCorners(f.head, 0.75f, hc);
-                                vrPanel(f.eye[e], hc, q);
-                                glEnable(GL_BLEND);
-                                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                                vrQuad(q, 1, fade, m_vgl.hud.texture);
-                                glDisable(GL_BLEND);
-                            }
+                        const float *G = Gs[e];
                             if (s.steady)
                             {
                                 // The world's steadiness: static points of this frame's world as the eye shows them against
@@ -11803,7 +11803,37 @@ void main()
                                     steadyN = static_cast<int>(pts.size());
                                 }
                             }
-                            std::memcpy(prevG[e], G, sizeof(G));
+                            std::memcpy(prevG[e], G, sizeof(float) * 16);
+                    }
+                    };
+                    // What goes out this turn: this turn's pictures, or (ahead) last turn's, with the views they were drawn for.
+                    if (!ahead)
+                        renderPics();
+                    const native_vr::Frame &outF = ahead ? m_pendF : f;
+                    const GLuint *outPics = ahead ? m_pendPics : pics;
+                    const bool haveOut = !ahead || m_pend;
+                    for (int e = 0; e < 2 && image[0] && image[1]; ++e)
+                    {
+                        if (scene == 0)
+                        {
+                            vrBindImage(image[e], ew, eh);
+                            if (haveOut)
+                                vrFullQuad(0, fade, outPics[e]);
+                            else
+                            {
+                                glClearColor(0, 0, 0, 1);
+                                glClear(GL_COLOR_BUFFER_BIT);
+                            }
+                            if (hudValid && haveOut)
+                            {
+                                float hc[4][3], q[4][4];
+                                native_vr::hudCorners(outF.head, 0.75f, hc);
+                                vrPanel(outF.eye[e], hc, q);
+                                glEnable(GL_BLEND);
+                                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                vrQuad(q, 1, fade, m_vgl.hud.texture);
+                                glDisable(GL_BLEND);
+                            }
                         }
                         else
                         {
@@ -11830,16 +11860,49 @@ void main()
                         }
                         glFlush(); // each eye handed to the GPU as soon as it's drawn
                     }
-                    glQueryCounter(m_vgl.queries[slot * 2 + 1], GL_TIMESTAMP);
-                    m_vgl.queryUsed[slot] = true;
-                    ++qi;
-                    glFinish(); // SteamVR's GL path doesn't wait for our GL work itself (performance-and-graphics.md)
+                    if (ahead)
+                    {
+                        // The copies fenced and handed over; the next pictures recorded while the GPU works through the
+                        // last ones and the copies; then the wait, for the copies only (and so all before them).
+                        GLsync copied = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                        glFlush();
+                        renderPics();
+                        glQueryCounter(m_vgl.queries[slot * 2 + 1], GL_TIMESTAMP);
+                        m_vgl.queryUsed[slot] = true;
+                        ++qi;
+                        glFlush();
+                        const double w0 = [] { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
+                        glClientWaitSync(copied, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                        glDeleteSync(copied);
+                        m_fenceWaitS += [] { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }() - w0;
+                        ++m_fenceWaits;
+                    }
+                    else
+                    {
+                        glQueryCounter(m_vgl.queries[slot * 2 + 1], GL_TIMESTAMP);
+                        m_vgl.queryUsed[slot] = true;
+                        ++qi;
+                        glFinish(); // SteamVR's GL path doesn't wait for our GL work itself (performance-and-graphics.md)
+                    }
                     native_vr::release(0);
                     native_vr::release(1);
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     glBindVertexArray(r->vao);
                     r->boundFbo = r->boundProgram = ~0u;
-                    drawn = image[0] && image[1];
+                    drawn = image[0] && image[1] && haveOut;
+                    if (ahead)
+                    {
+                        // what goes out now: last turn's views; this turn's pictures wait for the next one
+                        submitF = f;
+                        for (int e = 0; e < 2; ++e)
+                            submitF.eye[e] = m_pendF.eye[e];
+                        submitF.head = m_pendF.head;
+                        useSubmit = true;
+                        m_pendF = f;
+                        m_pendPics[0] = pics[0], m_pendPics[1] = pics[1];
+                        m_pend = pics[0] && pics[1];
+                        m_aheadFrames += 1;
+                    }
                     if (s.steady && scene == 0)
                     {
                         // head speed from the head's turn since the last eye frame
@@ -11865,7 +11928,13 @@ void main()
                 }
                 vrIdle();
                 if (began)
-                    native_vr::endFrame(f, drawn, ew, eh);
+                    native_vr::endFrame(useSubmit ? submitF : f, drawn, ew, eh);
+                if (m_fenceWaits >= 600)
+                {
+                    std::fprintf(stderr, "[vr-ahead] %llu frames drawn one ahead; the wait before the release %.2f ms a frame\n",
+                                 static_cast<unsigned long long>(m_aheadFrames), m_fenceWaitS * 1e3 / m_fenceWaits);
+                    m_fenceWaitS = 0, m_fenceWaits = 0;
+                }
                 const double cpu1 = [] { timespec t{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
                 if (began)
                     native_vr::notePerf((cpu1 - cpu0) * 1e3, gpuMs, 0.0, fresh, ew, eh, !drawn ? "flat" : scene ? "cinema" : "play", worldDraws);
