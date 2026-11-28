@@ -10702,7 +10702,7 @@ void main()
             z4Swap.close();
             z4br::Part z4Evict(z4br::kHoEvict);
             evictKept();
-            trimRecording();
+            trimRecording(r->arena.size(), r->indexArena.size(), r->draws.size() + r->extraMeshes.size());
             if (m_memLog && native_renderer::nowUs() >= m_nextMemLog)
             {
                 m_nextMemLog = native_renderer::nowUs() + 5000000u;
@@ -10865,11 +10865,16 @@ void main()
         // The recording's arenas and draw list grow to the largest frame and
         // kept that size: given back when the last ~600 frames needed less
         // than half (a scene's peak does not stay for the rest of the run).
-        void trimRecording()
+        // The sizes are the frame just handed over's. It changes m_rec, so it
+        // runs on the game thread at the hand-over, with the recording empty
+        // (the VR eye loop used to run it at its pick-up while the game thread
+        // and the hook worker recorded into m_rec: the heap corruption).
+        uint64_t m_trims = 0, m_trimsBusy = 0;
+        void trimRecording(size_t frameVertices, size_t frameIndices, size_t frameDraws)
         {
-            m_vertexPeak = std::max(m_vertexPeak, r->arena.size());
-            m_indexPeak = std::max(m_indexPeak, r->indexArena.size());
-            m_drawPeak = std::max(m_drawPeak, r->draws.size() + r->extraMeshes.size());
+            m_vertexPeak = std::max(m_vertexPeak, frameVertices);
+            m_indexPeak = std::max(m_indexPeak, frameIndices);
+            m_drawPeak = std::max(m_drawPeak, frameDraws);
             if (++m_trimFrames >= 600u)
             {
                 m_vertexPeakPrev = m_vertexPeak;
@@ -10878,8 +10883,22 @@ void main()
                 m_vertexPeak = m_indexPeak = m_drawPeak = 0;
                 m_trimFrames = 0;
             }
-            const size_t vertices = std::max(m_vertexPeak, m_vertexPeakPrev), indices = std::max(m_indexPeak, m_indexPeakPrev),
-                         draws = std::max(m_drawPeak, m_drawPeakPrev);
+            // SOTC_TRIM_STRESS=1 (testing): every trim taken as if the last frames had been empty.
+            static const bool stress = ps2_diag::env("SOTC_TRIM_STRESS") && std::atoi(ps2_diag::env("SOTC_TRIM_STRESS")) != 0;
+            const size_t vertices = stress ? 0u : std::max(m_vertexPeak, m_vertexPeakPrev), indices = stress ? 0u : std::max(m_indexPeak, m_indexPeakPrev),
+                         draws = stress ? 0u : std::max(m_drawPeak, m_drawPeakPrev);
+            const bool trims = m_rec.arena.capacity > vertices * 2u + 65536u || m_rec.indexArena.capacity > indices * 2u + 65536u ||
+                               m_rec.draws.capacity() > draws * 2u + 1024u;
+            if (trims)
+            {
+                ++m_trims;
+                const size_t had = m_rec.draws.size() + m_rec.arena.size() + m_rec.uploads.size();
+                m_trimsBusy += had ? 1u : 0u;
+                if (m_trims <= 3u || m_trims % 600u == 0u)
+                    std::fprintf(stderr, "[gl-trim] %llu trims of the recording, %llu with it in use (draws %zu, vertices %zu, uploads %zu now)\n",
+                                 static_cast<unsigned long long>(m_trims), static_cast<unsigned long long>(m_trimsBusy), m_rec.draws.size(), m_rec.arena.size(),
+                                 m_rec.uploads.size());
+            }
             if (m_rec.arena.capacity > vertices * 2u + 65536u)
                 m_rec.arena.trim(vertices + vertices / 4u + 4096u);
             if (m_rec.indexArena.capacity > indices * 2u + 65536u)
@@ -11611,6 +11630,7 @@ void main()
             m_rec.hold = false;
             clearFrame();
             m_rec.uploads.clear();
+            trimRecording(m_pending.arena.size(), m_pending.indexArena.size(), m_pending.draws.size() + m_pending.extraMeshes.size());
             m_uploadPeak = std::max(m_uploadPeak, m_frameUploadBytes + m_recUploadBytes);
             m_frameUploadBytes = m_recUploadBytes = 0;
             m_width = width;
@@ -11679,7 +11699,6 @@ void main()
                     m_pending.uploads.clear();
                     m_pending.hold = false;
                     m_queued = false;
-                    trimRecording();
                 }
                 m_busy = true;
                 m_idle.notify_all();
