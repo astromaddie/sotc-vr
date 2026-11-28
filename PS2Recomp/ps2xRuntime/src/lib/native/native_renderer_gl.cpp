@@ -20,6 +20,7 @@
 #include "runtime/ps2_thread_load.h"
 #include "runtime/native_vr.h"
 #if defined(PS2X_VR)
+#include <dlfcn.h>
 #include <sys/stat.h>
 #include <time.h>
 #endif
@@ -82,6 +83,7 @@ extern "C" void ps2x_vita_pace_tag(uint32_t seq);        // raylib_vita.cpp (rou
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <regex>
 #include <unordered_set>
 #include <vector>
 #include <array>
@@ -1530,7 +1532,164 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         GLuint texture = 0, fbo = 0, depth = 0;
         GLuint stencil = 0; // the Vita: a depth-stencil renderbuffer asking vitaGL for a stencil (round 38)
         uint32_t width = 0, height = 0;
+        // The VR title's single-pass stereo (vrmv): a two-layer target. texture / fbo / depth are the eye in use's
+        // layer (views of the arrays), tex2 / fbo2 / depth2 the other eye's; mvFbo draws both layers at once
+        // (GL_OVR_multiview). 0 everywhere else.
+        GLuint tex2 = 0, fbo2 = 0, depth2 = 0, array = 0, depthArray = 0, mvFbo = 0;
     };
+
+#if defined(PS2X_VR)
+    // Single-pass stereo (VR round 3): every eye-sized target of the stereo slot is a two-layer array with a 2D view
+    // of each layer, the world passes draw both layers in one go through multiview programs, and the effects run per
+    // eye on the views.
+    namespace vrmv
+    {
+        bool alloc = false;      // makeTarget makes two-layer targets (the stereo slot is in)
+        bool mvPass = false;     // a multiview pass: bindTarget binds mvFbo, bindTexture binds the eye pictures' arrays
+        void (*batchFlush)() = nullptr; // set while the multiview draws are batched (vrBatch): bindTexture / setBlend issue them first
+        bool fx = false;         // the whole stereo render() multiview, the effects' full-screen passes too (SOTC_VR_MV_FX=1; off by default: it measured slower on Turnip)
+        GLuint bound2D[8] = {};  // what bindTexture last put on each unit
+        uint64_t arrayMisses = 0;
+        uint64_t missByUnit[8] = {};
+        GLuint missLast[8] = {};
+        std::unordered_map<GLuint, GLuint> arrayOf, twinOf; // a layer's view: its array; the other layer's view
+        std::unordered_map<GLuint, GLuint> layerOf, stencilOf; // a view's layer; a depth view's stencil view
+        typedef void (*TexStorage3D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei);
+        typedef void (*TextureView)(GLuint, GLenum, GLuint, GLenum, GLuint, GLuint, GLuint, GLuint);
+        typedef void (*FramebufferTextureMultiview)(GLenum, GLenum, GLuint, GLint, GLint, GLsizei);
+        TexStorage3D texStorage3D = nullptr;
+        TextureView textureView = nullptr;
+        FramebufferTextureMultiview fbMultiview = nullptr;
+        int state = 0; // 0 not looked at, 1 ready, -1 not available
+        bool ready()
+        {
+            if (state)
+                return state > 0;
+            state = -1;
+            typedef void (*(*GetProc)(const unsigned char *))();
+            void *gl = dlopen("libGL.so.1", RTLD_NOW | RTLD_NOLOAD); // (GLFW's: opened RTLD_LOCAL, so not in the default scope)
+            if (!gl)
+                gl = dlopen("libGL.so.1", RTLD_NOW);
+            GetProc get = gl ? reinterpret_cast<GetProc>(dlsym(gl, "glXGetProcAddressARB")) : nullptr;
+            if (!get)
+                get = reinterpret_cast<GetProc>(dlsym(RTLD_DEFAULT, "glXGetProcAddressARB"));
+            bool mv = false, mv2 = false, view = false;
+            GLint n = 0;
+            glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+            for (GLint i = 0; i < n; ++i)
+            {
+                const char *e = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+                if (!e)
+                    continue;
+                mv |= std::strcmp(e, "GL_OVR_multiview") == 0;
+                mv2 |= std::strcmp(e, "GL_OVR_multiview2") == 0;
+                view |= std::strcmp(e, "GL_ARB_texture_view") == 0;
+            }
+            if (get)
+            {
+                texStorage3D = reinterpret_cast<TexStorage3D>(get(reinterpret_cast<const unsigned char *>("glTexStorage3D")));
+                textureView = reinterpret_cast<TextureView>(get(reinterpret_cast<const unsigned char *>("glTextureView")));
+                fbMultiview = reinterpret_cast<FramebufferTextureMultiview>(get(reinterpret_cast<const unsigned char *>("glFramebufferTextureMultiviewOVR")));
+            }
+            std::fprintf(stderr, "[vr-mv] GL_OVR_multiview %d, GL_OVR_multiview2 %d, GL_ARB_texture_view %d, entry points %d %d %d (GL %s)\n", mv, mv2, view,
+                         texStorage3D != nullptr, textureView != nullptr, fbMultiview != nullptr, reinterpret_cast<const char *>(glGetString(GL_VERSION)));
+            if (mv && mv2 && texStorage3D && textureView && fbMultiview)
+                state = 1;
+            return state > 0;
+        }
+        GLuint layerView(GLuint array, GLenum format, GLuint layer, bool linear)
+        {
+            GLuint v = 0;
+            glGenTextures(1, &v);
+            textureView(v, GL_TEXTURE_2D, array, format, 0, 1, layer, 1);
+            glBindTexture(GL_TEXTURE_2D, v);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            arrayOf[v] = array;
+            layerOf[v] = layer;
+            return v;
+        }
+        GLuint newArray(GLenum format, uint32_t w, uint32_t h, bool linear)
+        {
+            GLuint a = 0;
+            glGenTextures(1, &a);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, a);
+            texStorage3D(GL_TEXTURE_2D_ARRAY, 1, format, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 2);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+            return a;
+        }
+        void pair(GLuint a, GLuint b)
+        {
+            twinOf[a] = b;
+            twinOf[b] = a;
+        }
+        GLuint twin(GLuint t)
+        {
+            const auto it = twinOf.find(t);
+            return it == twinOf.end() ? t : it->second;
+        }
+        void forget(GLuint t)
+        {
+            arrayOf.erase(t);
+            twinOf.erase(t);
+            layerOf.erase(t);
+            const auto st = stencilOf.find(t);
+            if (st != stencilOf.end())
+            {
+                glDeleteTextures(1, &st->second);
+                stencilOf.erase(st);
+            }
+        }
+        // The stereo parts of a target freed (its own colour and depth views, arrays and the other eye's framebuffer).
+        void freeStereo(Target &t, bool ownTextures)
+        {
+            if (t.fbo2)
+                glDeleteFramebuffers(1, &t.fbo2);
+            if (t.mvFbo)
+                glDeleteFramebuffers(1, &t.mvFbo);
+            if (ownTextures)
+            {
+                for (GLuint *n : {&t.tex2, &t.depth2, &t.array, &t.depthArray})
+                    if (*n)
+                    {
+                        forget(*n);
+                        glDeleteTextures(1, n);
+                    }
+                forget(t.texture);
+                forget(t.depth);
+            }
+            t.tex2 = t.fbo2 = t.depth2 = t.array = t.depthArray = t.mvFbo = 0;
+        }
+        void *proc(const char *name)
+        {
+            typedef void (*(*GetProc)(const unsigned char *))();
+            static GetProc get = []
+            {
+                void *gl = dlopen("libGL.so.1", RTLD_NOW | RTLD_NOLOAD);
+                if (!gl)
+                    gl = dlopen("libGL.so.1", RTLD_NOW);
+                return gl ? reinterpret_cast<GetProc>(dlsym(gl, "glXGetProcAddressARB")) : nullptr;
+            }();
+            return get ? reinterpret_cast<void *>(get(reinterpret_cast<const unsigned char *>(name))) : nullptr;
+        }
+        bool complete(const char *what, uint32_t w, uint32_t h)
+        {
+            const GLenum s = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if (s != GL_FRAMEBUFFER_COMPLETE)
+            {
+                std::fprintf(stderr, "[vr-mv] incomplete %s framebuffer %ux%u: 0x%x\n", what, w, h, s);
+                return false;
+            }
+            return true;
+        }
+    }
+#endif
 
     struct Renderer
     {
@@ -1667,6 +1826,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             std::swap(color.texture, blurOut.texture);
             std::swap(colorPlain.fbo, blurOutPlain.fbo);
             std::swap(colorPlain.texture, blurOutPlain.texture);
+            for (auto [a, b] : {std::pair<Target *, Target *>{&color, &blurOut}, {&colorPlain, &blurOutPlain}}) // (the stereo slot's other layer too)
+            {
+                std::swap(a->fbo2, b->fbo2), std::swap(a->tex2, b->tex2);
+                std::swap(a->array, b->array), std::swap(a->mvFbo, b->mvFbo);
+            }
             pictureSwapped = !pictureSwapped;
             boundFbo = ~0u;
         }
@@ -1676,6 +1840,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             makeTarget(blurOut, w, h, false);
             if (blurOutPlain.fbo)
                 glDeleteFramebuffers(1, &blurOutPlain.fbo);
+#if defined(PS2X_VR)
+            vrmv::freeStereo(blurOutPlain, false);
+#endif
             blurOutPlain = Target{};
             blurOutPlain.texture = blurOut.texture;
             blurOutPlain.width = w;
@@ -1683,6 +1850,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             glGenFramebuffers(1, &blurOutPlain.fbo);
             glBindFramebuffer(GL_FRAMEBUFFER, blurOutPlain.fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, blurOut.texture, 0);
+#if defined(PS2X_VR)
+            vrPlainOf(blurOutPlain, blurOut);
+            vrShareDepth(blurOut, color);
+            glBindFramebuffer(GL_FRAMEBUFFER, blurOutPlain.fbo);
+#endif
 #if defined(PS2X_NATIVE_VITA)
             if (scratchDepthOn())
                 vglFramebufferScratchDepth(blurOutPlain.fbo, GL_TRUE);
@@ -2355,10 +2527,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         {
             GLuint program = 0;
             GLint location[kMainUniforms] = {};
-            float last[kMainUniforms][16] = {};
+            float last[kMainUniforms][32] = {}; // (32: the VR title's multiview programs take both eyes' uClip)
             int lastCount[kMainUniforms] = {};
             GLint palette = -1;
             uint64_t paletteSent = ~0ull; // frame << 32 | handle: what its palette holds
+            float rec[24 * 4] = {}; // VR round 3 (vrRec): its per-draw values, copied into the frame's draw data at each draw
         };
         // Round 45: slot 10 the shadow volumes' program (kVolumeFragment).
         // Round 73: 11-18 the lean ones reading a one-level texture without a
@@ -2381,7 +2554,8 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         static constexpr int kPlainSlot = 11;
         static constexpr int kSoftSlot = 19;
         static constexpr int kNoScreenSlot = 21;
-        MainSlot mains[kMainSlots];
+        MainSlot mainsStore[2][kMainSlots]; // [1]: the VR title's multiview programs (vrmv), swapped in for a stereo pass
+        MainSlot *mains = mainsStore[0];
         int mainSlot = 0; // the one in use
         GLuint leanProgram(bool skinned, bool bg, bool cut, bool plain = false) const
         {
@@ -2391,6 +2565,15 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         std::vector<float> palettes;      // this frame's skin palettes (framePalette)
         void uniform4(MainUniform slot, const float *v, int count)
         {
+#if defined(PS2X_VR)
+            if (vrRecOn)
+            {
+                static constexpr int kRecOff[kMainUniforms] = {0, 8, 12, 16, 17, 18, 19, 20, 21, 22, 23};
+                std::memcpy(mains[mainSlot].rec + kRecOff[slot] * 4, v, static_cast<size_t>(count) * 4u * sizeof(float));
+                ++vrRecValues;
+                return;
+            }
+#endif
             MainSlot &m = mains[mainSlot];
             if (m.location[slot] < 0) // not read by this program
                 return;
@@ -2427,6 +2610,15 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         bool g1Fast = false;
         __attribute__((always_inline)) inline void uniform4g1(MainUniform slot, const float *v, int count)
         {
+#if defined(PS2X_VR)
+            if (vrRecOn)
+            {
+                static constexpr int kRecOff[kMainUniforms] = {0, 8, 12, 16, 17, 18, 19, 20, 21, 22, 23};
+                std::memcpy(mains[mainSlot].rec + kRecOff[slot] * 4, v, static_cast<size_t>(count) * 4u * sizeof(float));
+                ++vrRecValues;
+                return;
+            }
+#endif
             MainSlot &m = mains[mainSlot];
             const GLint location = m.location[slot];
             if (location < 0)
@@ -2450,8 +2642,14 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
 #define G1U4(slot, v, count) (g1Fast ? uniform4g1((slot), (v), (count)) : uniform4((slot), (v), (count)))
 #if defined(PS2X_VR)
 #define VR_CLIP(d) vrClip(d) // the VR title's eye passes: the draw's clip taken to the eye
+#define VR_CLIP_N (vrmv::mvPass ? 8 : 4) // (a multiview pass sends both eyes')
+// VR round 3: the picture's full-screen quads that test neither depth nor stencil (the shadows' darkening, the glow's
+// composite, the screen blur) drawn on its colour alone: that pass doesn't load and store the eye's depth / stencil.
+#define VR_PLAIN(c) (vr.on ? colorPlain : (c))
 #else
 #define VR_CLIP(d) (d).clip
+#define VR_CLIP_N 4
+#define VR_PLAIN(c) (c)
 #endif
         // This frame's dynamic vertices (and the indices of the indexed ones).
         // Grown without clearing what is added (frameMesh hands out room
@@ -2820,6 +3018,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         {
             if (p == boundProgram)
                 return;
+#if defined(PS2X_VR)
+            vrBatchFlush();
+#endif
             glUseProgram(p);
             boundProgram = p;
             for (int i = 0; i < kMainSlots; ++i)
@@ -3068,8 +3269,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             mains[kVolumeSlot].program = program(mainVertex, kVolumeFragment, {"aPos", "aNormal", "aColor", "aUV"});
             if (!mains[kVolumeSlot].program)
                 std::cerr << "[native:gl] no shadow volume program: the volumes drawn with the main one" << std::endl;
-            for (MainSlot &m : mains)
+            for (int mi = 0; mi < kMainSlots; ++mi)
             {
+                MainSlot &m = mains[mi];
                 const GLuint p = m.program;
                 if (!p)
                     continue;
@@ -3355,6 +3557,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
 #endif
         static void makeTarget(Target &t, uint32_t w, uint32_t h, bool depth)
         {
+#if defined(PS2X_VR)
+            vrmv::freeStereo(t, true);
+#endif
             if (t.fbo)
                 glDeleteFramebuffers(1, &t.fbo);
             if (t.texture)
@@ -3366,6 +3571,42 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             t = Target{};
             t.width = w;
             t.height = h;
+#if defined(PS2X_VR)
+            if (vrmv::alloc && vrmv::ready())
+            {
+                // Two layers: a view of each (the eyes' own targets for the effects), a framebuffer on each, and the
+                // multiview one on both.
+                t.array = vrmv::newArray(GL_RGBA8, w, h, true);
+                t.texture = vrmv::layerView(t.array, GL_RGBA8, 0, true);
+                t.tex2 = vrmv::layerView(t.array, GL_RGBA8, 1, true);
+                vrmv::pair(t.texture, t.tex2);
+                if (depth)
+                {
+                    t.depthArray = vrmv::newArray(GL_DEPTH32F_STENCIL8, w, h, false);
+                    t.depth = vrmv::layerView(t.depthArray, GL_DEPTH32F_STENCIL8, 0, false);
+                    t.depth2 = vrmv::layerView(t.depthArray, GL_DEPTH32F_STENCIL8, 1, false);
+                    vrmv::pair(t.depth, t.depth2);
+                }
+                for (int e = 0; e < 2; ++e)
+                {
+                    GLuint &f = e ? t.fbo2 : t.fbo;
+                    glGenFramebuffers(1, &f);
+                    glBindFramebuffer(GL_FRAMEBUFFER, f);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e ? t.tex2 : t.texture, 0);
+                    if (depth)
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, e ? t.depth2 : t.depth, 0);
+                    vrmv::complete("eye layer", w, h);
+                }
+                glGenFramebuffers(1, &t.mvFbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, t.mvFbo);
+                vrmv::fbMultiview(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t.array, 0, 0, 2);
+                if (depth)
+                    vrmv::fbMultiview(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, t.depthArray, 0, 0, 2);
+                vrmv::complete("multiview", w, h);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                return;
+            }
+#endif
             t.texture = newTexture(w, h, true);
             glGenFramebuffers(1, &t.fbo);
             glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
@@ -3569,6 +3810,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
 #endif
             if (colorPlain.fbo)
                 glDeleteFramebuffers(1, &colorPlain.fbo);
+#if defined(PS2X_VR)
+            vrmv::freeStereo(colorPlain, false);
+#endif
             colorPlain = Target{};
             colorPlain.texture = color.texture;
             colorPlain.width = w;
@@ -3576,6 +3820,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             glGenFramebuffers(1, &colorPlain.fbo);
             glBindFramebuffer(GL_FRAMEBUFFER, colorPlain.fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color.texture, 0);
+#if defined(PS2X_VR)
+            vrPlainOf(colorPlain, color);
+            vrShareDepth(shadowMask, color);
+            vrShareDepth(glowLayer, color);
+#endif
 #if defined(PS2X_NATIVE_VITA)
             if (scratchDepthOn()) // drawn with full-screen passes only (round 35)
                 vglFramebufferScratchDepth(colorPlain.fbo, GL_TRUE);
@@ -3676,6 +3925,10 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // lives there; blending, not glColorMask, which vitaGL did not hold).
         static void setBlend(native_renderer::Blend blend, bool keepAlpha = false)
         {
+#if defined(PS2X_VR)
+            if (vrmv::batchFlush)
+                vrmv::batchFlush();
+#endif
             const GLenum alphaSrc = keepAlpha ? GL_ZERO : GL_ONE, alphaDst = keepAlpha ? GL_ONE : GL_ZERO;
             switch (blend)
             {
@@ -3709,21 +3962,57 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
 
         void bindTarget(const Target &t)
         {
-            if (t.fbo == boundFbo)
+#if defined(PS2X_VR)
+            if (vrBatchCount && (vrmv::mvPass && t.mvFbo ? t.mvFbo : t.fbo) != boundFbo)
+                vrBatchFlush();
+#endif
+#if defined(PS2X_VR)
+            const GLuint fbo = vrmv::mvPass && t.mvFbo ? t.mvFbo : t.fbo; // a multiview pass: both layers
+#else
+            const GLuint fbo = t.fbo;
+#endif
+            if (fbo == boundFbo)
                 return;
-            glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             if (native_renderer::tuning().glDiag92Px) // round 92 diagnostic (picture wrong): an eighth each way
                 glViewport(0, 0, static_cast<GLsizei>(std::max(t.width / 8u, 1u)), static_cast<GLsizei>(std::max(t.height / 8u, 1u)));
             else
                 glViewport(0, 0, static_cast<GLsizei>(t.width), static_cast<GLsizei>(t.height));
-            boundFbo = t.fbo;
+            boundFbo = fbo;
             ++stats.targets;
-            gpu86::bind(t.fbo, t.width, t.height);
+            gpu86::bind(fbo, t.width, t.height);
         }
 
         static void bindTexture(int unit, GLuint texture)
         {
+#if defined(PS2X_VR)
+            if (vrmv::batchFlush)
+                vrmv::batchFlush();
+#endif
             glActiveTexture(GL_TEXTURE0 + unit);
+#if defined(PS2X_VR)
+            if (unit >= 0 && unit < 8)
+                vrmv::bound2D[unit] = texture;
+            if (vrmv::mvPass)
+            {
+                // The multiview programs read the eye pictures as arrays, at the view's layer (units 1-4 of the world
+                // programs, 0-2 of the full-screen one); the game's textures (unit 0 of the world) stay 2D.
+                const auto it = vrmv::arrayOf.find(texture);
+                if (it != vrmv::arrayOf.end())
+                {
+                    glBindTexture(GL_TEXTURE_2D_ARRAY, it->second);
+                    return;
+                }
+                if (unit >= 1 && unit <= 4)
+                {
+                    vrmv::arrayMisses += texture ? 1u : 0u;
+                    if (texture)
+                        ++vrmv::missByUnit[unit], vrmv::missLast[unit] = texture;
+                    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+                    return;
+                }
+            }
+#endif
             glBindTexture(GL_TEXTURE_2D, texture);
         }
 
@@ -3909,16 +4198,226 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             bool on = false;
             int mode = kVrEye;
             bool white = false; // a HUD pass over white (the other over black: the HUD's alpha from the two)
+            bool stereo = false; // single-pass stereo: both eyes in one render() (vrRenderStereo)
             float G[16] = {};
             native_vr::Intrinsics in;
             uint64_t skipped2d = 0, veils = 0, eyeDraws = 0;
         } vr;
         float vrClipOut[16] = {};
+        float vrClipOut2[32] = {}; // a multiview pass's: both eyes
+        float vrG2[2][16] = {};    // the stereo pass's eye matrices
+        int vrCur = 0;             // the stereo pass's eye in use (its targets' texture / fbo / depth)
+        std::function<void()> vrLocalFlip; // render()'s own references to eye pictures, to the other eye's (vrEye)
+        GLuint vrMvMain = 0, vrMvSkin = 0;  // the multiview main and skinning programs (mainsStore[1] holds the rest)
+        GLuint vrMvQuad = 0;                // the multiview full-screen program (vrmv::fx)
+        // VR round 3 (SOTC_VR_DRAW_DATA, default on): the multiview passes' per-draw values (both eyes' clips, lights,
+        // fog, alpha test...) written into one persistently mapped buffer, a record of 24 vec4 a draw, read by the
+        // programs through a buffer texture at the record the draw's base instance names (an instanced attribute):
+        // no uniform updates between draws for the driver. Three regions, one per stereo render, fenced.
+        static constexpr uint32_t kRecCap = 32768;
+        bool vrRecOn = false, vrRecReady = false;
+        GLuint vrRecBuf = 0, vrRecTex = 0, vrRecIds = 0;
+        float *vrRecMap = nullptr;
+        uint32_t vrRecRegion = 0, vrRecN = 0;
+        GLsync vrRecFence[3] = {};
+        uint64_t vrRecDraws = 0, vrRecValues = 0, vrRecOverflow = 0;
+        void (*vrDrawArraysBI)(GLenum, GLint, GLsizei, GLsizei, GLuint) = nullptr;
+        void (*vrDrawElementsBI)(GLenum, GLsizei, GLenum, const void *, GLsizei, GLuint) = nullptr;
+        bool vrRecSetup()
+        {
+            static const bool off = std::getenv("SOTC_VR_DRAW_DATA") && std::atoi(std::getenv("SOTC_VR_DRAW_DATA")) == 0;
+            if (off)
+                return false;
+            auto bufferStorage = reinterpret_cast<void (*)(GLenum, GLsizeiptr, const void *, GLbitfield)>(vrmv::proc("glBufferStorage"));
+            vrDrawArraysBI = reinterpret_cast<void (*)(GLenum, GLint, GLsizei, GLsizei, GLuint)>(vrmv::proc("glDrawArraysInstancedBaseInstance"));
+            vrDrawElementsBI = reinterpret_cast<void (*)(GLenum, GLsizei, GLenum, const void *, GLsizei, GLuint)>(vrmv::proc("glDrawElementsInstancedBaseInstance"));
+            if (!bufferStorage || !vrDrawArraysBI || !vrDrawElementsBI)
+                return false;
+            const GLsizeiptr bytes = static_cast<GLsizeiptr>(3u) * kRecCap * 24u * 16u;
+            glGenBuffers(1, &vrRecBuf);
+            glBindBuffer(GL_TEXTURE_BUFFER, vrRecBuf);
+            bufferStorage(GL_TEXTURE_BUFFER, bytes, nullptr, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+            vrRecMap = static_cast<float *>(glMapBufferRange(GL_TEXTURE_BUFFER, 0, bytes, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT));
+            glBindBuffer(GL_TEXTURE_BUFFER, 0);
+            if (!vrRecMap)
+                return false;
+            glGenTextures(1, &vrRecTex);
+            glBindTexture(GL_TEXTURE_BUFFER, vrRecTex);
+            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, vrRecBuf);
+            glBindTexture(GL_TEXTURE_BUFFER, 0);
+            std::vector<float> ids(3u * kRecCap);
+            for (size_t i = 0; i < ids.size(); ++i)
+                ids[i] = static_cast<float>(i);
+            glGenBuffers(1, &vrRecIds);
+            glBindBuffer(GL_ARRAY_BUFFER, vrRecIds);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(ids.size() * sizeof(float)), ids.data(), GL_STATIC_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            const GLenum err = glGetError();
+            std::fprintf(stderr, "[vr-rec] per-draw data: %u records a render, %.1f MB mapped (GL error 0x%x)\n", kRecCap, bytes / 1048576.0, err);
+            return err == GL_NO_ERROR;
+        }
+        void vrRecFrameStart()
+        {
+            vrRecRegion = (vrRecRegion + 1u) % 3u;
+            if (vrRecFence[vrRecRegion])
+            {
+                glClientWaitSync(vrRecFence[vrRecRegion], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                glDeleteSync(vrRecFence[vrRecRegion]);
+                vrRecFence[vrRecRegion] = nullptr;
+            }
+            vrRecN = 0;
+            vrBatchUsed = vrBatchCount = 0;
+        }
+        void vrRecFrameEnd()
+        {
+            vrRecFence[vrRecRegion] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
+        // VR round 3 (vrBatch, SOTC_VR_BATCH=1; off by default: slower on Zink here): consecutive multiview draws with no GL state change between
+        // them (same program, textures, blend, depth, buffers) issued as one indirect multi-draw, in order; each
+        // command's base instance still names its record. The commands go into a persistently mapped ring like the
+        // draw data's.
+        bool vrBatchOn = false, vrBatchReady = false, vrBatching = false;
+        int vrBatchKind = 0; // 1 arrays, 2 elements
+        GLuint vrBatchEb = 0, vrBatchBuf = 0;
+        uint32_t *vrBatchMap = nullptr;
+        uint32_t vrBatchFirst = 0, vrBatchCount = 0, vrBatchUsed = 0; // in the current region, in commands of 5 words
+        uint64_t vrBatchDraws = 0, vrBatchCalls = 0;
+        void (*vrMultiArrays)(GLenum, const void *, GLsizei, GLsizei) = nullptr;
+        void (*vrMultiElements)(GLenum, GLenum, const void *, GLsizei, GLsizei) = nullptr;
+        static Renderer *&vrBatchSelf()
+        {
+            static Renderer *self = nullptr;
+            return self;
+        }
+        static void vrBatchFlushStatic()
+        {
+            if (Renderer *r = vrBatchSelf())
+                r->vrBatchFlush();
+        }
+        bool vrBatchSetup()
+        {
+            static const bool off = !std::getenv("SOTC_VR_BATCH") || std::atoi(std::getenv("SOTC_VR_BATCH")) == 0; // (on with =1: measured slower, rT12)
+            auto bufferStorage = reinterpret_cast<void (*)(GLenum, GLsizeiptr, const void *, GLbitfield)>(vrmv::proc("glBufferStorage"));
+            vrMultiArrays = reinterpret_cast<void (*)(GLenum, const void *, GLsizei, GLsizei)>(vrmv::proc("glMultiDrawArraysIndirect"));
+            vrMultiElements = reinterpret_cast<void (*)(GLenum, GLenum, const void *, GLsizei, GLsizei)>(vrmv::proc("glMultiDrawElementsIndirect"));
+            if (off || !bufferStorage || !vrMultiArrays || !vrMultiElements)
+                return false;
+            const GLsizeiptr bytes = static_cast<GLsizeiptr>(3u) * kRecCap * 20u;
+            glGenBuffers(1, &vrBatchBuf);
+            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, vrBatchBuf);
+            bufferStorage(GL_DRAW_INDIRECT_BUFFER, bytes, nullptr, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+            vrBatchMap = static_cast<uint32_t *>(glMapBufferRange(GL_DRAW_INDIRECT_BUFFER, 0, bytes, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT));
+            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+            std::fprintf(stderr, "[vr-batch] indirect multi-draws: %s\n", vrBatchMap ? "on" : "off (no mapping)");
+            return vrBatchMap != nullptr;
+        }
+        void vrBatchAdd(int kind, GLuint eb, GLuint count, GLuint first, GLuint at)
+        {
+            if (vrBatchCount && (kind != vrBatchKind || eb != vrBatchEb))
+                vrBatchFlush();
+            if (vrBatchUsed >= kRecCap)
+            {
+                // (never expected: as many commands as records) the ring's region full: drawn on its own
+                vrBatchFlush();
+                if (kind == 1)
+                    vrDrawArraysBI(GL_TRIANGLES, static_cast<GLint>(first), static_cast<GLsizei>(count), 1, at);
+                else
+                    vrDrawElementsBI(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(static_cast<uintptr_t>(first) * 4u), 1, at);
+                return;
+            }
+            if (!vrBatchCount)
+                vrBatchFirst = vrBatchUsed, vrBatchKind = kind, vrBatchEb = eb;
+            uint32_t *c = vrBatchMap + (static_cast<size_t>(vrRecRegion) * kRecCap + vrBatchUsed) * 5u;
+            if (kind == 1)
+                c[0] = count, c[1] = 1u, c[2] = first, c[3] = at, c[4] = 0u; // count, instances, first, base instance
+            else
+                c[0] = count, c[1] = 1u, c[2] = first, c[3] = 0u, c[4] = at; // count, instances, first index, base vertex, base instance
+            ++vrBatchUsed;
+            ++vrBatchCount;
+            ++vrBatchDraws;
+        }
+        void vrBatchFlush()
+        {
+            if (!vrBatchCount || vrBatching)
+                return;
+            vrBatching = true;
+            const uint32_t n = vrBatchCount;
+            vrBatchCount = 0;
+            const uintptr_t offset = (static_cast<size_t>(vrRecRegion) * kRecCap + vrBatchFirst) * 20u;
+            ::glBindBuffer(GL_DRAW_INDIRECT_BUFFER, vrBatchBuf);
+            if (vrBatchKind == 1)
+                vrMultiArrays(GL_TRIANGLES, reinterpret_cast<const void *>(offset), static_cast<GLsizei>(n), 20);
+            else
+            {
+                ::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vrBatchEb);
+                vrMultiElements(GL_TRIANGLES, GL_UNSIGNED_INT, reinterpret_cast<const void *>(offset), static_cast<GLsizei>(n), 20);
+            }
+            ++vrBatchCalls;
+            vrBatching = false;
+        }
+        GLuint vrRecPush()
+        {
+            if (vrRecN >= kRecCap)
+            {
+                ++vrRecOverflow; // (never seen: the frame's draws a render are a few thousand)
+                vrRecN = kRecCap - 1u;
+            }
+            const GLuint at = vrRecRegion * kRecCap + vrRecN++;
+            std::memcpy(vrRecMap + static_cast<size_t>(at) * 96u, mains[mainSlot].rec, sizeof(float) * 96u);
+            ++vrRecDraws;
+            return at;
+        }
+        // The multiview programs read their per-draw values from the record (vrRec): the uniforms become globals loaded
+        // at the vertex stage's start, the fragment stage's through flat varyings.
+        static std::string vrRecVertex(std::string s)
+        {
+            for (const char *pat : {R"(\nuniform vec4 uClip\[8\],[^\n]*)", R"(\nuniform vec4 uMisc;[^\n]*)", R"(\nuniform vec4 uFogB;[^\n]*)", R"(\nuniform vec4 uFogC;[^\n]*)",
+                                    R"(\nuniform vec4 uGuard;[^\n]*)"})
+                s = std::regex_replace(s, std::regex(pat), "");
+            const size_t at = s.find("layout(location = 0) in vec3 aPos;");
+            s.insert(at, "uniform samplerBuffer uDrawData;\nlayout(location = 6) in float aDraw;\n"
+                         "vec4 uClip[8], uDirections[4], uColours[4];\nvec4 uMisc, uFogA, uFogB, uFogC, uFogColour, uDebug, uAlpha, uGuard;\n"
+                         "flat out vec4 dFogA, dFogC, dFogColour, dDebug, dAlpha;\n"
+                         "void loadDraw()\n{\n    int b = int(aDraw + 0.5) * 24;\n"
+                         "    for (int k = 0; k < 8; ++k)\n        uClip[k] = texelFetch(uDrawData, b + k);\n"
+                         "    for (int k = 0; k < 4; ++k)\n    {\n        uDirections[k] = texelFetch(uDrawData, b + 8 + k);\n        uColours[k] = texelFetch(uDrawData, b + 12 + k);\n    }\n"
+                         "    uMisc = texelFetch(uDrawData, b + 16);\n    uFogA = texelFetch(uDrawData, b + 17);\n    uFogB = texelFetch(uDrawData, b + 18);\n"
+                         "    uFogC = texelFetch(uDrawData, b + 19);\n    uFogColour = texelFetch(uDrawData, b + 20);\n    uDebug = texelFetch(uDrawData, b + 21);\n"
+                         "    uAlpha = texelFetch(uDrawData, b + 22);\n    uGuard = texelFetch(uDrawData, b + 23);\n"
+                         "    dFogA = uFogA;\n    dFogC = uFogC;\n    dFogColour = uFogColour;\n    dDebug = uDebug;\n    dAlpha = uAlpha;\n}\n");
+            const size_t m = s.find("void main()\n{\n");
+            s.insert(m + std::strlen("void main()\n{\n"), "    loadDraw();\n");
+            return s;
+        }
+        static std::string vrRecFragment(std::string s)
+        {
+            for (const char *pat : {R"(\nuniform vec4 uFogA;[^\n]*)", R"(\nuniform vec4 uFogC;[^\n]*)", R"(\nuniform vec4 uFogColour;[^\n]*)", R"(\nuniform vec4 uDebug;[^\n]*)",
+                                    R"(\nuniform vec4 uAlpha;[^\n]*)"})
+                s = std::regex_replace(s, std::regex(pat), "");
+            const size_t nl = s.find("#define VRTEX");
+            s.insert(nl, "flat in vec4 dFogA, dFogC, dFogColour, dDebug, dAlpha;\n#define uFogA dFogA\n#define uFogC dFogC\n#define uFogColour dFogColour\n"
+                         "#define uDebug dDebug\n#define uAlpha dAlpha\n");
+            return s;
+        }
+        int vrMvState = 0;                  // 0 not built, 1 built, -1 failed
         uint64_t vrArenaUploaded = ~0ull; // the frame whose arena is in the GPU's buffer (the replays don't send it again)
         native_vr::FrameCamera vrCam;     // the frame's camera (handed over with its draws)
         // The draw's matrix for this pass.
         const float *vrClip(const Draw &d)
         {
+            if (vrmv::mvPass)
+            {
+                // Both eyes' (the multiview programs pick theirs by gl_ViewID_OVR).
+                for (int e = 0; e < 2; ++e)
+                {
+                    if (!vr.on || d.state.screen || vr.mode == kVrHud)
+                        std::memcpy(vrClipOut2 + 16 * e, d.clip, sizeof(float) * 16);
+                    else
+                        native_vr::eyeClip(vrG2[e], vr.in, d.clip, vrClipOut2 + 16 * e);
+                }
+                ++vr.eyeDraws;
+                return vrClipOut2;
+            }
             if (!vr.on || d.state.screen || vr.mode == kVrHud)
                 return d.clip;
             native_vr::eyeClip(vr.G, vr.in, d.clip, vrClipOut);
@@ -3937,10 +4436,80 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 x0 = std::min(x0, v[i].x), x1 = std::max(x1, v[i].x), y0 = std::min(y0, v[i].y), y1 = std::max(y1, v[i].y);
             return x0 <= -0.98f && x1 >= 0.98f && y0 <= -0.98f && y1 >= 0.98f;
         }
+        // The edge cut (VR round 3, the user's call): in the stereo eye passes, a kept, unskinned mesh wholly outside the
+        // game camera's own view (the part head culling adds) that is small (bounding radius under `small` m) and
+        // farther than `dist` m isn't drawn. Inside the game's own view nothing changes. SOTC_VR_EDGE_SMALL /
+        // SOTC_VR_EDGE_DIST (0: off).
+        uint64_t vrEdgeCut = 0, vrEdgeSeen = 0, vrEdgeHist[6][5] = {};
+        bool vrEdge(const Draw &d, const Planned &p)
+        {
+            static const float small = std::getenv("SOTC_VR_EDGE_SMALL") ? static_cast<float>(std::atof(std::getenv("SOTC_VR_EDGE_SMALL"))) : 0.0f;
+            static const float dist = std::getenv("SOTC_VR_EDGE_DIST") ? static_cast<float>(std::atof(std::getenv("SOTC_VR_EDGE_DIST"))) : 0.0f;
+            if (!(small > 0.0f) || !vr.stereo || !vrCam.wide || p.run > 1 || !p.mesh)
+                return false;
+            static const char *abList = std::getenv("SOTC_VR_EDGE_AB") ? std::getenv("SOTC_VR_DIAG_YAW_LIST") : nullptr;
+            if (abList) // (a forced run's A/B: through the diag list once without the cut, once with it, in turn)
+            {
+                long items = 1;
+                for (const char *c = abList; *c && *c != ':'; ++c)
+                    items += *c == ',' ? 1 : 0;
+                double into = 0;
+                const long turn = native_vr::diagTurn(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), into);
+                if (turn < 0 || (turn / items) % 2 == 0)
+                    return false;
+            }
+            const Mesh &m = *p.mesh;
+            if (!m.box || m.dynamic || m.skinned || d.state.screen || d.state.background || d.state.shadowVolume || d.state.reflectionSource ||
+                d.state.reflectionSample || d.state.refractionSample || d.state.screenCopy)
+                return false;
+            ++vrEdgeSeen;
+            const float *C = d.clip, *W = vrCam.wideInv;
+            float cam[8][3];
+            bool allOut[5] = {true, true, true, true, true}; // x < -w, x > w, y < -w, y > w, w < 0 in the game's own clip
+            for (int c = 0; c < 8; ++c)
+            {
+                const float v[3] = {(c & 1) ? m.hi[0] : m.lo[0], (c & 2) ? m.hi[1] : m.lo[1], (c & 4) ? m.hi[2] : m.lo[2]};
+                float k[4];
+                for (int r = 0; r < 4; ++r)
+                    k[r] = C[r] * v[0] + C[4 + r] * v[1] + C[8 + r] * v[2] + C[12 + r];
+                float o[4];
+                for (int r = 0; r < 4; ++r)
+                    o[r] = W[r] * k[0] + W[4 + r] * k[1] + W[8 + r] * k[2] + W[12 + r] * k[3];
+                allOut[0] &= o[0] < -o[3], allOut[1] &= o[0] > o[3], allOut[2] &= o[1] < -o[3], allOut[3] &= o[1] > o[3], allOut[4] &= o[3] < 0.0f;
+                const float x[3] = {o[0], o[1], o[3]}; // (vr.in: the game camera's own intrinsics)
+                for (int r = 0; r < 3; ++r)
+                    cam[c][r] = vr.in.inv[r * 3] * x[0] + vr.in.inv[r * 3 + 1] * x[1] + vr.in.inv[r * 3 + 2] * x[2];
+            }
+            if (!(allOut[0] || allOut[1] || allOut[2] || allOut[3] || allOut[4]))
+                return false; // (some of it in the game's own view)
+            float ctr[3] = {0, 0, 0};
+            for (int c = 0; c < 8; ++c)
+                for (int r = 0; r < 3; ++r)
+                    ctr[r] += cam[c][r] * 0.125f;
+            float rad = 0.0f;
+            for (int c = 0; c < 8; ++c)
+                rad = std::max(rad, (cam[c][0] - ctr[0]) * (cam[c][0] - ctr[0]) + (cam[c][1] - ctr[1]) * (cam[c][1] - ctr[1]) + (cam[c][2] - ctr[2]) * (cam[c][2] - ctr[2]));
+            const float d2 = ctr[0] * ctr[0] + ctr[1] * ctr[1] + ctr[2] * ctr[2];
+            {
+                // what lies outside the game's own view, by size and distance (the [vr-edge] lines)
+                const float r = std::sqrt(rad), dd = std::sqrt(d2);
+                const int ri = r < 2 ? 0 : r < 5 ? 1 : r < 10 ? 2 : r < 20 ? 3 : r < 50 ? 4 : 5;
+                const int di = dd < 15 ? 0 : dd < 30 ? 1 : dd < 60 ? 2 : dd < 120 ? 3 : 4;
+                ++vrEdgeHist[ri][di];
+            }
+            if (rad < small * small && d2 > dist * dist)
+            {
+                ++vrEdgeCut;
+                return true;
+            }
+            return false;
+        }
         bool vrSkip(const Draw &d, const Planned &p)
         {
             if (d.state.previousFrame)
                 return true; // the motion trail reads the last picture shown: another pose's (off in VR)
+            if (vr.mode == kVrEye && vrEdge(d, p))
+                return true;
             if (vr.mode == kVrCinema)
                 return false;
             const bool flat2d = d.state.screen && !d.state.screenDepthTest && !d.state.screenCopy;
@@ -3969,7 +4538,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             bool bloomHistory = false, bloomAtlasHistory = false, bgFlip94 = false, gsBloomHistory = false;
             uint32_t width = 0, height = 0;
         };
-        VrSlot vrSlots[6]; // 0, 1 the eyes; 2 the HUD over black, 5 over white; 3, 4 the cinema's eyes
+        VrSlot vrSlots[9]; // 0, 1 the eyes; 2 the HUD over black, 5 over white; 3, 4 the cinema's eyes; 6 the stereo pair (vrmv); 7, 8 the A/B's second two-pass
         void vrSwap(VrSlot &s)
         {
             std::swap(s.colorPlain, colorPlain), std::swap(s.color, color), std::swap(s.background, background);
@@ -4024,6 +4593,579 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             vr.on = false;
             vrSwap(vrSlots[slot]);
             return picture;
+        }
+        // ---- single-pass stereo (VR round 3, vrmv) ----
+        // Every Target a slot holds, for walking one.
+        static void vrTargetsOf(VrSlot &s, std::vector<Target *> &out)
+        {
+            out.clear();
+            for (Target *t : {&s.colorPlain, &s.color, &s.background, &s.backgroundSmall, &s.reflection, &s.refraction, &s.refractionHalf, &s.snapshot, &s.shadowMask,
+                              &s.backgroundLow, &s.reflectionLow, &s.previous, &s.hazeSmall, &s.colorAlt, &s.colorAltPlain, &s.glowPrefix, &s.blurOut, &s.blurOutPlain,
+                              &s.glowLayer, &s.glowLayerAlt, &s.bloomAtlas, &s.backgroundLow94, &s.bloomShow, &s.shownFrame[0], &s.shownFrame[1], &s.fxAtlas[0], &s.fxAtlas[1]})
+                out.push_back(t);
+            for (Target &t : s.prefix)
+                out.push_back(&t);
+            for (Target &t : s.glowSmall)
+                out.push_back(&t);
+            for (Target &t : s.bloomTex)
+                out.push_back(&t);
+            for (Target &t : s.gsBloom)
+                out.push_back(&t);
+        }
+        // `plain` (a framebuffer on `of`'s colour alone) gets the other layer's and the multiview one too.
+        void vrPlainOf(Target &plain, const Target &of)
+        {
+            if (!of.array)
+                return;
+            plain.tex2 = of.tex2;
+            plain.array = of.array;
+            glGenFramebuffers(1, &plain.fbo2);
+            glBindFramebuffer(GL_FRAMEBUFFER, plain.fbo2);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, of.tex2, 0);
+            glGenFramebuffers(1, &plain.mvFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, plain.mvFbo);
+            vrmv::fbMultiview(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, of.array, 0, 0, 2);
+            vrmv::complete("plain multiview", of.width, of.height);
+            boundFbo = ~0u;
+        }
+        // `t` drawn on `of`'s depth: the other layer's framebuffer and the multiview one too.
+        void vrShareDepth(Target &t, const Target &of)
+        {
+            if (!t.mvFbo || !of.depthArray)
+                return;
+            glBindFramebuffer(GL_FRAMEBUFFER, t.fbo2);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, of.depth2, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, t.mvFbo);
+            vrmv::fbMultiview(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, of.depthArray, 0, 0, 2);
+            vrmv::complete("shared depth multiview", t.width, t.height);
+            boundFbo = ~0u;
+        }
+        // Which slot's which target a texture is (diagnostics).
+        std::string vrNameOf(GLuint tex)
+        {
+            static const char *names[] = {"colorPlain", "color", "background", "backgroundSmall", "reflection", "refraction", "refractionHalf", "snapshot",
+                                          "shadowMask", "backgroundLow", "reflectionLow", "previous", "hazeSmall", "colorAlt", "colorAltPlain", "glowPrefix",
+                                          "blurOut", "blurOutPlain", "glowLayer", "glowLayerAlt", "bloomAtlas", "backgroundLow94", "bloomShow", "shownFrame0",
+                                          "shownFrame1", "fxAtlas0", "fxAtlas1"};
+            std::string out;
+            auto look = [&](VrSlot &s, const char *where)
+            {
+                std::vector<Target *> list;
+                vrTargetsOf(s, list);
+                for (size_t i = 0; i < list.size(); ++i)
+                    if (list[i]->texture == tex || list[i]->tex2 == tex || list[i]->depth == tex)
+                        out += std::string(where) + ":" + (i < sizeof(names) / sizeof(names[0]) ? names[i] : std::to_string(i).c_str()) + " ";
+            };
+            VrSlot now = vrCapture();
+            look(now, "in use");
+            for (int k = 0; k < 9; ++k)
+                look(vrSlots[k], ("slot" + std::to_string(k)).c_str());
+            if (tex == bgSource)
+                out += "bgSource ";
+            return out.empty() ? std::string("not a target") : out;
+        }
+        // A stencil view of an eye's depth layer (GL_STENCIL_INDEX sampling), made once.
+        GLuint vrStencilView(GLuint depthView)
+        {
+            const auto have = vrmv::stencilOf.find(depthView);
+            if (have != vrmv::stencilOf.end())
+                return have->second;
+            const auto arr = vrmv::arrayOf.find(depthView);
+            const auto layer = vrmv::layerOf.find(depthView);
+            if (arr == vrmv::arrayOf.end() || layer == vrmv::layerOf.end())
+                return 0;
+            GLuint v = 0;
+            glGenTextures(1, &v);
+            vrmv::textureView(v, GL_TEXTURE_2D, arr->second, GL_DEPTH32F_STENCIL8, 0, 1, layer->second, 1);
+            glBindTexture(GL_TEXTURE_2D, v);
+            glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            vrmv::stencilOf[depthView] = v;
+            return v;
+        }
+        GLuint vrStencilProgram = 0;
+        int vrStencilState = 0;
+        // The shadows' 4 x 4 reduction (the full-screen program's mode 7) read from the stencil count: 1 where it isn't 0.
+        bool vrStencilReduce(GLuint depthView, const Target &to)
+        {
+            if (!vrStencilState)
+            {
+                vrStencilState = -1;
+                static const char *fs = R"(#version 330 core
+in vec2 vUV;
+uniform usampler2D uStencil;
+out vec4 oColor;
+void main()
+{
+    vec2 size = vec2(textureSize(uStencil, 0));
+    ivec2 base = ivec2(vUV * size) & ~3;
+    float sum = 0.0;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+        {
+            ivec2 at = min(base + ivec2(x, y), ivec2(size) - 1);
+            sum += texelFetch(uStencil, at, 0).r != 0u ? 1.0 : 0.0;
+        }
+    oColor = vec4(vec3(sum / 16.0), 1.0);
+}
+)";
+                vrStencilProgram = program(kQuadVertex, fs, {"aPos"});
+                if (vrStencilProgram)
+                {
+                    glUseProgram(vrStencilProgram);
+                    glUniform1i(glGetUniformLocation(vrStencilProgram, "uStencil"), 3);
+                    const float zero[4] = {0, 0, 0, 0};
+                    glUniform4fv(glGetUniformLocation(vrStencilProgram, "uQuad"), 1, zero);
+                    glUniform1f(glGetUniformLocation(vrStencilProgram, "uZ"), 0.0f);
+                    glUseProgram(0);
+                    boundProgram = ~0u;
+                    vrStencilState = 1;
+                }
+                std::fprintf(stderr, "[vr-mv] the shadows' reduction from the stencil: %s\n", vrStencilProgram ? "built" : "didn't build (the mask pass stays)");
+            }
+            static const bool off = std::getenv("SOTC_VR_STENCIL_REDUCE") && std::atoi(std::getenv("SOTC_VR_STENCIL_REDUCE")) == 0;
+            const GLuint sv = vrStencilState > 0 && !off ? vrStencilView(depthView) : 0;
+            if (!sv)
+                return false;
+            glActiveTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, sv);
+            vrmv::bound2D[3] = sv;
+            glActiveTexture(GL_TEXTURE0);
+            bindTarget(to);
+            useProgram(vrStencilProgram);
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+            glDisable(GL_STENCIL_TEST);
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_BLEND);
+            glBindBuffer(GL_ARRAY_BUFFER, quadBuffer);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+            for (GLuint i = 1; i < 4; ++i)
+                glDisableVertexAttribArray(i);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            return true;
+        }
+        // The A/B: slot k's targets get the stereo slot's eye-e layer, contents and all (same-size targets), and its flags.
+        uint64_t vrSyncCopies = 0;
+        GLuint vrCopyProgram = 0;
+        void vrSyncSlot(int k, int e)
+        {
+            if (const GLenum err = glGetError()) // (anything before: not ours)
+                std::fprintf(stderr, "[vr-ab] GL error 0x%x before syncing slot %d\n", err, k);
+            VrSlot &from = vrSlots[6], &to = vrSlots[k];
+            std::vector<Target *> a, b;
+            vrTargetsOf(from, a);
+            vrTargetsOf(to, b);
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                const Target &s = *a[i];
+                const Target &d = *b[i];
+                const GLuint src = e ? s.tex2 : s.texture;
+                if (!src || !d.fbo || !s.fbo2 || !d.texture || d.width != s.width || d.height != s.height || d.texture == s.texture)
+                    continue;
+                if (i == 0) // (colorPlain: color's texture, copied with color)
+                    continue;
+                // (drawn texel for texel: a blit or glCopyImageSubData from a layer's view didn't take on Zink)
+                if (!vrCopyProgram)
+                {
+                    static const char *fs = "#version 330 core\nuniform sampler2D uSrc;\nout vec4 oColor;\nvoid main() { oColor = texelFetch(uSrc, ivec2(gl_FragCoord.xy), 0); }\n";
+                    vrCopyProgram = program(kQuadVertex, fs, {"aPos"});
+                    glUseProgram(vrCopyProgram);
+                    glUniform1i(glGetUniformLocation(vrCopyProgram, "uSrc"), 0);
+                    const float zero[4] = {0, 0, 0, 0};
+                    glUniform4fv(glGetUniformLocation(vrCopyProgram, "uQuad"), 1, zero);
+                    glUniform1f(glGetUniformLocation(vrCopyProgram, "uZ"), 0.0f);
+                }
+                glBindFramebuffer(GL_FRAMEBUFFER, d.fbo);
+                glViewport(0, 0, static_cast<GLsizei>(s.width), static_cast<GLsizei>(s.height));
+                glUseProgram(vrCopyProgram);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, src);
+                glDisable(GL_SCISSOR_TEST);
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_STENCIL_TEST);
+                glDisable(GL_BLEND);
+                glDisable(GL_CULL_FACE);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glBindBuffer(GL_ARRAY_BUFFER, quadBuffer);
+                glEnableVertexAttribArray(0);
+                glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+                for (GLuint j = 1; j < 4; ++j)
+                    glDisableVertexAttribArray(j);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                ++vrSyncCopies;
+            }
+            boundProgram = ~0u;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            boundFbo = ~0u;
+            if (const GLenum err = glGetError())
+                std::fprintf(stderr, "[vr-ab] GL error 0x%x syncing slot %d\n", err, k);
+            to.bloomHistory = from.bloomHistory, to.gsBloomHistory = from.gsBloomHistory, to.bloomAtlasHistory = from.bloomAtlasHistory;
+            to.bgFlip94 = from.bgFlip94, to.shownIndex = from.shownIndex;
+        }
+        static void vrFlip(Target &t)
+        {
+            if (!t.fbo2)
+                return;
+            std::swap(t.texture, t.tex2), std::swap(t.fbo, t.fbo2), std::swap(t.depth, t.depth2);
+        }
+        // The stereo pass's targets turned to eye e's layer (every slot target, and the pictures render() keeps by name).
+        void vrEye(int e)
+        {
+            if (e == vrCur)
+                return;
+            VrSlot s;
+            vrSwap(s); // (the targets out into s)
+            std::vector<Target *> list;
+            vrTargetsOf(s, list);
+            for (Target *t : list)
+                vrFlip(*t);
+            s.previousTexture = vrmv::twin(s.previousTexture);
+            vrSwap(s);
+            bgSource = vrmv::twin(bgSource);
+            if (vrLocalFlip)
+                vrLocalFlip();
+            vrCur = e;
+            std::memcpy(vr.G, vrG2[e], sizeof(vr.G));
+        }
+        VrSlot vrCapture()
+        {
+            VrSlot s;
+            vrSwap(s);
+            VrSlot copy = s;
+            vrSwap(s);
+            return copy;
+        }
+        void vrRestore(const VrSlot &c)
+        {
+            VrSlot s = c;
+            vrSwap(s);
+        }
+        uint64_t vrDiverged = 0; // vrBoth: an effect left eye 1's targets other than eye 0's (shouldn't happen)
+        // An effect run once per eye on its own layer: eye 0, then eye 1 from the same state (render()'s own state
+        // saved and loaded by the caller), the targets eye 0's run made kept for eye 1 (made once, with both layers),
+        // back on eye 0's layer after.
+        template <class F, class Save, class Load>
+        void vrBoth(F &&fn, Save &&save, Load &&load)
+        {
+            if (!vr.stereo || vrmv::fx)
+            {
+                fn();
+                return;
+            }
+            const VrSlot pre = vrCapture();
+            save();
+            fn();
+            VrSlot post0 = vrCapture();
+            VrSlot start = pre;
+            std::vector<Target *> a, b;
+            vrTargetsOf(start, a);
+            vrTargetsOf(post0, b);
+            for (size_t i = 0; i < a.size(); ++i)
+                if (!a[i]->fbo && b[i]->fbo)
+                    *a[i] = *b[i];
+            vrRestore(start);
+            load();
+            vrEye(1);
+            fn();
+            vrEye(0);
+            VrSlot post = vrCapture();
+            vrTargetsOf(post, a);
+            for (size_t i = 0; i < a.size(); ++i)
+                if (a[i]->fbo != b[i]->fbo || a[i]->texture != b[i]->texture)
+                {
+                    if (vrDiverged++ < 8)
+                        std::fprintf(stderr, "[vr-mv] eye 1's effect left target %zu at fbo %u, eye 0's at %u\n", i, a[i]->fbo, b[i]->fbo);
+                    break;
+                }
+        }
+        // A multiview pass: the multiview programs in, the eye pictures on units 1-3 as arrays, bindTarget on mvFbo.
+        void vrMvBegin()
+        {
+            vrmv::mvPass = true;
+            mains = mainsStore[1];
+            if (vrRecReady && vr.stereo)
+            {
+                glActiveTexture(GL_TEXTURE7);
+                glBindTexture(GL_TEXTURE_BUFFER, vrRecTex);
+                glBindBuffer(GL_ARRAY_BUFFER, vrRecIds);
+                glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
+                glVertexAttribDivisor(6, 1);
+                glEnableVertexAttribArray(6);
+                cache.buffer = ~0u;
+                vrRecOn = true;
+                if (vrBatchReady)
+                {
+                    vrBatchOn = true;
+                    vrBatchSelf() = this;
+                    vrmv::batchFlush = &Renderer::vrBatchFlushStatic;
+                }
+            }
+            std::swap(mainProgram, vrMvMain);
+            std::swap(skinProgram, vrMvSkin);
+            boundProgram = boundFbo = ~0u;
+            for (int u = 1; u <= 3; ++u)
+            {
+                // The eye picture last put on the unit, as its array; what isn't one (left there by the HUD's or the
+                // cinema's passes, which the multiview draws don't read) is unbound rather than counted as a miss.
+                const GLuint t = vrmv::arrayOf.count(vrmv::bound2D[u]) ? vrmv::bound2D[u] : 0u;
+                bindTexture(u, t);
+                vrmv::bound2D[u] = t;
+            }
+            glActiveTexture(GL_TEXTURE0);
+        }
+        void vrMvEnd()
+        {
+            if (vrmv::fx)
+            {
+                static const bool flushFx = !std::getenv("SOTC_VR_MV_FLUSH") || std::atoi(std::getenv("SOTC_VR_MV_FLUSH")) != 0;
+                if (flushFx && vr.stereo)
+                    glFlush(); // each world pass handed to the GPU as soon as it's recorded
+                return;
+            }
+            if (!vrmv::mvPass)
+                return;
+            vrmv::mvPass = false;
+            mains = mainsStore[0];
+            if (vrBatchOn)
+            {
+                vrBatchFlush();
+                vrBatchOn = false;
+                vrmv::batchFlush = nullptr;
+            }
+            if (vrRecOn)
+            {
+                glDisableVertexAttribArray(6);
+                glVertexAttribDivisor(6, 0);
+                vrRecOn = false;
+            }
+            std::swap(mainProgram, vrMvMain);
+            std::swap(skinProgram, vrMvSkin);
+            boundProgram = boundFbo = ~0u;
+            // Each world pass (SOTC_VR_MV_FLUSH=0: not) handed to the GPU as soon as it's recorded (the GPU starts on the
+            // frame while the driver records the rest).
+            static const bool flush = !std::getenv("SOTC_VR_MV_FLUSH") || std::atoi(std::getenv("SOTC_VR_MV_FLUSH")) != 0;
+            if (flush)
+                glFlush();
+            static const bool check = std::getenv("SOTC_VR_MV_CHECK") != nullptr;
+            if (check)
+            {
+                static uint64_t passes = 0, bad = 0;
+                ++passes;
+                const GLenum err = glGetError();
+                if (err != GL_NO_ERROR && bad++ < 16)
+                    std::fprintf(stderr, "[vr-mv] GL error 0x%x after multiview pass %llu\n", err, static_cast<unsigned long long>(passes));
+                if (passes % 2000u == 0u)
+                    std::fprintf(stderr, "[vr-mv] %llu multiview passes, %llu with a GL error, %llu array misses\n", static_cast<unsigned long long>(passes),
+                                 static_cast<unsigned long long>(bad), static_cast<unsigned long long>(vrmv::arrayMisses));
+                if (passes % 2000u == 0u && vrmv::arrayMisses)
+                    for (int u = 1; u <= 4; ++u)
+                        if (vrmv::missByUnit[u])
+                            std::fprintf(stderr, "[vr-mv] misses on unit %d: %llu, the last texture %u (%s)\n", u, static_cast<unsigned long long>(vrmv::missByUnit[u]),
+                                         vrmv::missLast[u], vrNameOf(vrmv::missLast[u]).c_str());
+            }
+        }
+        // The multiview copies of the programs the world passes draw with (kMainVertex / kMainFragment /
+        // kWorldFragment / kVolumeFragment with both eyes' uClip, and the eye pictures read as arrays).
+        static std::string vrMvSource(std::string s, bool vertex)
+        {
+            const size_t nl = s.find('\n');
+            s.insert(nl + 1, vertex ? "#extension GL_OVR_multiview2 : require\nlayout(num_views = 2) in;\n#define VIEW4 (int(gl_ViewID_OVR) * 4)\n"
+                                    : "#extension GL_OVR_multiview2 : require\n#define VRTEX(s, uv) texture(s, vec3((uv), float(gl_ViewID_OVR)))\n");
+            auto all = [&](const std::string &from, const std::string &to)
+            {
+                for (size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size()))
+                    s.replace(at, from.size(), to);
+            };
+            if (vertex)
+            {
+                all("uniform vec4 uClip[4],", "uniform vec4 uClip[8],");
+                all("uClip[0] * aPos.x + uClip[1] * aPos.y + uClip[2] * aPos.z + uClip[3]",
+                    "uClip[VIEW4] * aPos.x + uClip[VIEW4 + 1] * aPos.y + uClip[VIEW4 + 2] * aPos.z + uClip[VIEW4 + 3]");
+            }
+            else
+            {
+                all("uniform sampler2D uTex, uBackground, uReflection, uRefraction;", "uniform sampler2D uTex;\nuniform sampler2DArray uBackground, uReflection, uRefraction;");
+                all("uniform sampler2D uBackground;", "uniform sampler2DArray uBackground;");
+                for (const char *n : {"uBackground", "uReflection", "uRefraction"})
+                    all(std::string("texture(") + n + ",", std::string("VRTEX(") + n + ",");
+            }
+            return s;
+        }
+        bool vrBuildMv()
+        {
+            if (vrMvState)
+                return vrMvState > 0;
+            vrMvState = -1;
+            MainSlot *m = mainsStore[1];
+            vrRecReady = vrRecSetup();
+            vrBatchReady = vrRecReady && vrBatchSetup();
+            const std::string vs = vrRecReady ? vrRecVertex(vrMvSource(kMainVertex, true)) : vrMvSource(kMainVertex, true);
+            if (vs.find("VIEW4 + 3") == std::string::npos)
+            {
+                std::fprintf(stderr, "[vr-mv] the main vertex program's clip line wasn't found\n");
+                return false;
+            }
+            const GLuint mainVertex = compile(GL_VERTEX_SHADER, vs.c_str());
+            const std::string skin = skinnedVertex(vs.c_str());
+            const GLuint skinVertex = skinProgram && !skin.empty() ? compile(GL_VERTEX_SHADER, skin.c_str()) : 0;
+            const std::initializer_list<const char *> plainAttrs = {"aPos", "aNormal", "aColor", "aUV"};
+            const std::initializer_list<const char *> skinAttrs = {"aPos", "aNormal", "aColor", "aUV", "aBones", "aWeights"};
+            auto fsOf = [&](const std::string &src) { return vrRecReady ? vrRecFragment(vrMvSource(src, false)) : vrMvSource(src, false); };
+            const std::string mainFs = fsOf(kMainFragment);
+            m[0].program = program(mainVertex, mainFs.c_str(), plainAttrs);
+            m[1].program = skinVertex ? program(skinVertex, mainFs.c_str(), skinAttrs) : 0;
+            for (int skinned = 0; skinned < 2; ++skinned)
+                for (int bg = 0; bg < 2; ++bg)
+                    for (int cut = 0; cut < 2; ++cut)
+                    {
+                        if (!mainsStore[0][2 + skinned * 4 + bg * 2 + cut].program || (skinned && !skinVertex))
+                            continue;
+                        const std::string fs = fsOf(worldFragment(bg != 0, cut != 0, false));
+                        m[2 + skinned * 4 + bg * 2 + cut].program = skinned ? program(skinVertex, fs.c_str(), skinAttrs) : program(mainVertex, fs.c_str(), plainAttrs);
+                    }
+            if (mainsStore[0][kVolumeSlot].program)
+                m[kVolumeSlot].program = program(mainVertex, kVolumeFragment, plainAttrs);
+            int built = 0, wanted = 0;
+            for (int i = 0; i < kMainSlots; ++i)
+            {
+                wanted += mainsStore[0][i].program ? 1 : 0;
+                const GLuint p = m[i].program;
+                if (!p)
+                    continue;
+                ++built;
+                glUseProgram(p);
+                const char *names[kMainUniforms] = {"uClip", "uDirections", "uColours", "uMisc", "uFogA", "uFogB", "uFogC", "uFogColour", "uDebug", "uAlpha", "uGuard"};
+                for (int k = 0; k < kMainUniforms; ++k)
+                    m[i].location[k] = glGetUniformLocation(p, names[k]);
+                for (const auto &[name, unit] : {std::pair<const char *, int>{"uTex", 0}, {"uBackground", 1}, {"uReflection", 2}, {"uRefraction", 3}, {"uDrawData", 7}})
+                {
+                    const GLint at = glGetUniformLocation(p, name);
+                    if (at >= 0)
+                        glUniform1i(at, unit);
+                }
+                m[i].palette = glGetUniformLocation(p, "uPalette");
+            }
+            glUseProgram(0);
+            std::fprintf(stderr, "[vr-rec] the multiview programs read %s\n", vrRecReady ? "their per-draw values from the draw data" : "uniforms");
+            boundProgram = ~0u;
+            std::fprintf(stderr, "[vr-mv] multiview programs: %d of %d built\n", built, wanted);
+            if (built != wanted || !m[0].program)
+                return false;
+            vrMvMain = m[0].program;
+            vrMvSkin = m[1].program;
+            {
+                // The full-screen passes' program: its pictures read as arrays at the view's layer.
+                std::string qv = kQuadVertex, qf = kQuadFragment;
+                qv.insert(qv.find('\n') + 1, "#extension GL_OVR_multiview2 : require\nlayout(num_views = 2) in;\n");
+                qf.insert(qf.find('\n') + 1, "#extension GL_OVR_multiview2 : require\n#define VRTEX(s, uv) texture(s, vec3((uv), float(gl_ViewID_OVR)))\n"
+                                              "#define VRFETCH(s, p, l) texelFetch(s, ivec3((p), int(gl_ViewID_OVR)), l)\n");
+                auto all = [&](const std::string &from, const std::string &to)
+                {
+                    for (size_t at = qf.find(from); at != std::string::npos; at = qf.find(from, at + to.size()))
+                        qf.replace(at, from.size(), to);
+                };
+                all("uniform sampler2D uSrc, uSrc2, uDepth;", "uniform sampler2DArray uSrc, uSrc2, uDepth;");
+                for (const char *n : {"uSrc2", "uSrc", "uDepth"})
+                {
+                    all(std::string("texture(") + n + ",", std::string("VRTEX(") + n + ",");
+                    all(std::string("texelFetch(") + n + ",", std::string("VRFETCH(") + n + ",");
+                    all(std::string("textureSize(") + n + ", 0)", std::string("textureSize(") + n + ", 0).xy");
+                }
+                vrMvQuad = program(qv.c_str(), qf.c_str(), {"aPos"});
+                if (vrMvQuad)
+                {
+                    glUseProgram(vrMvQuad);
+                    glUniform1i(glGetUniformLocation(vrMvQuad, "uSrc"), 0);
+                    glUniform1i(glGetUniformLocation(vrMvQuad, "uSrc2"), 1);
+                    glUniform1i(glGetUniformLocation(vrMvQuad, "uDepth"), 2);
+                    glUseProgram(0);
+                }
+                std::fprintf(stderr, "[vr-mv] multiview full-screen program: %s\n", vrMvQuad ? "built" : "didn't build (the effects run per eye)");
+            }
+            vrMvState = 1;
+            return true;
+        }
+        // Both eyes of the world in one render(): the stereo slot (6) in, its targets two-layer arrays, the passes
+        // drawn once into both layers, the effects per eye (vrBoth). The eye pictures go to out[0] and out[1].
+        bool vrRenderStereo(const float G0[16], const float G1[16], const native_vr::Intrinsics &in, uint32_t w, uint32_t h, GLuint out[2])
+        {
+            if (!vrmv::ready() || !vrBuildMv())
+                return false;
+            vrSwap(vrSlots[6]);
+            vr.on = true;
+            vr.mode = kVrEye;
+            vr.white = false;
+            vr.stereo = true;
+            vrCur = 0;
+            std::memcpy(vrG2[0], G0, sizeof(vrG2[0]));
+            std::memcpy(vrG2[1], G1, sizeof(vrG2[1]));
+            std::memcpy(vr.G, G0, sizeof(vr.G));
+            vr.in = in;
+            static uint64_t renders = 0;
+            if (++renders % 2000u == 0u && vrEdgeSeen)
+                std::fprintf(stderr, "[vr-edge] %llu of %llu edge candidates not drawn (%.1f a frame)\n", static_cast<unsigned long long>(vrEdgeCut),
+                             static_cast<unsigned long long>(vrEdgeSeen), vrEdgeCut / 2000.0), vrEdgeCut = vrEdgeSeen = 0;
+            if (renders % 2000u == 0u)
+            {
+                // outside the game's own view, a frame: radius rows (<2, <5, <10, <20, <50, more m), distance columns (<15, <30, <60, <120, more m)
+                std::string line = "[vr-edge] outside the game's view a frame, radius x distance:";
+                for (int a = 0; a < 6; ++a)
+                {
+                    line += " |";
+                    for (int b = 0; b < 5; ++b)
+                    {
+                        char n[16];
+                        std::snprintf(n, sizeof n, " %.0f", vrEdgeHist[a][b] / 2000.0);
+                        line += n;
+                        vrEdgeHist[a][b] = 0;
+                    }
+                }
+                std::fprintf(stderr, "%s\n", line.c_str());
+            }
+            if (vrRecReady)
+                vrRecFrameStart();
+            if (vrRecDraws >= 200000u)
+            {
+                std::fprintf(stderr, "[vr-rec] %llu draws from the draw data, %llu per-draw values written there instead of sent as uniforms (%.1f a draw), %llu overflows\n",
+                             static_cast<unsigned long long>(vrRecDraws), static_cast<unsigned long long>(vrRecValues), vrRecValues / static_cast<double>(vrRecDraws),
+                             static_cast<unsigned long long>(vrRecOverflow));
+                vrRecDraws = vrRecValues = 0;
+                if (vrBatchCalls)
+                    std::fprintf(stderr, "[vr-batch] %llu draws in %llu driver draw calls (%.2f a call)\n", static_cast<unsigned long long>(vrBatchDraws),
+                                 static_cast<unsigned long long>(vrBatchCalls), vrBatchDraws / static_cast<double>(vrBatchCalls));
+                vrBatchDraws = vrBatchCalls = 0;
+            }
+            vrmv::alloc = true;
+            static const bool fxWanted = std::getenv("SOTC_VR_MV_FX") && std::atoi(std::getenv("SOTC_VR_MV_FX")) != 0;
+            if (fxWanted && vrMvQuad)
+            {
+                // Everything multiview: the world programs and the full-screen one in for the whole render().
+                vrMvBegin();
+                std::swap(quadProgram, vrMvQuad);
+                vrmv::fx = true;
+            }
+            render(w, h);
+            if (vrRecReady)
+                vrRecFrameEnd();
+            if (vrmv::fx)
+            {
+                vrmv::fx = false;
+                std::swap(quadProgram, vrMvQuad);
+                vrMvEnd();
+            }
+            vrmv::alloc = false;
+            vrLocalFlip = nullptr; // (render()'s locals are gone)
+            vrEye(0);
+            out[0] = colorPlain.texture;
+            out[1] = colorPlain.tex2;
+            vr.stereo = false;
+            vr.on = false;
+            vrSwap(vrSlots[6]);
+            return out[0] && out[1];
         }
 #endif
         void render(uint32_t w, uint32_t h);
@@ -4131,12 +5273,48 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             const uint32_t count = diagHalf(mesh.count);
             if (!mesh.indexed)
             {
-                glDrawArrays(GL_TRIANGLES, firstVertex, static_cast<GLsizei>(count));
+                drawArrays(firstVertex, static_cast<GLsizei>(count));
                 return;
             }
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer);
+#if defined(PS2X_VR)
+            if (vrBatchOn && vrBatchCount && (vrBatchKind != 2 || vrBatchEb != (mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer)))
+                vrBatchFlush(); // (the batched draws read the element buffer bound now)
+            if (!vrBatchOn || vrBatchCount == 0)
+#endif
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer);
             const uintptr_t first = mesh.dynamic ? mesh.firstIndex : 0u;
+#if defined(PS2X_VR)
+            if (vrRecOn)
+            {
+                const GLuint eb = mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer;
+                const GLuint at = vrRecPush();
+                if (vrBatchOn)
+                {
+                    vrBatchAdd(2, eb, static_cast<GLuint>(count), static_cast<GLuint>(first), at);
+                    return;
+                }
+                vrDrawElementsBI(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(first * sizeof(uint32_t)), 1, at);
+                return;
+            }
+#endif
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(first * sizeof(uint32_t)));
+        }
+        void drawArrays(GLint first, GLsizei count)
+        {
+#if defined(PS2X_VR)
+            if (vrRecOn)
+            {
+                const GLuint at = vrRecPush();
+                if (vrBatchOn)
+                {
+                    vrBatchAdd(1, 0, static_cast<GLuint>(count), static_cast<GLuint>(first), at);
+                    return;
+                }
+                vrDrawArraysBI(GL_TRIANGLES, first, count, 1, at);
+                return;
+            }
+#endif
+            glDrawArrays(GL_TRIANGLES, first, count);
         }
         // Round 92 diagnostic (Tuning glDiag92Half, picture wrong): a mesh
         // draw's first half of its triangles (at least one).
@@ -6294,6 +7472,17 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // What the water (textured 3) and the heat haze (4) read when the
         // mid-frame redraw made them their own copies (0: the usual sources).
         GLuint waterSource = 0, hazeSourceTexture = 0;
+#if defined(PS2X_VR)
+        if (vr.stereo) // (vrEye: these name an eye's picture)
+            vrLocalFlip = [&]
+            {
+                waterSource = vrmv::twin(waterSource);
+                hazeSourceTexture = vrmv::twin(hazeSourceTexture);
+            };
+        auto perEye = [&](auto &&fn) { vrBoth(fn, [] {}, [] {}); }; // (an effect with no state of render()'s own)
+#else
+        auto perEye = [&](auto &&fn) { fn(); };
+#endif
         uint32_t softOrder = 0;
         float softAmount = 0.0f;
         if (!hardShadows)
@@ -6309,6 +7498,34 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // glow composite after it) left for the picture's next scene, which
         // runs it before its draws (see maskFuse below).
         std::function<void()> pendingResolve;
+#if defined(PS2X_VR)
+        // VR round 3 (vrBatch): inside the world passes, any GL state change first issues the draws batched so far.
+#define glActiveTexture(...) (vrBatchFlush(), ::glActiveTexture(__VA_ARGS__))
+#define glBindBuffer(...) (vrBatchFlush(), ::glBindBuffer(__VA_ARGS__))
+#define glBlendEquation(...) (vrBatchFlush(), ::glBlendEquation(__VA_ARGS__))
+#define glBlendFunc(...) (vrBatchFlush(), ::glBlendFunc(__VA_ARGS__))
+#define glClear(...) (vrBatchFlush(), ::glClear(__VA_ARGS__))
+#define glClearColor(...) (vrBatchFlush(), ::glClearColor(__VA_ARGS__))
+#define glClearDepth(...) (vrBatchFlush(), ::glClearDepth(__VA_ARGS__))
+#define glClearStencil(...) (vrBatchFlush(), ::glClearStencil(__VA_ARGS__))
+#define glColorMask(...) (vrBatchFlush(), ::glColorMask(__VA_ARGS__))
+#define glDepthFunc(...) (vrBatchFlush(), ::glDepthFunc(__VA_ARGS__))
+#define glDepthMask(...) (vrBatchFlush(), ::glDepthMask(__VA_ARGS__))
+#define glDisable(...) (vrBatchFlush(), ::glDisable(__VA_ARGS__))
+#define glDisableVertexAttribArray(...) (vrBatchFlush(), ::glDisableVertexAttribArray(__VA_ARGS__))
+#define glEnable(...) (vrBatchFlush(), ::glEnable(__VA_ARGS__))
+#define glEnableVertexAttribArray(...) (vrBatchFlush(), ::glEnableVertexAttribArray(__VA_ARGS__))
+#define glStencilFunc(...) (vrBatchFlush(), ::glStencilFunc(__VA_ARGS__))
+#define glStencilFuncSeparate(...) (vrBatchFlush(), ::glStencilFuncSeparate(__VA_ARGS__))
+#define glStencilMask(...) (vrBatchFlush(), ::glStencilMask(__VA_ARGS__))
+#define glStencilOp(...) (vrBatchFlush(), ::glStencilOp(__VA_ARGS__))
+#define glStencilOpSeparate(...) (vrBatchFlush(), ::glStencilOpSeparate(__VA_ARGS__))
+#define glTexParameteri(...) (vrBatchFlush(), ::glTexParameteri(__VA_ARGS__))
+#define glUniform4fv(...) (vrBatchFlush(), ::glUniform4fv(__VA_ARGS__))
+#define glVertexAttribPointer(...) (vrBatchFlush(), ::glVertexAttribPointer(__VA_ARGS__))
+#define glReadPixels(...) (vrBatchFlush(), ::glReadPixels(__VA_ARGS__))
+#define glTexImage2D(...) (vrBatchFlush(), ::glTexImage2D(__VA_ARGS__))
+#endif
         auto pass = [&](Target &target, bool backgroundOnly, uint32_t fromOrder = 0, uint32_t toOrder = ~0u, bool load = false, bool mirror = false,
                         bool apart = false)
         {
@@ -6331,52 +7548,80 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             const char *passKind = backgroundOnly ? "bg" : mirror ? "mirror" : apart ? "apart" : "pass"; // round 98 (px98)
             if (px98.frame)
                 px98.targetPx += static_cast<double>(target.width) * target.height;
-            bindTarget(target);
-            if (pendingResolve && load && !backgroundOnly && !mirror && !apart && &target == &color)
+#if defined(PS2X_VR)
+            if (vr.stereo && vrCur == 1)
+                return; // VR stereo: drawn into both eyes' layers in eye 0's turn (vrBoth)
+#endif
+            auto prelude = [&]
             {
-                const std::function<void()> resolve = std::move(pendingResolve);
-                pendingResolve = nullptr;
-                resolve();
+                bindTarget(target);
+                if (pendingResolve && load && !backgroundOnly && !mirror && !apart && &target == &color)
+                {
+                    const std::function<void()> resolve = std::move(pendingResolve);
+                    pendingResolve = nullptr;
+                    resolve();
+                    bindTarget(target);
+                }
+                if (apart) // a layer of its own over the picture's depth: colour cleared to nothing
+                {
+                    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+                if (!load)
+                {
+                    if (mirror) // reflectionBegin clears with alpha 0x80
+                        glClearColor(fog.colour[0], fog.colour[1], fog.colour[2], 1.0f);
+                    else if (backgroundOnly && bgClearFog()) // the GS's frame starts from a sprite in FOGCOL under the sky (round 65e)
+                        glClearColor(fog.colour[0], fog.colour[1], fog.colour[2], 1.0f);
+                    else
+                    {
+#if defined(PS2X_VR)
+                        const float c = vr.on && vr.mode == kVrHud && vr.white ? 1.0f : 0.0f; // the VR HUD over white (its alpha from the two)
+                        glClearColor(c, c, c, 1.0f);
+#else
+                        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+#endif
+                    }
+#if defined(PS2X_NATIVE_VITA)
+                    glClearDepthf(1.0f);
+#else
+                    glClearDepth(1.0);
+#endif
+                    glClearStencil(0);
+                    glDepthMask(GL_TRUE);
+                    glStencilMask(0xFF);
+                    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+                }
+                glDisable(GL_CULL_FACE);
+                if (!mirror && !backgroundOnly && !load && fogOn && native_renderer::tuning().skyImage)
+                {
+                    // The background as the PS2 shows it: bgEnd's reduced copy, stretched back.
+                    glDisable(GL_STENCIL_TEST);
+                    bindTexture(0, bgSource ? bgSource : backgroundSmall.texture);
+                    quad(target, 0, QuadBlend::None);
+                }
+            };
+#if defined(PS2X_VR)
+            // VR stereo: the clears and the sky image per eye (their own layers), then the draws once into both.
+            struct MvEnd
+            {
+                Renderer *r;
+                ~MvEnd() { r->vrMvEnd(); }
+            } mvEnd{this};
+            if (vr.stereo && !vrmv::fx)
+            {
+                for (int e = 0; e < 2; ++e)
+                {
+                    vrEye(e);
+                    prelude();
+                }
+                vrEye(0);
+                vrMvBegin();
                 bindTarget(target);
             }
-            if (apart) // a layer of its own over the picture's depth: colour cleared to nothing
-            {
-                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-                glClear(GL_COLOR_BUFFER_BIT);
-            }
-            if (!load)
-            {
-                if (mirror) // reflectionBegin clears with alpha 0x80
-                    glClearColor(fog.colour[0], fog.colour[1], fog.colour[2], 1.0f);
-                else if (backgroundOnly && bgClearFog()) // the GS's frame starts from a sprite in FOGCOL under the sky (round 65e)
-                    glClearColor(fog.colour[0], fog.colour[1], fog.colour[2], 1.0f);
-                else
-                {
-#if defined(PS2X_VR)
-                    const float c = vr.on && vr.mode == kVrHud && vr.white ? 1.0f : 0.0f; // the VR HUD over white (its alpha from the two)
-                    glClearColor(c, c, c, 1.0f);
-#else
-                    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            else
 #endif
-                }
-#if defined(PS2X_NATIVE_VITA)
-                glClearDepthf(1.0f);
-#else
-                glClearDepth(1.0);
-#endif
-                glClearStencil(0);
-                glDepthMask(GL_TRUE);
-                glStencilMask(0xFF);
-                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-            }
-            glDisable(GL_CULL_FACE);
-            if (!mirror && !backgroundOnly && !load && fogOn && native_renderer::tuning().skyImage)
-            {
-                // The background as the PS2 shows it: bgEnd's reduced copy, stretched back.
-                glDisable(GL_STENCIL_TEST);
-                bindTexture(0, bgSource ? bgSource : backgroundSmall.texture);
-                quad(target, 0, QuadBlend::None);
-            }
+                prelude();
             useProgram(mainProgram);
             if (!backgroundOnly)
                 bindTexture(1, bgSource ? bgSource : backgroundSmall.texture);
@@ -6794,7 +8039,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                     }
                 };
                 sendPalette();
-                G1U4(uClip, VR_CLIP(d), 4);
+                G1U4(uClip, VR_CLIP(d), VR_CLIP_N);
                 if (d.state.lit || d.state.fresnel) // read by the vertex program only then
                 {
                     G1U4(uDirections, d.state.light, 4);
@@ -7207,7 +8452,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 {
                     drawStats.merged += planned.run - 1u;
                     ++(planned.runPool >= 0 ? drawStats.indexed : drawStats.ranges);
-                    glDrawArrays(GL_TRIANGLES, firstVertex, static_cast<GLsizei>(diagHalf(planned.mergedCount)));
+                    drawArrays(firstVertex, static_cast<GLsizei>(diagHalf(planned.mergedCount)));
                 }
                 else
                     drawMesh(mesh, firstVertex);
@@ -7240,7 +8485,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                         // Round 75: through the SOFT program (its own uniforms).
                         useProgram(softSecond);
                         sendPalette();
-                        G1U4(uClip, VR_CLIP(d), 4);
+                        G1U4(uClip, VR_CLIP(d), VR_CLIP_N);
                         if (d.state.lit || d.state.fresnel)
                         {
                             G1U4(uDirections, d.state.light, 4);
@@ -7285,7 +8530,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                         px98Add(less98 ? "pass-less" : passKind, target, k, mainSlot, static_cast<int>(d.state.blend), 2, !softSecond && !cutUsed);
                     const uint64_t secondStart = phases.on ? native_renderer::nowUs() : 0u;
                     if (planned.run > 1)
-                        glDrawArrays(GL_TRIANGLES, firstVertex, static_cast<GLsizei>(diagHalf(planned.mergedCount)));
+                        drawArrays(firstVertex, static_cast<GLsizei>(diagHalf(planned.mergedCount)));
                     else
                         drawMesh(mesh, firstVertex);
                     if (less98)
@@ -7326,6 +8571,33 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             for (GLuint i = 1; i < 6; ++i)
                 glDisableVertexAttribArray(i);
         };
+#if defined(PS2X_VR)
+#undef glActiveTexture
+#undef glBindBuffer
+#undef glBlendEquation
+#undef glBlendFunc
+#undef glClear
+#undef glClearColor
+#undef glClearDepth
+#undef glClearStencil
+#undef glColorMask
+#undef glDepthFunc
+#undef glDepthMask
+#undef glDisable
+#undef glDisableVertexAttribArray
+#undef glEnable
+#undef glEnableVertexAttribArray
+#undef glStencilFunc
+#undef glStencilFuncSeparate
+#undef glStencilMask
+#undef glStencilOp
+#undef glStencilOpSeparate
+#undef glTexParameteri
+#undef glUniform4fv
+#undef glVertexAttribPointer
+#undef glReadPixels
+#undef glTexImage2D
+#endif
 
         // Round 88 (Tuning glMirror88, a console A/B candidate): the mirror
         // drawn into a 256 x 256 target (the PS2's size, the Mac's), made at
@@ -7405,7 +8677,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             {
                 bindTexture(1, backgroundSmall.texture); // (round 94: last frame's; see below)
                 pass(backgroundLow, true);
-                copy(backgroundLow, backgroundSmall);
+                perEye([&] { copy(backgroundLow, backgroundSmall); });
                 bgSource = backgroundSmall.texture;
                 ++bgSmallFrames;
             }
@@ -7413,7 +8685,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             {
                 bindTexture(1, backgroundSmall.texture); // (round 94: last frame's; see below)
                 pass(background, true);
-                copy(background, backgroundSmall); // bgEnd: reduced to 256 x 256
+                perEye([&] { copy(background, backgroundSmall); }); // bgEnd: reduced to 256 x 256
                 bgSource = backgroundSmall.texture;
             }
         }
@@ -7498,7 +8770,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 const float params[4] = {(b.scale - 1.0f) * f + 1.0f, std::fabs(b.angle) >= 0.01570796f ? -b.angle * f : 0.0f,
                                          b.dx * f / 256.0f, -b.dy * f / 224.0f}; // PS2 pixels
                 const float alpha[4] = {1.0f / static_cast<float>(i + 1), 0, 0, 0};
-                quad(color, 3, QuadBlend::Over, alpha, nullptr, params, true);
+                quad(VR_PLAIN(color), 3, QuadBlend::Over, alpha, nullptr, params, true);
             }
         };
 #if defined(PS2X_NATIVE_VITA)
@@ -7583,6 +8855,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // Vita3K the picture below layer 8 drawn again apart, see the
         // mid-frame redraw below), reduced and blurred.
         bool glowBuilt = false;
+        bool glowFused = false, vrGlowWithShadows = false; // VR stereo: the glow composited with the shadows' darkening
         // Round 73 (glFewScenes): `hoistGlow`, the glow layer and its
         // reductions are drawn at the soft shadows' break (same layer: they
         // read the picture's depth only, not its colour); `lastEvent`, the
@@ -7885,6 +9158,10 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         };
         auto doGlow = [&]
         {
+#if defined(PS2X_VR)
+            if (glowFused)
+                return; // composited with the shadows' darkening (doShadow)
+#endif
             if (!glowBuilt && !buildGlow(color))
             {
                 pass(color, false, glow.order, glow.order + 1u, true); // as before round 19: plainly
@@ -7916,7 +9193,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 quad(color, 14, QuadBlend::Over, black);
                 return;
             }
-            glowComposite(color);
+            glowComposite(VR_PLAIN(color));
         };
 #if defined(PS2X_NATIVE_VITA)
         // Round 65c: the soft shadows' mask on the Vita. The counted pixels
@@ -8089,6 +9366,30 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             }
             glClearColor(0, 0, 0, 0); // (the state the clear left; the mask itself is not made on the Vita)
 #else
+#if defined(PS2X_VR)
+            // VR stereo: the 4 x 4 reduction counts the picture's stencil itself (a stencil view of the eye's
+            // depth), the same 0 / 1 per pixel the full-size mask held, without drawing that mask: one full-size pass
+            // fewer per eye. (The mask pass also zeroed the count; nothing tests the stencil after the shadows.)
+            if (vr.stereo && !vrmv::fx && vrStencilReduce(color.depth, bloomTex[0]))
+            {
+                static const int rounds = std::getenv("SOTC_SHADOW_BLUR") ? std::atoi(std::getenv("SOTC_SHADOW_BLUR")) : 1;
+                blur(rounds);
+                // The glow at the same layer (it reads the picture's depth only): its layer and chain made first, so
+                // the darkening and the glow's composite are drawn one after the other on the picture (one pass of it).
+                const bool glowHere = vrGlowWithShadows && (glowBuilt || buildGlow(color));
+                if (glowHere)
+                    glowBuilt = true;
+                const float amount[4] = {softAmount, 0, 0, 0};
+                bindTexture(0, bloomTex[0].texture);
+                quad(VR_PLAIN(color), 9, QuadBlend::Darken, amount);
+                if (glowHere)
+                {
+                    glowComposite(VR_PLAIN(color));
+                    glowFused = true;
+                }
+                return;
+            }
+#endif
             bindTarget(shadowMask);
             glClearColor(0, 0, 0, 0);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -8127,7 +9428,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             blur(rounds);
             const float amount[4] = {softAmount, 0, 0, 0};
             bindTexture(0, bloomTex[0].texture);
-            quad(color, 9, QuadBlend::Darken, amount);
+            quad(VR_PLAIN(color), 9, QuadBlend::Darken, amount);
         };
         bool haveRefraction = false;
         uint32_t screenCopyOrder = 0;
@@ -8203,8 +9504,19 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         };
         auto doDof = [&]
         {
-            snapshotColor();
-            copy(snapshot, refraction);
+#if defined(PS2X_VR)
+            // VR stereo: no draw reads the full-size snapshot (no source 1), so the 256 copy is made from the picture
+            // itself: the same texels, one full-size pass fewer per eye.
+            const bool dofDirect = vr.stereo && static_cast<int>(native_renderer::tuning().hazeSource + 0.5f) != 1 &&
+                                   static_cast<int>(native_renderer::tuning().waterSource + 0.5f) != 1;
+            if (dofDirect)
+                copy(color, refraction);
+            else
+#endif
+            {
+                snapshotColor();
+                copy(snapshot, refraction);
+            }
             for (int i = 0; i < dof.rounds; ++i)
             {
                 copy(refraction, refractionHalf);
@@ -8667,6 +9979,27 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         const bool hazeWithBlur = blurApart && screenCopyOrder && screenCopyOrder == blurs[0].order && static_cast<int>(native_renderer::tuning().hazeSource + 0.5f) != 2;
         bool hazeDone = false;
         static const bool eventLog = ps2_diag::env("SOTC_GL_EVENT_LOG") != nullptr; // debugging: each frame's effects (layer:kind)
+#if defined(PS2X_VR)
+        // SOTC_VR_EVENT_LOG: the stereo pass's effects and its draws by layer, every 600th frame
+        static const bool vrEventLog = std::getenv("SOTC_VR_EVENT_LOG") != nullptr;
+        static uint64_t vrEventFrames = 0;
+        if (vrEventLog && vr.stereo && vrEventFrames++ % 600u == 0u)
+        {
+            std::string line;
+            for (const Event &ev : events)
+                line += " " + std::to_string(ev.order) + ":" + std::to_string(ev.blur);
+            unsigned byLayer[16] = {};
+            for (const Draw &d : draws)
+                if (d.state.order < 16u && !d.state.screen)
+                    byLayer[d.state.order] += 1u + d.extraCount;
+            line += " | draws by layer";
+            for (int k = 0; k < 16; ++k)
+                if (byLayer[k])
+                    line += " " + std::to_string(k) + "=" + std::to_string(byLayer[k]);
+            std::fprintf(stderr, "[vr-events] game frame %llu:%s (fog order %u steps %d, dof %d, bloom order %u, shadows %u)\n",
+                         static_cast<unsigned long long>(vrCam.gameFrame), line.c_str(), static_cast<unsigned>(fog.order), static_cast<int>(fog.steps), dofOn ? 1 : 0, static_cast<unsigned>(bloom.order), softOrder);
+        }
+#endif
         if (eventLog)
         {
             std::string line;
@@ -8793,6 +10126,16 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             }
         }
 #endif
+#if defined(PS2X_VR)
+        // VR stereo: the shadows' event straight followed by the glow's at the same layer (nothing drawn into the picture
+        // between them, the glow layer drawn apart): the glow made before the darkening and composited right after it.
+        static const bool fuseOff = std::getenv("SOTC_VR_FUSE") && std::atoi(std::getenv("SOTC_VR_FUSE")) == 0;
+        if (vr.stereo && !vrmv::fx && !fuseOff)
+            for (size_t i = 0; i + 1 < events.size(); ++i)
+                if (events[i].blur == -3 && events[i + 1].blur == -2 && events[i].order == events[i + 1].order && !eventSkipped(events[i]) &&
+                    !eventSkipped(events[i + 1]))
+                    vrGlowWithShadows = true;
+#endif
         size_t lastRun = events.size();
         for (size_t i = 0; i < events.size(); ++i)
             if (!eventSkipped(events[i]))
@@ -8831,6 +10174,30 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             loaded = true;
             from = ev.order;
             spike.event = ev.blur;
+#if defined(PS2X_VR)
+            struct EyeState
+            {
+                bool glowBuilt, hoistGlow, glowWasHoisted, maskFuse, maskPending, glowPending, fxWaterReady, hazeDone, keepAlpha, pictureSwapped;
+                const char *glowHow;
+                GLuint waterSource, hazeSourceTexture, bgSource;
+                decltype(shadowFrom) shadowFrom;
+                const Target *glowBlurred;
+            } eyeState{};
+            auto saveEye = [&]
+            {
+                eyeState = EyeState{glowBuilt, hoistGlow, glowWasHoisted, maskFuse, maskPending, glowPending, fxWaterReady, hazeDone, keepAlpha, pictureSwapped,
+                                    glowHow, waterSource, hazeSourceTexture, bgSource, shadowFrom, glowBlurred};
+            };
+            auto loadEye = [&]
+            {
+                const EyeState &e = eyeState;
+                glowBuilt = e.glowBuilt, hoistGlow = e.hoistGlow, glowWasHoisted = e.glowWasHoisted, maskFuse = e.maskFuse, maskPending = e.maskPending;
+                glowPending = e.glowPending, fxWaterReady = e.fxWaterReady, hazeDone = e.hazeDone, keepAlpha = e.keepAlpha, pictureSwapped = e.pictureSwapped;
+                glowHow = e.glowHow, waterSource = e.waterSource, hazeSourceTexture = e.hazeSourceTexture, bgSource = e.bgSource;
+                shadowFrom = e.shadowFrom, glowBlurred = e.glowBlurred;
+            };
+            vrBoth([&] {
+#endif
             if (ev.blur == -8)
                 bloomMask();
             else if (ev.blur == -6)
@@ -8861,6 +10228,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             }
             else
                 doBlur(blurs[static_cast<size_t>(ev.blur)], ev.prefix >= 0 ? &prefix[ev.prefix] : nullptr);
+#if defined(PS2X_VR)
+            }, saveEye, loadEye);
+#endif
         }
         // The last one: nothing reads its depth after it (the next frame clears).
         keepDepth(color, loaded ? 1 : 0);
@@ -8868,7 +10238,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         const bool bloomAdd = keepAlpha;
         keepAlpha = false;
         if (bloomAdd)
-            bloomReduce(); // round 18's order: added by the next frame's bloomMask
+            perEye([&] { bloomReduce(); }); // round 18's order: added by the next frame's bloomMask
         // SOTC_BLOOM_SHOW (debugging, the Vita's bloom): the picture replaced by
         // the mask the chain read (1, white = in the mask) or the glow it made
         // (2, gsBloom[6]), for pictures of what the chain works on (Vita3K's
@@ -9332,7 +10702,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             z4Swap.close();
             z4br::Part z4Evict(z4br::kHoEvict);
             evictKept();
-            trimRecording();
+            trimRecording(r->arena.size(), r->indexArena.size(), r->draws.size() + r->extraMeshes.size());
             if (m_memLog && native_renderer::nowUs() >= m_nextMemLog)
             {
                 m_nextMemLog = native_renderer::nowUs() + 5000000u;
@@ -9495,11 +10865,16 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // The recording's arenas and draw list grow to the largest frame and
         // kept that size: given back when the last ~600 frames needed less
         // than half (a scene's peak does not stay for the rest of the run).
-        void trimRecording()
+        // The sizes are the frame just handed over's. It changes m_rec, so it
+        // runs on the game thread at the hand-over, with the recording empty
+        // (the VR eye loop used to run it at its pick-up while the game thread
+        // and the hook worker recorded into m_rec: the heap corruption).
+        uint64_t m_trims = 0, m_trimsBusy = 0;
+        void trimRecording(size_t frameVertices, size_t frameIndices, size_t frameDraws)
         {
-            m_vertexPeak = std::max(m_vertexPeak, r->arena.size());
-            m_indexPeak = std::max(m_indexPeak, r->indexArena.size());
-            m_drawPeak = std::max(m_drawPeak, r->draws.size() + r->extraMeshes.size());
+            m_vertexPeak = std::max(m_vertexPeak, frameVertices);
+            m_indexPeak = std::max(m_indexPeak, frameIndices);
+            m_drawPeak = std::max(m_drawPeak, frameDraws);
             if (++m_trimFrames >= 600u)
             {
                 m_vertexPeakPrev = m_vertexPeak;
@@ -9508,8 +10883,22 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 m_vertexPeak = m_indexPeak = m_drawPeak = 0;
                 m_trimFrames = 0;
             }
-            const size_t vertices = std::max(m_vertexPeak, m_vertexPeakPrev), indices = std::max(m_indexPeak, m_indexPeakPrev),
-                         draws = std::max(m_drawPeak, m_drawPeakPrev);
+            // SOTC_TRIM_STRESS=1 (testing): every trim taken as if the last frames had been empty.
+            static const bool stress = ps2_diag::env("SOTC_TRIM_STRESS") && std::atoi(ps2_diag::env("SOTC_TRIM_STRESS")) != 0;
+            const size_t vertices = stress ? 0u : std::max(m_vertexPeak, m_vertexPeakPrev), indices = stress ? 0u : std::max(m_indexPeak, m_indexPeakPrev),
+                         draws = stress ? 0u : std::max(m_drawPeak, m_drawPeakPrev);
+            const bool trims = m_rec.arena.capacity > vertices * 2u + 65536u || m_rec.indexArena.capacity > indices * 2u + 65536u ||
+                               m_rec.draws.capacity() > draws * 2u + 1024u;
+            if (trims)
+            {
+                ++m_trims;
+                const size_t had = m_rec.draws.size() + m_rec.arena.size() + m_rec.uploads.size();
+                m_trimsBusy += had ? 1u : 0u;
+                if (m_trims <= 3u || m_trims % 600u == 0u)
+                    std::fprintf(stderr, "[gl-trim] %llu trims of the recording, %llu with it in use (draws %zu, vertices %zu, uploads %zu now)\n",
+                                 static_cast<unsigned long long>(m_trims), static_cast<unsigned long long>(m_trimsBusy), m_rec.draws.size(), m_rec.arena.size(),
+                                 m_rec.uploads.size());
+            }
             if (m_rec.arena.capacity > vertices * 2u + 65536u)
                 m_rec.arena.trim(vertices + vertices / 4u + 4096u);
             if (m_rec.indexArena.capacity > indices * 2u + 65536u)
@@ -10241,6 +11630,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             m_rec.hold = false;
             clearFrame();
             m_rec.uploads.clear();
+            trimRecording(m_pending.arena.size(), m_pending.indexArena.size(), m_pending.draws.size() + m_pending.extraMeshes.size());
             m_uploadPeak = std::max(m_uploadPeak, m_frameUploadBytes + m_recUploadBytes);
             m_frameUploadBytes = m_recUploadBytes = 0;
             m_width = width;
@@ -10309,7 +11699,6 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                     m_pending.uploads.clear();
                     m_pending.hold = false;
                     m_queued = false;
-                    trimRecording();
                 }
                 m_busy = true;
                 m_idle.notify_all();
@@ -10467,6 +11856,89 @@ void main()
             std::fprintf(stderr, "[vr-dump] %s: %ux%u, black %.1f%% %s\n", path, w, h, 100.0 * black / (static_cast<double>(w) * h), note ? note : "");
         }
 
+        // SOTC_VR_STEREO_AB (a test run): every gameplay frame drawn the two-pass way too (slots 0 / 1) and again
+        // (slots 7 / 8: the run-to-run floor); at the dump frames, the pixels compared and the pictures dumped.
+        uint64_t m_mvCalls = 0; // the last stereo render's draw calls
+        bool m_pend = false;         // SOTC_VR_AHEAD: pictures drawn last turn, waiting to go out
+        GLuint m_pendPics[2] = {0, 0};
+        native_vr::Frame m_pendF;    // the views they were drawn for
+        double m_fenceWaitS = 0;
+        uint64_t m_fenceWaits = 0, m_aheadFrames = 0;
+        bool m_abReady = false;  // the A/B's two-pass slots have their targets
+        void vrStereoAB(const float Gs[2][16], const native_vr::Intrinsics &in, uint32_t w, uint32_t h, const GLuint mv[2], bool dump, uint64_t index)
+        {
+            const uint64_t c0 = r->drawStats.calls;
+            GLuint two[2], again[2];
+            for (int e = 0; e < 2; ++e)
+                two[e] = r->vrRender(e, Renderer::kVrEye, Gs[e], in, w, h);
+            const uint64_t c1 = r->drawStats.calls;
+            for (int e = 0; e < 2; ++e)
+                again[e] = r->vrRender(7 + e, Renderer::kVrEye, Gs[e], in, w, h);
+            if (!dump)
+                return;
+            std::vector<uint8_t> a(static_cast<size_t>(w) * h * 4u), b(a.size()), c(a.size());
+            auto read = [&](GLuint tex, std::vector<uint8_t> &px)
+            {
+                vrBindImage(tex, w, h);
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            };
+            auto diff = [&](const std::vector<uint8_t> &x, const std::vector<uint8_t> &y, uint64_t &n, int &most, uint64_t &over2)
+            {
+                n = 0, most = 0, over2 = 0;
+                for (size_t i = 0; i < x.size(); i += 4)
+                {
+                    int d = 0;
+                    for (int k = 0; k < 3; ++k)
+                        d = std::max(d, std::abs(int(x[i + k]) - int(y[i + k])));
+                    n += d ? 1u : 0u;
+                    over2 += d > 2 ? 1u : 0u;
+                    most = std::max(most, d);
+                }
+            };
+            for (int e = 0; e < 2; ++e)
+            {
+                read(mv[e], a);
+                read(two[e], b);
+                read(again[e], c);
+                uint64_t n1, o1, n2, o2;
+                int m1, m2;
+                diff(a, b, n1, m1, o1);
+                diff(b, c, n2, m2, o2);
+                if (n1)
+                {
+                    // where they differ, 16x (rows from the top)
+                    char path[512];
+                    std::snprintf(path, sizeof path, "%s/ab-diff-eye%d-%06llu.ppm", native_vr::settings().dumpDir ? native_vr::settings().dumpDir : "vr-dumps", e,
+                                  static_cast<unsigned long long>(index));
+                    if (FILE *fp = std::fopen(path, "wb"))
+                    {
+                        std::fprintf(fp, "P6\n%u %u\n255\n", w, h);
+                        std::vector<uint8_t> line(static_cast<size_t>(w) * 3u);
+                        for (uint32_t y = 0; y < h; ++y)
+                        {
+                            const size_t row = static_cast<size_t>(h - 1u - y) * w * 4u;
+                            for (uint32_t x = 0; x < w; ++x)
+                                for (int k = 0; k < 3; ++k)
+                                    line[x * 3u + k] = static_cast<uint8_t>(std::min(255, 16 * std::abs(int(a[row + x * 4u + k]) - int(b[row + x * 4u + k]))));
+                            std::fwrite(line.data(), 1, line.size(), fp);
+                        }
+                        std::fclose(fp);
+                    }
+                }
+                std::fprintf(stderr, "[vr-ab] eye frame %llu game frame %llu eye %d: multiview vs two-pass %llu of %u pixels differ (most %d, %llu over 2); two-pass vs two-pass %llu (most %d, %llu over 2); draw calls multiview %llu, two-pass %llu\n",
+                             static_cast<unsigned long long>(index), static_cast<unsigned long long>(r->vrCam.gameFrame), e, static_cast<unsigned long long>(n1), w * h, m1,
+                             static_cast<unsigned long long>(o1), static_cast<unsigned long long>(n2), m2, static_cast<unsigned long long>(o2),
+                             static_cast<unsigned long long>(m_mvCalls), static_cast<unsigned long long>(c1 - c0));
+                vrBindImage(mv[e], w, h);
+                vrDump(e ? "ab-mv-eye1" : "ab-mv-eye0", index, w, h, "(multiview)");
+                vrBindImage(two[e], w, h);
+                vrDump(e ? "ab-two-eye1" : "ab-two-eye0", index, w, h, "(two-pass)");
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            r->boundFbo = r->boundProgram = ~0u;
+        }
+
         void vrLoop()
         {
             ThreadNaming::SetCurrentThreadName("VREyes");
@@ -10489,6 +11961,7 @@ void main()
             uint64_t lastGameFrame = 0;
             native_vr::Intrinsics in;
             int qi = 0;
+            uint32_t worldDraws = 0;
             for (;;)
             {
                 native_vr::Frame f;
@@ -10507,7 +11980,9 @@ void main()
                     uint32_t world = 0;
                     for (const Draw &d : r->draws)
                         world += !d.state.screen ? 1u : 0u;
-                    const bool cinemaNow = s.eyeMode == EyeMode::Identity || !in.ok || world == 0u || (s.cinema && r->vrCam.bars > 0.02f);
+                    worldDraws = world;
+                    // (a frame made through the head's wide camera stays in the eyes: the bars came up after its camera)
+                    const bool cinemaNow = s.eyeMode == EyeMode::Identity || !in.ok || world == 0u || (s.cinema && r->vrCam.bars > 0.02f && !r->vrCam.wide);
                     const int want = cinemaNow ? 1 : 0;
                     if (scene < 0)
                         scene = want, switchAt = f.now;
@@ -10535,6 +12010,8 @@ void main()
                 if (f.recentred)
                     cinemaYaw = 0.0f, cinemaHeight = f.head.pos[1];
                 bool drawn = false;
+                native_vr::Frame submitF;
+                bool useSubmit = false;
                 double gpuMs = 0.0;
                 const uint32_t ew = m_eyeW, eh = m_eyeH;
                 if (began && f.render && !(haveFrame && in.ok))
@@ -10616,28 +12093,68 @@ void main()
                         }
                     }
                     GLuint image[2] = {native_vr::acquire(0), native_vr::acquire(1)};
-                    const bool dumpNow = s.dumpEvery && s.dumpDir && f.index % static_cast<uint64_t>(s.dumpEvery) == 0u;
+                    bool dumpNow = s.dumpEvery && s.dumpDir && f.index % static_cast<uint64_t>(s.dumpEvery) == 0u;
+                    {
+                        // SOTC_VR_DUMP_TURNS: once per turn of the diag list, 3 s into it
+                        static const bool turns = std::getenv("SOTC_VR_DUMP_TURNS") != nullptr;
+                        static long dumpedTurn = -1;
+                        double into = 0;
+                        const long turn = turns && s.dumpDir ? native_vr::diagTurn(f.now, into) : -1;
+                        if (turn >= 0 && turn != dumpedTurn && into >= 3.0)
+                            dumpNow = true, dumpedTurn = turn;
+                    }
                     double steadyStats[2][6] = {};
                     int steadyN = 0;
-                    for (int e = 0; e < 2 && image[0] && image[1]; ++e)
+                    // Both eyes' pictures first: single-pass stereo (one render() for both, vrRenderStereo) unless
+                    // SOTC_VR_STEREO=twopass or it isn't available; then each eye copied out with its HUD.
+                    float Gs[2][16];
+                    GLuint pics[2] = {0, 0};
+                    // SOTC_VR_AHEAD (round 3): the gameplay eyes drawn one display frame ahead. Each turn copies out the
+                    // pictures drawn last turn (for this display time) and then records the next ones, so Zink records
+                    // frame N+1 while the GPU finishes N; the wait before the release only covers the copies.
+                    static const bool aheadOn = !std::getenv("SOTC_VR_AHEAD") || std::atoi(std::getenv("SOTC_VR_AHEAD")) != 0;
+                    const bool ahead = aheadOn && scene == 0;
+                    if (!ahead)
+                        m_pend = false;
+                    auto renderPics = [&]
                     {
-                        float G[16];
-                        if (scene == 0)
+                    if (scene == 0 && image[0] && image[1])
+                    {
+                        static const bool twoPass = std::getenv("SOTC_VR_STEREO") && std::strcmp(std::getenv("SOTC_VR_STEREO"), "twopass") == 0;
+                        static const bool ab = std::getenv("SOTC_VR_STEREO_AB") != nullptr;
+                        for (int e = 0; e < 2; ++e)
+                            native_vr::eyeMatrix(in, f.eye[e], e, EyeMode::Gameplay, Gs[e]);
+                        // The A/B (a test run): the two-pass slots start the dump frames from the stereo slot's state (its
+                        // targets' contents, the history among them, and its flags), so all three draw from the same
+                        // history; drawn only then, so the game runs at its usual pace (the ride is reached).
+                        if (ab && dumpNow && m_abReady)
+                            for (int k : {0, 1, 7, 8})
+                                r->vrSyncSlot(k, k == 0 || k == 7 ? 0 : 1);
+                        const uint64_t calls0 = r->drawStats.calls;
+                        bool mv = !twoPass && r->vrRenderStereo(Gs[0], Gs[1], in, ew, eh, pics);
+                        m_mvCalls = r->drawStats.calls - calls0;
+                        if (!mv)
                         {
-                            native_vr::eyeMatrix(in, f.eye[e], e, EyeMode::Gameplay, G);
-                            const GLuint pic = r->vrRender(e, Renderer::kVrEye, G, in, ew, eh);
-                            vrBindImage(image[e], ew, eh);
-                            vrFullQuad(0, fade, pic);
-                            if (hudValid)
+                            static bool said = false;
+                            if (!said)
+                                said = true, std::fprintf(stderr, "[vr-mv] the eyes drawn one pass each (%s)\n", twoPass ? "SOTC_VR_STEREO=twopass" : "multiview not available");
+                            for (int e = 0; e < 2; ++e)
                             {
-                                float hc[4][3], q[4][4];
-                                native_vr::hudCorners(f.head, 0.75f, hc);
-                                vrPanel(f.eye[e], hc, q);
-                                glEnable(GL_BLEND);
-                                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                                vrQuad(q, 1, fade, m_vgl.hud.texture);
-                                glDisable(GL_BLEND);
+                                pics[e] = r->vrRender(e, Renderer::kVrEye, Gs[e], in, ew, eh);
+                                glFlush();
                             }
+                        }
+                        else
+                            glFlush();
+                        if (mv && ab && (dumpNow || !m_abReady))
+                        {
+                            vrStereoAB(Gs, in, ew, eh, pics, dumpNow && m_abReady, f.index);
+                            m_abReady = true; // (the first one only makes the two-pass slots' targets)
+                        }
+                    }
+                    for (int e = 0; e < 2 && scene == 0 && image[0] && image[1]; ++e)
+                    {
+                        const float *G = Gs[e];
                             if (s.steady)
                             {
                                 // The world's steadiness: static points of this frame's world as the eye shows them against
@@ -10669,7 +12186,37 @@ void main()
                                     steadyN = static_cast<int>(pts.size());
                                 }
                             }
-                            std::memcpy(prevG[e], G, sizeof(G));
+                            std::memcpy(prevG[e], G, sizeof(float) * 16);
+                    }
+                    };
+                    // What goes out this turn: this turn's pictures, or (ahead) last turn's, with the views they were drawn for.
+                    if (!ahead)
+                        renderPics();
+                    const native_vr::Frame &outF = ahead ? m_pendF : f;
+                    const GLuint *outPics = ahead ? m_pendPics : pics;
+                    const bool haveOut = !ahead || m_pend;
+                    for (int e = 0; e < 2 && image[0] && image[1]; ++e)
+                    {
+                        if (scene == 0)
+                        {
+                            vrBindImage(image[e], ew, eh);
+                            if (haveOut)
+                                vrFullQuad(0, fade, outPics[e]);
+                            else
+                            {
+                                glClearColor(0, 0, 0, 1);
+                                glClear(GL_COLOR_BUFFER_BIT);
+                            }
+                            if (hudValid && haveOut)
+                            {
+                                float hc[4][3], q[4][4];
+                                native_vr::hudCorners(outF.head, 0.75f, hc);
+                                vrPanel(outF.eye[e], hc, q);
+                                glEnable(GL_BLEND);
+                                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                vrQuad(q, 1, fade, m_vgl.hud.texture);
+                                glDisable(GL_BLEND);
+                            }
                         }
                         else
                         {
@@ -10684,9 +12231,9 @@ void main()
                         if (dumpNow)
                         {
                             char note[160];
-                            std::snprintf(note, sizeof note, "(%s, game frame %llu, eye frame %llu, head yaw %.1f)", scene ? "cinema" : "gameplay",
+                            std::snprintf(note, sizeof note, "(%s, game frame %llu, eye frame %llu, head yaw %.1f, %s camera, world draws %u)", scene ? "cinema" : "gameplay",
                                           static_cast<unsigned long long>(r->vrCam.gameFrame), static_cast<unsigned long long>(f.index),
-                                          native_vr::headYaw(f.head) * 57.29578);
+                                          native_vr::headYaw(f.head) * 57.29578, r->vrCam.wide ? "head" : "game", worldDraws);
                             vrDump(e ? "vr-eye1" : "vr-eye0", f.index, ew, eh, note);
                             if (e == 1 && scene == 0 && hudValid)
                             {
@@ -10696,16 +12243,49 @@ void main()
                         }
                         glFlush(); // each eye handed to the GPU as soon as it's drawn
                     }
-                    glQueryCounter(m_vgl.queries[slot * 2 + 1], GL_TIMESTAMP);
-                    m_vgl.queryUsed[slot] = true;
-                    ++qi;
-                    glFinish(); // SteamVR's GL path doesn't wait for our GL work itself (performance-and-graphics.md)
+                    if (ahead)
+                    {
+                        // The copies fenced and handed over; the next pictures recorded while the GPU works through the
+                        // last ones and the copies; then the wait, for the copies only (and so all before them).
+                        GLsync copied = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                        glFlush();
+                        renderPics();
+                        glQueryCounter(m_vgl.queries[slot * 2 + 1], GL_TIMESTAMP);
+                        m_vgl.queryUsed[slot] = true;
+                        ++qi;
+                        glFlush();
+                        const double w0 = [] { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
+                        glClientWaitSync(copied, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                        glDeleteSync(copied);
+                        m_fenceWaitS += [] { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }() - w0;
+                        ++m_fenceWaits;
+                    }
+                    else
+                    {
+                        glQueryCounter(m_vgl.queries[slot * 2 + 1], GL_TIMESTAMP);
+                        m_vgl.queryUsed[slot] = true;
+                        ++qi;
+                        glFinish(); // SteamVR's GL path doesn't wait for our GL work itself (performance-and-graphics.md)
+                    }
                     native_vr::release(0);
                     native_vr::release(1);
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     glBindVertexArray(r->vao);
                     r->boundFbo = r->boundProgram = ~0u;
-                    drawn = image[0] && image[1];
+                    drawn = image[0] && image[1] && haveOut;
+                    if (ahead)
+                    {
+                        // what goes out now: last turn's views; this turn's pictures wait for the next one
+                        submitF = f;
+                        for (int e = 0; e < 2; ++e)
+                            submitF.eye[e] = m_pendF.eye[e];
+                        submitF.head = m_pendF.head;
+                        useSubmit = true;
+                        m_pendF = f;
+                        m_pendPics[0] = pics[0], m_pendPics[1] = pics[1];
+                        m_pend = pics[0] && pics[1];
+                        m_aheadFrames += 1;
+                    }
                     if (s.steady && scene == 0)
                     {
                         // head speed from the head's turn since the last eye frame
@@ -10731,10 +12311,16 @@ void main()
                 }
                 vrIdle();
                 if (began)
-                    native_vr::endFrame(f, drawn, ew, eh);
+                    native_vr::endFrame(useSubmit ? submitF : f, drawn, ew, eh);
+                if (m_fenceWaits >= 600)
+                {
+                    std::fprintf(stderr, "[vr-ahead] %llu frames drawn one ahead; the wait before the release %.2f ms a frame\n",
+                                 static_cast<unsigned long long>(m_aheadFrames), m_fenceWaitS * 1e3 / m_fenceWaits);
+                    m_fenceWaitS = 0, m_fenceWaits = 0;
+                }
                 const double cpu1 = [] { timespec t{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
                 if (began)
-                    native_vr::notePerf((cpu1 - cpu0) * 1e3, gpuMs, 0.0, fresh, ew, eh, !drawn ? "flat" : scene ? "cinema" : "play");
+                    native_vr::notePerf((cpu1 - cpu0) * 1e3, gpuMs, 0.0, fresh, ew, eh, !drawn ? "flat" : scene ? "cinema" : "play", worldDraws);
             }
             (void)lastGameFrame;
             native_vr::stop();

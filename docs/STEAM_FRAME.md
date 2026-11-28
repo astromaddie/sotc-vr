@@ -217,3 +217,40 @@ ssh frame /opt/steamvr/bin/linuxarm64/vrcmd --set-settings-float steam.app.<appi
   `SOTC_VR_FORCE_RENDER=1` and the other test keys (VR_ARCHITECTURE.md, Settings and diagnostics). A test run quits by
   itself if the session goes visible or focused.
 - `tools/steam_frame/vr_steady.py steady.txt` makes the steadiness table from a run's `SOTC_VR_STEADY` file.
+## VR round 2 (2026-11-28)
+
+The game culls for where the head looks (docs/VR_ARCHITECTURE.md, Culling): no more holes when you turn, but at 1024
+eyes the eye loop runs 27 to 55 frames a second in forced runs (GPU span 9.6 to 19.4 ms, the draws two to three times
+round 1's), so `SotCFrameVR` stays on round 1's build. `SOTC_VR_CULL=game` in diag.env gives round 1's culling.
+
+Test builds go under the user's title only inside one booking, with the shipped package put back and hash-checked before
+the release (scratch `vrun.sh`); `SOTC_VR_CULL_AB=1` with a diag list gets before and after dumps in one run.
+## VR round 3 (2026-11-28)
+
+Both eyes in one pass with `GL_OVR_multiview` (docs/VR_ARCHITECTURE.md, Single-pass stereo): the same pixels as
+two-pass, half the draw calls, and with a flush after each world pass the eye loop reads 55 to 67 frames a second in
+forced runs with the head's culling (round 2: 31 to 51). The field ride still misses the stand-in's 68.5, so
+`SotCFrameVR` stays on round 1's build.
+
+Run scripts now refuse to put a test build under the user's title unless `~/build/sotc-frame/package-shipped` is there
+with the shipped md5, and put that copy back and check its md5 before they release the booking.
+
+Second pass the same day: two full-size passes per eye fewer with the same pixels (the shadows' mask read from the
+stencil, the glow composited in the darkening's pass), checked against two-pass at 10 frames including the ride, and
+an edge cut for small far things outside the game's view (off: there are almost none, the extra draws are big far
+terrain). The field ride still reads 46 to 68 eye frames a second, so round 1 stays installed.
+
+Third pass: the eyes are drawn one display frame ahead (the pose predicted one period further, 13.9 ms) and the
+multiview draws read their per-draw values from one mapped buffer, both with the same pixels as two-pass. The shrine
+holds the stand-in's ceiling; the ride holds it up to about 1 770 draws and reads 54 to 59 at 2 000, so round 1 stays
+installed.
+
+Fourth pass (2026-11-29): bindless textures and merging the far landscape's draws were measured and wouldn't buy
+enough without changing pixels or draw order (docs/VR_ARCHITECTURE.md). Two runs of builds with the eyes drawn
+ahead and the draw data aborted on a heap corruption, cause not found yet. Round 1 stays installed.
+
+Heap corruption found (2026-11-29): the eye loop trimmed the game thread's recording (`trimRecording`) at its pick-up
+while the game thread and the hook worker were writing into it. It's been in the VR path since round 1 and only fires
+when a trim is due, which on the route lands at 105 to 110 s. The trim now runs at the hand-over on the game thread.
+`SOTC_TRIM_STRESS=1` (a trim at every hand-over, test only) crashed the old build at 85 s and ran clean for 305 s on
+the fixed one; five 300 s runs of the route with the defaults didn't crash (docs/VR_ARCHITECTURE.md).

@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-28, round 1. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-28, rounds 1 to 3. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -37,7 +37,10 @@ with that frame's predicted head pose. The game's frames only change what's draw
   frame before is still pending (the eye loop takes one at every display frame, so that's less than one period), never
   for a picture. The eviction of meshes and textures nobody drew for a long time (every 256 frames) waits for the eye
   loop to be between passes, since it walks the render thread's maps.
-- Per eye, the whole picture pipeline runs again (`Renderer::vrRender`): the world passes, the shadow volumes, the
+- Both eyes in one go (round 3, `Renderer::vrRenderStereo`, below): every recorded draw goes through the driver
+  once for both eyes; the effects still run per eye. `SOTC_VR_STEREO=twopass` gives round 2's way, described next.
+- Two-pass (rounds 1 and 2, and the HUD and the cinema now): per eye, the whole picture pipeline runs again
+  (`Renderer::vrRender`): the world passes, the shadow volumes, the
   background and sky image, reflections, water refraction, the bloom chain, the glow, depth of field and the screen
   blur. Each eye has its own set of every picture-sized target and every bit of history that goes from one frame to the
   next (`VrSlot`, swapped in for its pass): the bloom's temporal history and the background's alternating copy are
@@ -86,20 +89,75 @@ recentred play space. The draw's eye clip is `G * CM`, made on the CPU per draw 
 | Other 2D (HUD gauges, subtitles, menus, windows) | flat overlays | the HUD plane, below |
 | Every draw while the cinema bars are up, or a frame with no 3D at all | cutscenes, logos, title, loading | the cinema, below |
 
-## Culling
+## Culling (round 2, 2026-11-28)
 
-The game culls models to its own frustum before they ever reach the renderer (the clip test at camera context
-+0x5E0, modelDisp's walk and the lane's out-of-view test), and its camera is narrow: 50.6 by 41.2 degrees from the
-frame's intrinsics (`[vr] game camera: fx 2.1124 fy 2.6556`). The eyes see about 110 degrees, so a replay can't draw
-what the game never sent. The eye dumps from a fixed head at several yaws (run ra, at the shrine):
+The game culls to its own camera, 50.6 by 41.2 degrees, while the eyes see about 110 and the head turns anywhere.
+Round 1's dumps had walls ending in mid-air and floors gone from about 45 degrees of head turn. Every cull and level of
+detail choice the display makes reads the camera context (`*(0x122A8F0 + 4 * *0x118FE4C)`), which
+`update_camera_context` builds each frame from the camera object (called from `doit_cameraman_manager`, then
+`gluUpdateCameraContext` points the gl block at it). What reads what:
 
-- yaw 0: the whole picture is there, the edges included (the shrine's big pieces are a few large models).
-- yaw 45: the floor to the left is gone (white sky through it) and walls end in mid-air.
-- yaw 90 and 180: large terrain pieces are there, smaller ones and parts of pillars aren't.
+| Decision | Where | Reads |
+| --- | --- | --- |
+| Model sphere test (modelClipSolid, modelClipSkin through modelClipPoint, the walk's clip83 / d1w copies) | decomp_walk.cpp, decomp_modelclip.cpp | +0x5A0 (clip), +0x1E0's x row for the radius margin |
+| Model root box test, far cull | the walk (clipByMinMaxCube inline), the LOD record's +0x30 | +0x5A0 x model; the eye distance |
+| Part culling (modelDisp's tree, the lane) | sotc_native.cpp modelDispState / mdslane | +0x5A0 x model |
+| LOD level | modelClipSolid's modes | the 3D or ground distance, or the view depth keys from +0x1A0 |
+| Particle systems (clipBySphere, ClipPoint, clip_particle_geodisp) | recompiled / worker | +0x5A0, +0x1E0 |
+| Off-screen particle systems put off (ptcl79, a port optimisation) | decomp_hot47e.cpp | +0x5A0's planes |
+| Immediate primitives (glVertex's kick, the haze strips) | decomp_walk.cpp | +0x5E0 (scissor x view), +0x660 |
+| Effects (dischargeMain, fallenLeafMain: clipByMinMaxCube) | recompiled | +0x5A0 |
+| Sky, far scenery, shadow volumes | VU1 packets | +0x40, +0x4A0 / +0x4E0 / +0x520 |
+| Character update rate off screen (ViewIntervalClip), AI frame sampling (AI_OptFloatFrameSample) | game logic | GetScreenRadius: +0x1A0 and +0xC0 |
+| AI view tests (AI_CheckViewInCameraClipVolume) | game logic | the camera object's WVC matrix, not the context |
+| Hiding Wander or Agro when the camera clips into them (+0xCC0 `nico_hyde*ByNearClip`) | the walk's visibility change | the clip results above |
 
-So the view holds to about 30 degrees of head turn either way and shows holes from about 45. Widening the game's
-cull frustum (the +0x5E0 clip test, scaled out in VR before the display walk reads it) is the next round's job; the
-draws themselves need nothing more, since each is taken to the eye from its own camera.
+What I chose: a widened forward frustum that follows the head, not an omnidirectional cull. Right after the camera
+manager builds the context (`decomp_hot47e`'s camera native calls `sotc_native::vrAfterCamera`), the VR title turns
+the context's display projections to where the head looks now and widens them to the eyes' widest fov plus a margin
+(`cull_margin`, 15 degrees by default, capped at 84): every projection-like matrix M (+0x40, +0x100, +0x220, +0x260,
++0x2A0, +0x360, +0x420, +0x5A0, +0x5E0) becomes `Wm x M` with `Wm = D x P x B x P^-1` (P the game's projection
++0x1E0, B the head's turn from the levelled game camera, D the widening in clip x and y), the screen products
+(+0x4A0, +0x4E0, +0x520, +0x560, +0x660) are made again from them, and +0x1E0 itself gets `D x P` (it's only read for
+a sphere's margin and by the solar flare, and a turned one would shrink the margin by the turn's cosine). The view
+(+0x1A0), the eye (+0x140), the lens factor (+0xC), +0x80 and +0xC0 stay the game's, so ViewIntervalClip,
+AI_OptFloatFrameSample, the camera finalizer and the AI's own view tests see exactly the camera they saw before. Game
+logic is unchanged; the near-clip hide still comes from the same tests along the head's axis.
+
+- Every reader follows at once, recompiled, lifted, typed or native, since it's the guest data that changed.
+- The frame's draws carry the wide camera's clip. `noteFrameCamera` gets the game's own clip and `Wm^-1`; the eye
+  path's inverse becomes `inv x Q` (Q the x, y, w block of `Wm^-1`; its z column is 0 for a perspective camera), so
+  the eye maths and the steadiness reference are as in round 1.
+- Depth keys and LOD by view depth use the head's view (`B x view`, `vrHeadView`) in the walk and modelClipPoint
+  natives, so what's behind the game camera isn't all at the finest level with negative sort keys.
+- cameraBlur and depthOfField run with the game's matrices swapped back for their call; the bloom and DoF depth
+  conversions read the game's +0x4A0 (`vrGameMatrix`). Without the swap the radial blur read a look-at point off the
+  picture and smeared the whole view when the head was turned.
+- Not while the cinema bars are up, in the identity gate, or with `SOTC_VR_CULL=game`. A frame made wide whose bars
+  came up later in the same frame stays in the eyes instead of going on the cinema screen.
+- The head the game culls for is the one the eye loop last located; the margin covers the head moving while that
+  frame is shown (15 degrees is about 300 degrees a second over 50 ms).
+
+Evidence (forced runs, fixed head, the stage 1 route). Run rA went through the turns 0, 45, 90, 135, 180, 0 down 55
+and 0 up 50, 4 s each, once with the game's culling and once with the head's, in turn, at the shrine and in the open
+field (`SOTC_VR_CULL_AB`, a dump 3 s into each turn). I looked at all of them:
+
+- Game's culling at the shrine (game frames 6 515 to 7 675): yaw 45 the floor to the left is white sky, yaw 90 only a
+  wedge of wall, yaw 135 and 180 nearly all white, looking up the tops of the pillars cut off.
+- Head's culling at the shrine (8 041 to 8 846): floor and walls complete at every turn, behind included; looking up and
+  down complete. Run rB's dump at yaw 40 (game frame 7 659) is the same spot as round 1's yaw 45 hole, now whole.
+- Open field: the game's culling lost terrain pieces and the shrine's walls at 90 and 135; the head's had the full
+  landscape at every turn.
+
+World draws a game frame (from the dumps; the game's view against the head's at the same places):
+
+| Place | Game's culling | Head's culling |
+| --- | --- | --- |
+| Shrine, turns 0 to 180 | 438 to 461 | 950 to 1 821 |
+| Field, riding | 277 to 1 299 | 623 to 2 305 |
+
+Game thread CPU a frame (the `[vr-perf]` game field, run rB): 2.1 to 2.4 ms with the game's culling, 3.2 to 4.0 ms
+with the head's. Its cost is on the GPU: see Measured.
 ## The headset
 
 - Binding: `XR_KHR_opengl_enable` with the GLX binding, from the render thread's current context (glXGetCurrentDisplay,
@@ -174,6 +232,15 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_DUMP_EVERY`, `SOTC_VR_DUMP_DIR` | off | both eye images and the HUD as PPMs every n eye frames |
 | `SOTC_VR_STEADY` | off | the steadiness measure, a line per displayed frame |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
+| `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
+| `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
+| `SOTC_VR_DIAG_YAW_LIST` | | turns as `yaw[/pitch],...:seconds` |
+| `SOTC_VR_DUMP_TURNS` | off | the eye pictures once per turn of the diag list, 3 s into it |
+| `SOTC_VR_STEREO` | multiview | `twopass`: each eye its own render() (round 2) |
+| `SOTC_VR_MV_FX` | 0 | 1: the effects' full-screen passes multiview too (measured slower) |
+| `SOTC_VR_MV_FLUSH` | 1 | 0: no flush after each world pass |
+| `SOTC_VR_STEREO_AB` | off | every gameplay frame drawn multiview, two-pass and two-pass again; pixel diffs and dumps at the dump frames |
+| `SOTC_VR_MV_CHECK` | off | glGetError after every multiview pass, counts every 2000 |
 
 A test run (forced render, a synthetic head, an input script or a run length) stops itself if the session goes visible
 or focused, and logs `[vr] SAFETY` three times. `[vr-perf]` every 10 s: eye frames a second, missed display frames,
@@ -245,15 +312,334 @@ matrix, not the eye path's intrinsics). "Repeated" is a display frame where no n
 - The HUD plane: the dumps' HUD pictures were empty in the ride (the game hides its gauges there); one at the shrine
   had a little content. Its alpha and placing are unchecked on a gauge.
 - The controllers, the focus pause and recentring on a real head: all need the headset on.
+
+## Measured, round 2 (2026-11-28, forced render in standby, 1024 eyes)
+
+Same route and setup as round 1, the scripted head (still, smooth turns, sharp turns), the head's culling at the
+default 15 degree margin (half angles 73.9 x 75.0 degrees against the game's 25.3 x 20.6). Two runs read the same.
+
+| Culling | Eye frames a second (stand-in max about 68.5) | GPU span per frame | Eye loop CPU | World draws a game frame | Game thread CPU a frame |
+| --- | --- | --- | --- | --- | --- |
+| game's (round 1, run rb) | 57.1 to 68.4 | 6.8 to 9.5 ms | 0.9 to 1.6 ms | 350 to 1 000 | 2.1 to 2.4 ms |
+| head's, margin 15 (runs rB, rB2) | 27.1 to 55.1 | 9.6 to 19.4 ms | 1.7 to 4.2 ms | 900 to 2 240 | 3.0 to 4.0 ms |
+| head's, margin 5 (run rC) | 33.7 to 58.6 | 9.0 to 15.7 ms | 1.5 to 3.2 ms | 720 to 1 540 | 3.1 to 3.7 ms |
+| head's, eyes' own fov per side, margin 15 (run rD) | 31.5 to 51.4 | 10.2 to 16.7 ms | 2.0 to 3.6 ms | 870 to 1 770 | 3.2 to 4.1 ms |
+| head's, eyes' own fov per side, margin 5 (run rE) | 41.1 to 57.1 | 9.3 to 12.9 ms | 1.8 to 3.0 ms | 755 to 1 210 | 3.1 to 3.8 ms |
+
+The eyes' own fov per side (left and right 73.9, up 64.5, down 75.0 degrees at margin 15) is the widest half angle
+both ways everywhere but up, so it saves little. Steadiness in rD and rE: still 0.024 / 0.032 / 0.09, turning 0.030
+to 0.031 / 0.076 to 0.078 / 0.42 to 0.44, fast 0.024 / 0.033 / 0.09 (mean / 95th / max, degrees).
+
+The eye pictures now cost what the draws cost: the span grows with the draw count (about 8 ms a frame per 1 000
+draws, both eyes). The heaviest windows are riding in the open field (2 200 draws, 19 ms). That fails 72 Hz at 1024
+eyes; I didn't install it. Where the time goes per pass (a Turnip trace) and an invisible saving that would win this
+back are still to do: the eye loop replays every draw twice, so draw count is the lever (a narrower margin, the eyes'
+own asymmetric fov instead of the widest half angle both ways, a distance limit on small objects outside the game's
+own view), and those change what pops in at the edge of a fast turn. Foveation (below) wouldn't touch a draw-bound
+frame.
+
+### Where the eye time goes (run rP: a Turnip trace and top -H, head culling, 1024 eyes, the scripted head)
+
+`MESA_GPU_TRACES=print_json` over the whole run, summed in 10 s windows (`s/trace.py` in the round's scratch): the GPU
+is busy 44 to 54% of the wall time in gameplay, about 11 ms of GPU work per eye frame at the 40 to 48 eye frames a
+second the run made. Nearly all of it is eye-sized render passes: about 26 per eye frame at 1024 x 1024 (13 per eye:
+the world pass and the effect chain's full-size passes), 0.33 to 0.50 ms each; the 256 x 256 reflection and effect
+passes add about 1 ms a frame, the HUD's 1024 x 896 passes about 0.2 ms.
+
+top -H in the field ride (15 s): the two Zink driver threads (the GL threaded context and the submit thread) at 58%
+and 38% of a core, the game thread 16%, the eye loop's own thread (VREyes) 11%. None of them is pinned.
+
+So it's both, in series. Each eye frame is the driver recording the draws (about 13 ms of the threaded context's time
+at 45 frames a second), then the GPU executing them (about 11 ms), overlapped only per eye: eye 0 is flushed while
+eye 1 is recorded, and the frame ends in one glFinish before the swapchain images go back. Roughly half the frame is
+CPU submit (Zink's per-draw cost, doubled by drawing every draw once per eye) and half GPU execution; neither alone
+fits 13.9 ms with the head's culling at 1024. The eye loop's own CPU (the per-draw eye matrix) is small.
+
+What that points to, in order:
+- Single-pass stereo: Zink on the Frame exposes `GL_OVR_multiview`, `GL_OVR_multiview2`, `GL_ARB_shader_viewport_layer_array`
+  and `GL_AMD_vertex_shader_layer` (eglinfo). Drawing each recorded draw once into a two-layer target halves the
+  driver's recording and the vertex work; the fill stays. It touches every pass of the eye pipeline (each picture-sized
+  target becomes an array, each effect shader reads its layer), which is the size of a renderer round, not a tweak.
+- The eye-sized passes: 13 per eye. Which of them could share a pass (Zink splits a render pass wherever a draw samples
+  the target it renders to) needs the passes labelled per eye in the trace.
+- Eye-independent work: none found yet; as in God Hand, every effect pass reads the eye's own picture.
+
+Steadiness with the head's culling (run rB, the scripted head):
+
+| Head | Eye frames | Error mean / 95th / max (deg) |
+| --- | --- | --- |
+| still | 4204 | 0.024 / 0.033 / 0.093 |
+| turning | 3567 | 0.032 / 0.077 / 0.448 |
+| fast | 429 | 0.024 / 0.033 / 0.083 |
+
+Still and fast are round 1's floor. Turning reads a little higher (round 1: 0.029 / 0.058 / 0.180); the eye loop ran
+at about 47 frames a second here, not 68, and the repeated frames (97 of them) carry most of it (0.066 mean). Nothing
+follows head speed.
+
+Foveation: eye-tracked foveation on the Frame is a Vulkan fragment density map. This renderer is GL 3.3 on Zink;
+The Frame's Vulkan driver has it (`VK_EXT_fragment_density_map`, `VK_VALVE_fragment_density_map_layered`,
+`VK_QCOM_fragment_density_map_offset`, `VK_KHR_fragment_shading_rate` in vulkaninfo), but the GL side doesn't pass it
+on: eglinfo on the Frame lists no shading rate, density map or foveation GL extension. So it isn't reachable from this
+renderer without a Vulkan renderer or new Zink work. And it would buy little here: the eye time is set by the draw count, not by pixels.
+
+## Single-pass stereo (round 3, 2026-11-28)
+
+Zink on the Frame has `GL_OVR_multiview`, `GL_OVR_multiview2` and `GL_ARB_texture_view` (the run log's `[vr-mv]` line;
+the context reports GL 4.3 core). How the eye picture is made now:
+
+- The stereo slot (`vrSlots[6]`) holds every eye-sized target as a two-layer array (`glTexStorage3D`), with a 2D view
+  of each layer (`glTextureView`), a framebuffer on each view and a multiview one on both
+  (`glFramebufferTextureMultiviewOVR`). Depth and stencil the same way. A `Target` carries both layers
+  (`texture` / `fbo` / `depth` the eye in use, `tex2` / `fbo2` / `depth2` the other, `mvFbo`); `vrEye(e)` turns
+  every target and the pictures render() keeps by name to eye e's layer.
+- The world passes (mirror, background, the picture's scenes between effects, the glow layer) draw each recorded draw
+  once into both layers: multiview copies of the 11 world programs (`vrBuildMv`) take both eyes' `uClip` and pick
+  theirs by `gl_ViewID_OVR`, and read the eye pictures they sample (background, mirror, refraction) as arrays at the
+  view's layer. The planning, the arena upload and the per-draw state work happen once a frame, not once per eye.
+- The effects (bloom chain, fog, depth of field, the shadows' mask and darkening, glow, refraction copies, screen
+  blur) run per eye on the layer views (`vrBoth`): eye 0, then eye 1 from the same state, render()'s own flags and
+  picture names put back between them. Multiview effects are built too (`SOTC_VR_MV_FX=1`: a multiview copy of the
+  full-screen program reading arrays, one pass for both eyes) but read slower, below.
+- Each world pass is flushed as soon as it's recorded, so the GPU starts on the frame while Zink records the rest.
+- In VR the shadows' darkening, the glow composite and the screen blur draw on the picture's colour alone
+  (`colorPlain`): those passes test neither depth nor stencil, so they no longer load and store the eye's depth.
+- What stayed per eye: the effects, the copy into each swapchain image, the HUD plane drawn into each eye. The HUD's
+  two pictures and the cinema are once per game frame and stay two-pass.
+
+Double-wide (both eyes side by side in one 2048 x 1024 image) would give the same thing as the multiview effects: one
+full-screen pass covering both eyes, the same bytes through GMEM. Measured here as multiview, that didn't pay, and
+double-wide would also need every blur, bloom tap and the screen blur's rotation clamped to its half and the fixed
+256 / 128 / 64 bloom and mirror targets doubled. Layers keep each eye's sampling exactly as on the flat screen, so I
+kept layered multiview.
+
+### The pictures (A/B in the same frames)
+
+`SOTC_VR_STEREO_AB=1` draws every gameplay frame three ways: multiview, two-pass, and two-pass again into its own
+slots (the run-to-run floor), and compares them at the dump frames. Runs rAB (world multiview, effects per eye) and
+rAB2 (effects multiview too), the stage 1 route, the scripted head, 1024 eyes:
+
+| Run | Dump frames (both eyes) | Pixels differing, multiview vs two-pass | Two-pass vs two-pass | Draw calls |
+| --- | --- | --- | --- | --- |
+| rAB | 7: the shrine turning, Wander at the altar | 0 of 1 048 576 in every one | 0 | multiview exactly half (838 / 1 676 to 2 998 / 5 996) |
+| rAB2 | 8: the same, and Wander running to Agro in the bright | 0 of 1 048 576 in every one | 0 | half (839 / 1 678 to 3 627 / 7 254) |
+
+`SOTC_VR_MV_CHECK`: no GL error after any multiview pass in either run (28 000 passes in rAB), so no draw was dropped. I looked at the
+dumps and 1:1 crops of the far pillars and the carved wall outside the shrine, multiview and two-pass side by side: the
+same pixels. The `array misses` the check counts are bindings to units 1-4 of something that isn't an eye picture;
+nothing samples them (the pictures are identical).
+
+### Timing (forced render in standby, 1024 eyes, head culling at 15 degrees with the eyes' own fov per side)
+
+Same route and scripted head as round 2. Gameplay windows with the head's camera (10 s `[vr-perf]`), top -H in the
+ride (15 s):
+
+| Run | Stereo | Eye frames a second (stand-in max about 68.5) | GPU span | World draws a game frame | Zink threads (% of a core) | Game thread a frame |
+| --- | --- | --- | --- | --- | --- | --- |
+| rb (round 1) | two-pass, the game's culling | 57.1 to 68.4 | 6.8 to 9.5 ms | 350 to 1 000 | 38, 25 | 2.1 to 2.4 ms |
+| rD (round 2) | two-pass | 31.5 to 51.4 | 10.2 to 16.7 ms | 870 to 1 770 | 58, 38 (rP) | 3.2 to 4.1 ms |
+| rT1 | world multiview, no flush | 37.2 to 59.7 | 6.9 to 11.1 ms | 850 to 1 650 | 40, 25 | 3.2 to 3.9 ms |
+| rT4 | the same again | 36.6 to 50.6 | 9.3 to 11.6 ms | 870 to 1 710 | 42, 27 | 3.3 to 3.9 ms |
+| rT2 | world multiview, flush per pass | 53.4 to 67.9 | 11.1 to 15.2 ms | 870 to 1 670 | 52, 32 | 3.4 to 3.9 ms |
+| rT5 | the same again (the default) | 55.2 to 67.4 | 11.5 to 14.8 ms | 870 to 1 460 | 53, 34 | 3.3 to 3.9 ms |
+| rT3 | effects multiview too, flush | 40.4 to 63.4 | 11.9 to 20.6 ms | 870 to 2 070 | 46, 29 | 3.4 to 3.9 ms |
+
+At the same draw counts rT3 runs 2 to 3 eye frames a second under rT5 (1 140 draws 63 against 64, 1 390 draws 58
+against 57 to 62, and it falls to 40 at 2 070), so the multiview effects stay off. The flush gave the most: without it
+the GPU waited for the whole frame to be recorded. With it the GPU span is the frame (the GPU starts early and ends
+last), so the span now reads as a busy-time upper bound again.
+
+Where the time goes now (run rP3, `MESA_GPU_TRACES`, world multiview, effects per eye, flush): the GPU busy 53 to 56%
+of the wall time at about 60 eye frames a second, about 9 ms a frame; about 28 render passes a frame at 1024 x 1024
+taking 0.24 ms each (6.7 ms: the world's scenes once, the effects' full-size passes twice), about 38 at 256 x 256
+(0.02 ms each), the HUD's 1024 x 896 ones and the 64 / 128 chain small. Round 2's trace had 26 passes at 0.33 to 0.50.
+The Zink recording thread is at 53% of a core (about 8.5 ms a frame at 62), the submit thread 34%.
+
+So single-pass stereo halved the draw calls and took the Zink threads from 58 / 38% down to 40 / 25% at the same
+frame rate, and with the flush the eye loop gained 10 to 20 frames a second over round 2 in the same places. It
+doesn't reach the stand-in's 68.5 in the field ride: 55 to 62 with 1 300 to 1 700 draws. I didn't install it.
+What's left is GPU time in full-size passes (each 0.24 ms, about 20 of the 28 per frame are the effects run per eye)
+and Zink's recording of 1 300 to 2 000 draws (8 ms). Fewer full-size passes in the effect chain (the darkening, the
+bloom add, fog and depth of field each a pass on the picture; they could share one pass where nothing is drawn
+between them), a smaller eye, or fewer draws at the edge of the head cull would close it; each changes the picture or
+what pops in, so they're decisions, not tweaks. 1280 eyes weren't tried: there's no room at 1024.
+
+Steadiness (rT5, the scripted head): still 0.025 / 0.032 / 0.097, turning 0.031 / 0.074 / 0.440, fast 0.025 / 0.031
+/ 0.101 degrees (mean / 95th / max), round 2's level (rB: 0.024 / 0.033 / 0.093, 0.032 / 0.077 / 0.448, 0.024 /
+0.033 / 0.083). The identity gate against the flat picture wasn't run this round.
+
+### Round 3, second pass: fewer passes with the same pixels, and the edge cut (2026-11-28)
+
+The frame's effects in gameplay (`SOTC_VR_EVENT_LOG`, every 600th stereo frame): fog at layer 4, the shadows and the
+glow both at layer 8, the refraction copy at 9, bloom at 20, the heat haze's copy at 23 in the ride. Draws land on
+layers 1 to 3 (most of them), 5 to 7, the glow layer 8 (drawn apart), 9 to 15. So the only effects with nothing
+drawn into the picture between them are the shadows, the glow and the refraction copy. Two things changed, both in
+the stereo eye pass only:
+
+- The shadows' 4 x 4 reduction counts the picture's stencil itself, through a stencil view of the eye's depth layer
+  (`GL_DEPTH_STENCIL_TEXTURE_MODE` = `GL_STENCIL_INDEX`), the same 0 or 1 a pixel the full-size mask held. The
+  full-size mask pass goes. (That pass also zeroed the count; nothing tests the stencil after the shadows.)
+- The glow layer and its chain are made before the darkening (they read the picture's depth only), so the darkening
+  and the glow's two composites draw one after the other on the picture: one pass of it instead of two.
+- Depth of field's 256 copy comes straight from the picture when no draw reads the full-size snapshot (no depth of
+  field on this route, so unmeasured here).
+
+Not fused: fog (layer 4), bloom (20) and the darkening each have draws between them and the next picture pass, so
+merging them changes the order the picture is drawn in. Folding two blended full-screen quads into one shader
+would need the blend unit's rounding reproduced in the shader, which I can't promise bit for bit, so I left those out.
+
+The A/B now draws the two-pass way only at the dump frames, with the two-pass slots started from the stereo slot's
+state (its targets' contents copied texel for texel, its flags), so the game keeps its pace. A blit or
+`glCopyImageSubData` from a layer's view didn't take on Zink (the first tries compared against stale history);
+drawing the copy with `texelFetch` did. Run rAB5, the route with the ride: 0 of 1 048 576 pixels differ in either
+eye at all 10 dump frames (game frames 7 386 to 17 163, the shrine, the steps outside, the ride across the field),
+two-pass against two-pass 0 too, no GL error after any of 124 000 multiview passes. Pictures:
+`rAB5-ab-mv-eye0-014400.png` (Agro in the field) and the 1:1 crops beside it, multiview and two-pass.
+
+The "array misses" were stale bindings: `vrMvBegin` rebound units 1 to 3 from what was last bound there, which the
+HUD's and the cinema's own slots had left (their backgroundSmall, reflection and refraction), and before the fog
+comes on the stale `bgSource`. Nothing sampled them (the pictures were identical). It now unbinds anything that
+isn't an eye picture; what's left is `bgSource` while the fog is off, where no draw reads the background.
+
+Measured (same route, scripted head, 1024 eyes, head culling at 15 degrees with per-side fov):
+
+| Run | What | Eye frames a second | GPU span | Draws | Zink threads |
+| --- | --- | --- | --- | --- | --- |
+| rT5 | round 3's first pass (the default before) | 55.2 to 67.4 | 11.5 to 14.8 ms | 870 to 1 460 | 53 / 34 |
+| rT6 | + the stencil reduction and the shadows-glow pass | 46.5 to 68.4 | 10.5 to 17.8 ms | 870 to 1 930 | 52 / 33 |
+| rP4 | the same again, with a trace | 47.1 to 68.2 | 10.8 to 17.4 ms | 870 to 1 950 | 53 / 31 |
+
+At matching draw counts that's 1 to 4 eye frames a second over rT5 (1 390 draws 66, against 57 to 62); windows over
+1 700 draws still read 46 to 50. The trace (rP4 against rD1, the same build without the two changes, same windows):
+the 1024 x 1024 passes went from about 16 800 to 14 200 per 10 s (15% fewer) but each takes 0.30 ms instead of 0.24,
+and the GPU stays 53 to 54% busy. So the passes that went were cheap; the frame is still the serial chain of Zink
+recording 1 300 to 2 000 draws (about 8.5 ms a frame) and the GPU's tail after it. Steadiness (rT6): still 0.024 /
+0.032 / 0.092, turning 0.030 / 0.074 / 0.474, fast 0.024 / 0.033 / 0.077 degrees, round 2's level.
+
+The edge cut (the user's call: outside the game's own view, small things only within a distance, or coarser LODs
+there). `SOTC_VR_EDGE_SMALL` / `SOTC_VR_EDGE_DIST` skip, in the stereo eye pass, a kept unskinned mesh wholly outside
+the game camera's own frustum whose bounding radius is under SMALL m and farther than DIST m; the game's own view is
+untouched. `[vr-edge]` counts what lies outside the game's view by size and distance. In the ride, a frame:
+
+| Radius \ distance | under 15 m | 15 to 30 | 30 to 60 | 60 to 120 | over 120 m |
+| --- | --- | --- | --- | --- | --- |
+| under 2 m | 0 to 3 | 0 to 3 | 0 to 1 | 0 to 2 | 0 to 3 |
+| 2 to 5 m | 0 | 0 to 1 | 0 to 5 | 2 to 12 | 6 to 22 |
+| 5 to 10 m | 0 | 0 to 2 | 0 to 9 | 1 to 14 | 8 to 30 |
+| 10 to 20 m | 0 | 0 to 2 | 0 to 18 | 2 to 31 | 37 to 104 |
+| 20 to 50 m | 0 | 0 to 2 | 0 to 19 | 4 to 67 | 136 to 350 |
+| over 50 m | 0 | 0 | 0 to 1 | 3 to 16 | 598 to 860 |
+
+About three quarters of what head culling adds are big pieces of the far landscape (over 20 m across, over 120 m
+away); there are almost no small things out there. At 4 m / 25 m the cut skipped 16 to 34 draws a frame (rT7), at
+15 m / 30 m 57 to 137 (rT8, rT9), worth 1 to 3 eye frames a second and still 55 to 68 in the ride. A coarser LOD
+outside the game's view (the level choice's distance scaled 2x, tried in rT9 and taken out again) changed nothing
+measurable: the far terrain pieces are one draw each whatever their level. Cutting them is holes in the landscape at
+the edge of the view, which isn't the compromise that was approved. So the cut stays off by default and I didn't
+take dumps of it.
+
+`SotCFrameVR` stays on round 1.
+
+### Round 3, third pass: the serial chain (2026-11-28)
+
+The eye frame was Zink recording the frame's draws (about 8.5 ms of its thread), then the GPU's tail, then
+`glFinish`, so the next frame's recording only started once the GPU was done. Three changes, the first two on by
+default, all in the stereo eye pass:
+
+- Drawn one ahead (`SOTC_VR_AHEAD`, default on). Each turn of the eye loop copies the pictures drawn last turn into
+  the swapchain images (with the HUD placed for the views they were drawn for), fences that, records the next
+  pictures, waits on the fence (the copies, and so everything before them) and releases. Zink records frame N+1
+  while the GPU finishes N; the wait before the release fell to 0.1 to 0.2 ms a frame (it was most of the frame).
+  The views are located for the display time after this one (`xrLocateViews` at `predictedDisplayTime` plus a
+  period), and the layer goes out with exactly those views, so the compositor gets a consistent pose; but the pose is
+  predicted one display period further ahead than before: 13.9 ms more latency at 72 Hz. Forced runs in standby
+  can't measure display latency itself. `SOTC_VR_AHEAD=0` gives the old order.
+- Per-draw values from one buffer (`SOTC_VR_DRAW_DATA`, default on). Both eyes' clips, the lights, the fog, debug and
+  alpha-test values a draw needs go into a record of 24 vec4 in one persistently mapped buffer (three regions, one
+  per stereo render, fenced). The multiview programs read their record through a buffer texture at the index an
+  instanced attribute gets from the draw's base instance; the fragment stage's values arrive as flat varyings. No
+  uniform goes to the driver between draws (7.7 values a draw before).
+- Indirect multi-draws (`SOTC_VR_BATCH=1`, off): consecutive draws with no GL state change between them issued as one
+  `glMultiDraw*Indirect`, any state change first issuing the batch. SotC changes texture nearly every draw, so it got
+  1.1 to 1.5 draws a call, and it read slower (rT12: 53 to 68), so it stays off.
+
+The pictures: A/B against two-pass with each change on (rAB6 with the first two, rAB7 with all three): 0 of 1 048 576
+pixels differ in either eye at all 10 dump frames each, the shrine to the ride.
+
+| Run | What | Eye frames a second | GPU span | Draws | Zink threads |
+| --- | --- | --- | --- | --- | --- |
+| rT6 | before (fusions) | 46.5 to 68.4 | 10.5 to 17.8 ms | 870 to 1 930 | 52 / 33 |
+| rT10 | drawn ahead | 58.5 to 68.5 | 11.9 to 16.2 ms | 870 to 2 220 | 60 / 37 |
+| rT11 | + draw data (the default) | 65.1 to 68.5 | 11.5 to 14.5 ms | 820 to 1 770 | 69 / 40 |
+| rT13 | the same again | 54.0 to 68.5 | 12.8 to 17.5 ms | 870 to 2 030 | 63 / 35 |
+| rT12 | + multi-draws | 53.1 to 67.9 | 13.1 to 17.9 ms | 870 to 1 770 | |
+
+The shrine and the steps now sit at the stand-in's ceiling (68.3 to 68.5). The ride depends on how much of the
+valley is in view: rT11's ride had up to 1 770 draws and held 67 to 68; rT13's reached 1 850 to 2 030 and read 54 to
+59. The Zink recording thread is now the limit (60 to 69% of a core, about 9 to 10 ms a frame at those draw counts),
+and draw-batching can't help with a texture change at almost every draw. Steadiness (rT13): still 0.025 / 0.033 /
+0.091, turning 0.031 / 0.076 / 0.532, fast 0.025 / 0.033 / 0.088 degrees (rT10, rT11 the same).
+
+Not shipped: the ride doesn't hold the ceiling at 2 000 draws.
+
+### Round 3, fourth pass: what's left of the recording cost (2026-11-29)
+
+- Bindless: Zink on the Frame lists `GL_ARB_bindless_texture` (glxinfo on both X displays). Measured first what it
+  would buy (run rD2, the batches' end counted by cause): with the multi-draws on, 1.5 to 1.6 draws a driver call;
+  with every texture change taken away, 1.7 to 2.0. Eight in ten batches end on other state (the program variant,
+  blend, depth writes, the second alpha-test pass, buffers), so bindless can't make the batches long. Not built.
+- The far landscape: the pieces outside the game's view over 20 m across and 120 m away are 730 to 1 590 draw visits
+  a render, 45 to 53 vertices each, every one already in a shared pool (none in a buffer of its own), 72 to 92
+  textures, and in draw order the texture changes every 3.6 pieces. The renderer's own merging (runs of neighbours
+  with the same state and matrix, round 74) only joins neighbours with the same matrix. I built the next step, a run
+  of neighbours alike but for their matrix drawn as one, each vertex finding its member's record by `gl_VertexID`
+  (bit-identical: A/B rAB8, 0 pixels at all 11 dump frames). It found 18 to 24 such neighbour pairs a render in the
+  ride (8 to 11 more differ in their lights): a few dozen draws out of 2 000, because neighbours in draw order rarely
+  share a texture, and putting same-texture pieces together means reordering the draws, which changes pixels where
+  they overlap. So I took it out again. Fewer draws for the far landscape would need the pieces merged per area at
+  load (their vertices joined in one buffer per texture with their own matrices baked in), which changes the
+  vertex arithmetic, and a draw order by texture: not bit-identical.
+- Timing (the default: drawn ahead, draw data): rT14 58.9 to 68.5 eye frames a second (draws up to 1 800); rT15
+  crashed at 110 s (below). Ride eye dumps of the default: `rAB8-ride-sheet.png` and the `rAB8-ride-eye*` pictures in
+  the round's scratch (the steps, the opening to the field, the run across the field to Agro).
+- Two runs ended in a heap corruption abort: rT12 (multi-draws on) at 255 s, "double free or corruption", and rT15
+  (the default) at 110 s, "corrupted size vs. prev_size", in the hook worker's upload queue (rT15) and a free on the
+  render thread (rT12). Neither was the culprit. The eye loop's pick-up (`vrPickUp`) called `trimRecording`, which
+  gives back the room a bigger frame left in the recording: it reallocates `m_rec`'s arenas and swaps its draw list
+  for an empty one. In VR that ran on the render thread while the game thread and the hook worker were recording into
+  `m_rec` (the flat path trims on the game thread at the hand-over, where the recording is empty). It's been there
+  since round 1; it only fires when a trim is due, once or twice a run, and on the route that lands at 105 to 110 s.
+
+  Evidence, with a `[gl-trim]` count of the trims and what the recording held at each:
+
+  | Run | Build | Trims | Recording in use at the trim | Result |
+  | --- | --- | --- | --- | --- |
+  | rN1 | old, defaults | 1, at about 107 s | 306 draws, 3 830 vertices | 315 s, no crash that time |
+  | rS1 | old, `SOTC_TRIM_STRESS=1` (a trim every hand-over) | 3 logged | 721, 816, 1 987 draws | "double free or corruption (out)" at 85 s, render thread in `applyUploadList` |
+  | rS2 | fixed, the same stress | 6 600 | 0 | 305 s, no crash |
+  | rF1 to rF5 | fixed, defaults | 1 to 3 each | 0 | 302 to 305 s each, no crash |
+
+  The fix: `endFrameVr` trims on the game thread under the lock, right after the swap, on the empty recording, with
+  the handed-over frame's sizes (`trimRecording` takes them now; the flat path passes the render thread's as before).
+  `SOTC_TRIM_STRESS=1` stays as a test switch. No sanitizer run: the stereo path needs an OpenXR session and the host
+  build hasn't one, and the stress run reproduced it on the Frame in 85 s instead.
+
+  The fixed build, same route, scripted head, 1024 eyes: rF1 to rF5 62.5 / 58.5 / 59.4 / 46.4 / 60.0 to 68.5 eye
+  frames a second (rT14 before: 58.9 to 68.5; the low window is the most-draws stretch of the ride, as rT13's 54),
+  steadiness still 0.024 to 0.026 / 0.032 to 0.037 / 0.10, turning 0.029 to 0.031 / 0.067 to 0.070 / 0.41 to 0.46.
+  A/B rAB9: 0 of 1 048 576 pixels differ in either eye at all 9 dump frames (game frames 7 253 to 16 196), two-pass
+  against two-pass 0, no GL error in 112 000 multiview passes.
+
 ## Known limits
 
-- Culling: holes from about 45 degrees of head turn (Culling, above).
+- Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
+  single-pass stereo (round 3) the field ride reads 55 to 62 eye frames a second against the stand-in's 68.5.
 - Billboards (particles, the light shafts) face the game camera, not each eye.
+- Reflections and the characters' off-screen update rate (ViewIntervalClip) still follow the game camera: game logic.
 - The motion trail is off in VR, and the screen blur (impact zooms) runs in each eye as on the flat screen.
 - The game's own camera moves the world: riding and the camera's follow swing are game camera motion the wearer sees
   as it is. Comfort with that is for the wear test.
 - No VR settings page; every setting is an environment variable.
-- No rumble on the controllers yet (only the recentre buzz).
+- The game's rumble goes to both controllers (scePadSetActDirect), unchecked on a real head: forced runs never buzz.
 - The `[vr-perf]` line's last field (`thread cpu`) is always 0; read the eye loop's `cpu`.
 - `celosia` exits when the session ends (SteamVR quits the app), rather than going back to a flat window.
 ## Feature evidence
@@ -268,3 +654,6 @@ matrix, not the eye path's intrinsics). "Repeated" is a display frame where no n
 | Cinema screen with fades | vr1 | switches at the cutscenes' bars, screen dumps (ra) | |
 | Controllers as the pad, recentre on View | vr1 | bindings accepted, actions attached | |
 | Focus pause | vr1 | not exercised (forced runs never hold) | |
+| The game culls for the head | vr2 | dumps at 0 to 180 degrees and up / down at the shrine and in the field, game's and head's culling in turn (rA, rB) | |
+| Rumble on the controllers | vr2 | built; forced runs never buzz | |
+| Single-pass stereo (multiview world passes) | vr3 | 0 pixels differ from two-pass in 15 dump frames, half the draw calls, no GL errors (rAB, rAB2) | |

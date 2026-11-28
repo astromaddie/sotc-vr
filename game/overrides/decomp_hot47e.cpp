@@ -1330,6 +1330,13 @@ namespace decomp_hot47e
     // writes it); the geodisps' clip is left to the walk (the camera final by
     // then); disp_particle_manager and the draws are where they were.
     constexpr uint32_t kCameraManager95 = 0x0141D280u, kPlayerObj95 = 0x01343410u, kArg3Getter95 = 0x01345410u, kTaskBlock95 = 0x01465650u;
+}
+namespace sotc_native
+{
+    void vrAfterCamera(); // the VR title: the camera context turned to where the head looks (sotc_native.cpp, vrwide)
+}
+namespace decomp_hot47e
+{
 
     void cameraEarly95(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -1338,6 +1345,8 @@ namespace decomp_hot47e
             p2ptcl::prefetchKick(rdram, 0);
         // (Round F1: round 95's early particle manager, early95 / SOTC_EARLY95, deleted.)
         sotc_decomp::recompiled(kCameraManager95)(rdram, ctx, runtime);
+        if (!runtime->transferPending())
+            sotc_native::vrAfterCamera();
     }
 
     // ---- get_particle_parameter_blend_doit ----------------------------------

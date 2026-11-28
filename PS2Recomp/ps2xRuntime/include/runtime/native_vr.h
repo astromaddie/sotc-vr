@@ -15,7 +15,10 @@ namespace native_vr
     // ---- game thread ----
     // The camera the frame being recorded was drawn with: the camera context's clip matrix (+0x5A0, the model hooks'
     // camera) and view matrix (+0x1A0), columns; the cinema bars' amount (0 none, 1 full). Called before endFrame.
-    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame);
+    // wideInv: the frame was drawn and culled through the head's wide camera (the camera context's projections turned
+    // to where the head looks and widened, cullView below): the clip-space map back from those matrices to the game's
+    // own (clip_game = wideInv x clip_wide); clip and view stay the game's own camera.
+    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv = nullptr);
     struct FrameCamera
     {
         float clip[16] = {};
@@ -23,7 +26,15 @@ namespace native_vr
         float bars = 0.0f;
         uint64_t gameFrame = 0;
         bool valid = false;
+        bool wide = false;       // the frame's draws went through the head's wide camera
+        float wideInv[16] = {};  // their clip back to the game camera's (see noteFrameCamera)
     };
+    // The game's view for culling and level of detail (game thread, once a game frame): the newest head orientation
+    // (play space) and the tangents of the angles the culling camera must cover left, right, up and down (the two eyes'
+    // own fov on each side plus the cull margin). False: no head yet, or not wanted (cull=game, the identity gate).
+    bool cullView(float quat[4], float tanSide[4]);
+    // The game thread's CPU over its last frame and whether that frame used the wide camera ([vr-perf]).
+    void noteGameFrame(double cpuMs, bool wide);
     FrameCamera takeFrameCamera(); // the GL backend's endFrame: what was noted for the frame it hands over
     // Focus pause: while a session runs unfocused (standby, the system menu, a Steam launch before the headset is in
     // view) the game thread waits here; forced test runs never wait. Called by the GL backend's endFrame.
@@ -41,6 +52,9 @@ namespace native_vr
         kStart = 1u << 10, kSelect = 1u << 11, kUp = 1u << 12, kDown = 1u << 13, kLeft = 1u << 14, kRight = 1u << 15,
     };
     bool pad(uint32_t &buttons, float axes[4]);
+    // The game's rumble (scePadSetActDirect: the small motor on or off, the large one's strength), 0..1 each; the eye
+    // loop buzzes both controllers with the stronger while it's live.
+    void rumble(float small, float large);
 
     // ---- render thread (the GL backend's eye loop, its GL context current) ----
     struct View
@@ -146,13 +160,18 @@ namespace native_vr
         const char *steady = nullptr;// steady: the steadiness measure's file
         EyeMode eyeMode = EyeMode::Gameplay; // eye: gameplay / identity
         float runSeconds = 0;        // the run's length (forced runs), for the log
+        bool cullHead = true;        // cull: head (the game culls for where the head looks) / game (its own camera)
+        float cullMarginDeg = 15.0f; // cull_margin: degrees past the eyes' fov on every side
     };
     const Settings &settings();
     // A forced run's head path is on and this is a test run: the [vr] SAFETY rule (a run that sees the session go
     // visible or focused stops at once).
     bool testRun();
+    // A forced run's SOTC_VR_DIAG_YAW_LIST: the turn it's on now (counting from 0 over the whole run) and the seconds
+    // into it; -1 without a list (SOTC_VR_DUMP_TURNS: the eye pictures once per turn, 3 s into it).
+    long diagTurn(double now, double &into);
     // The steadiness measure's line for one displayed frame (render thread).
     void steadyLine(const char *line);
     // [vr-perf] parts the eye loop times (render thread).
-    void notePerf(double cpuMs, double gpuMs, double waitMs, bool fresh, uint32_t eyeW, uint32_t eyeH, const char *scene);
+    void notePerf(double cpuMs, double gpuMs, double waitMs, bool fresh, uint32_t eyeW, uint32_t eyeH, const char *scene, uint32_t worldDraws = 0);
 }

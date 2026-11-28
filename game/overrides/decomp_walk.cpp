@@ -127,6 +127,13 @@ namespace s8cloth
 {
     void displayJoin(); // round S8 (s8_cloth.cpp): the cloth jobs joined before the display walk
 }
+namespace sotc_native
+{
+    // The VR title (sotc_native.cpp, vrwide): the camera context's view turned to where the head looks, for the depth
+    // keys and levels of detail of a frame culled for the head; nullptr otherwise (the game's own +0x1a0 then).
+    const float *vrHeadView(uint32_t context);
+}
+
 
 namespace decomp_walk
 {
@@ -1430,6 +1437,8 @@ namespace decomp_walk
                 load4(cp, 0x1E0u, P);
                 load4(cp, 0x5A0u, VP);
                 load4(cp, 0x1A0u, V);
+                if (const float *hv = sotc_native::vrHeadView(cam))
+                    std::memcpy(V, hv, 64);
                 const V4 pr = rows(P, r, 0.0f, 0.0f, 1.0f);
                 V4 clipP = rows(VP, world.x, world.y, world.z, 1.0f);
                 clipP.w += pr.x;
@@ -5214,6 +5223,8 @@ namespace decomp_walk
             clip83::load4(cp, 0x1E0u, P);
             clip83::load4(cp, 0x5A0u, VP);
             clip83::load4(cp, 0x1A0u, V);
+            if (const float *hv = sotc_native::vrHeadView(cam))
+                std::memcpy(V, hv, 64);
             const V4 pr = clip83::rows(P, r, 0.0f, 0.0f, 1.0f);
             V4 clipP = clip83::rows(VP, world.x, world.y, world.z, 1.0f);
             clipP.w += pr.x;
