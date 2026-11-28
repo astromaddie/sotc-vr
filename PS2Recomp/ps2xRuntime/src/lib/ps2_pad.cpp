@@ -86,13 +86,38 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
 
     uint16_t btns = 0xFFFFu;
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Linux: the first joystick with a pad's axes. On the Steam Frame GLFW lists a sensor (als31300, one axis) as
+    // joystick 0, ahead of any real pad.
+    int kGamepad = 0;
+    for (int i = 0; i < 4; ++i)
+        if (IsGamepadAvailable(i) && GetGamepadAxisCount(i) >= 4)
+        {
+            kGamepad = i;
+            break;
+        }
+#else
     constexpr int kGamepad = 0;
+#endif
     if (hostmenu::inputBlocked())
     {
         native_recorder::padRead(data); // (the scene recorder: what the game read)
         return true; // the settings menu owns the controller: nothing pressed
     }
     const bool useGamepad = IsGamepadAvailable(kGamepad);
+    {
+        // The log says which gamepad the game reads when that changes (unattended runs check their scripted pad by it).
+        static int seen = -2;
+        const int now = useGamepad ? kGamepad : -1;
+        if (now != seen)
+        {
+            seen = now;
+            if (useGamepad)
+                std::fprintf(stderr, "[pad] reading gamepad %d: %s\n", kGamepad, GetGamepadName(kGamepad));
+            else
+                std::fprintf(stderr, "[pad] no gamepad\n");
+        }
+    }
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 
