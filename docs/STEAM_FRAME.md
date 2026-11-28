@@ -22,15 +22,19 @@ are unchanged.
   threaded the way the Vita runs it (render thread, async texture and mesh builds, the model hooks' host work on a
   worker, shaders compiled at start); each has its `SOTC_*` variable to turn it off.
 - Two ways to get the picture onto the window (`SOTC_LINUX_PRESENT`):
-  - `readback` (the default): the Mac's `SOTC_NATIVE_GL=1` path. The render thread reads each picture back into
-    memory and the host loop uploads it into a raylib texture.
-  - `shared`: the renderer's context shares objects with the window's, the render thread hands over the finished
-    picture as a texture and a fence, and the host loop waits on the fence on the GPU and draws the texture without
-    blending (the display ignores alpha). No copies through memory.
-- A `[gpu]` line every 120 frames: `GL_TIME_ELAPSED` around the render thread's frame, read back a few frames later so
-  nothing waits on it (`SOTC_GPU_TIMER=0` turns it off).
-- `PS2X_GAMEPAD_MAPPING`: extra SDL-style mapping lines for GLFW. GLFW only treats a joystick as a gamepad when it
-  knows its mapping; the scripted test pad (`vpad`) needs one.
+  - `shared` (the default): the renderer's context shares objects with the window's, the render thread hands over the
+    finished picture as a texture and a fence, and the host loop waits on the fence on the GPU and draws the texture
+    without blending (the display ignores alpha), flipped (it's a GL render target). No copies through memory. With
+    a present hook the GS backend no longer snapshots and converts local memory every refresh either
+    (`native_renderer::hasPresentHook`, as the Vita already did); before that it cost about half a core here.
+  - `readback`: the Mac's `SOTC_NATIVE_GL=1` path. The render thread reads each picture back into memory and the host
+    loop uploads it into a raylib texture.
+- The game reads the first joystick with four axes or more. On the Frame GLFW lists a light sensor (`als31300`, one
+  axis) as joystick 0. `[pad] reading gamepad N: <name>` in the log says which one it took.
+- `PS2X_GAMEPAD_MAPPING`: extra SDL-style mapping lines for GLFW, which only treats a joystick as a gamepad when it
+  knows its mapping (the scripted test pad, `vpad`, needs one).
+- `SOTC_SCALE_CYCLE_LIST=1,2,3` with `SOTC_SCALE_CYCLE=<frames>` steps the render scale live through that list, for
+  measuring several scales in one run (`[scale-cycle]` lines).
 - `decomp_lines67.cpp` reads the executable's base with `dladdr` on Linux (it used `mach-o/dyld.h`).
 
 ## Building
@@ -73,7 +77,10 @@ checks the ELF (`validate_elf.py`: AArch64, glibc at most 2.31, no libstdc++, on
 writes `~/build/sotc-frame/package/SotCFrame/` with `BUILD-METADATA.json`. It also builds `vpad`, which stays out of
 the package.
 
-TIMES_AND_SIZE
+Times on an i9-9900K, sharing the machine with other builds: setup about 80 minutes (four runner builds of growing
+size, the three captures take a few seconds each), the cross build about 25 minutes from scratch at `-j8` (396 steps,
+most of them the recompiled game's unity batches), a relink about a minute. The package is 201 MB, nearly all of it
+the one executable.
 
 I built in a copy of the tree on WSL's own filesystem (`rsync` without `.git`), not in the Windows checkout. It's
 faster than `/mnt/d`, and the Windows checkout comes out with CRLF line endings unless the worktree has
@@ -97,13 +104,83 @@ $F stop; $F release
 
 On the Frame:
 
-- install folder `~/devkit-game/SotCFrame`, Steam shortcut `SotCFrame` (APPID), compat tool
+- install folder `~/devkit-game/SotCFrame`, Steam shortcut `SotCFrame` (app id 2946808110), compat tool
   `SteamLinuxRuntime_4-arm64`, started by `LAUNCH-STEAM-FRAME.sh`;
 - play folder `~/.local/share/SotCFrame`: `celosia_settings.cfg`, `memcards/`, `logs/run.log`, and the extracted
   disc in `disc/` (a copy, 2.5 GB). The launcher runs the game from there with `SOTC_NATIVE=1`, as `./celosia run`
   does.
 
-RESULTS
+The unattended route is the runtime's own input script (`FRAME_INPUT_SCRIPT` becomes `PS2X_INPUT_SCRIPT`), the
+same one `tools/gameplay_fps.sh` uses: START at 35 and 45 s, CROSS every 2 s from 56 to 90 s, START at 110 s. For the
+ride I add `SOTC_RIDE_FLAG=1 SOTC_RIDE_STEER=7600` (the steering aid walks Wander to Agro and presses TRIANGLE; it
+mounted at game frame 9 284 and 11 466 in two runs, and not at all in a third) and a gallop block after
+`@f0=1:WAIT`.
+
+## Measured on the Frame (2026-11-28)
+
+All from Steam launches, flat on the Frame's virtual screen, the High preset (the Mac's: 3x by default), the native
+renderer on Zink/Turnip (Adreno 750). Frame rates are the renderer's 60-frame windows (`SOTC_FRAME_LOG=1`), gameplay
+only (from game frame 7 600: Wander on foot in the shrine, then riding Agro out of it). The scale changed live every
+1 500 frames; windows that straddle a change are left out.
+
+Evidence I looked at: the SCEA logo (r4 shot 0), the opening cinematic (the eagle, the ride over the bridge, the
+stairs into the shrine), Wander at the altar in gameplay (r1), Wander riding Agro by the shrine at 1x and on the
+terrace at 2x (r2, readback), riding at 3x with the shared texture (r3), all at the right way up and the right
+colours. The game's sound played: `celosia`'s PulseAudio stream was up and uncorked in every sample, and neither sink
+was muted before or after.
+
+The game runs at 60 frames a second at 1x, 2x and 3x either way, while riding:
+
+| Present | Scale | Median fps | Lowest window | Slowest frame (median / worst) | Render thread a frame |
+| --- | --- | --- | --- | --- | --- |
+| readback | 1x | 59.9 | 59.8 | 18.1 / 18.8 ms | 7.8 ms |
+| readback | 2x | 59.9 | 59.0 | 18.0 / 30.1 ms | 8.7 ms |
+| readback | 3x | 59.9 | 59.0 | 17.9 / 33.7 ms | 11.1 ms |
+| shared | 1x | 59.9 | 59.9 | 17.8 / 18.9 ms | 0.8 ms |
+| shared | 2x | 60.0 | 59.9 | 17.8 / 19.0 ms | 0.9 ms |
+| shared | 3x | 59.9 | 59.9 | 17.8 / 19.0 ms | 0.9 ms |
+
+(r2 and r3; a second shared run, r4, on foot, read the same: 59.9 fps at every scale, render thread 0.4 to 0.6 ms.)
+
+The GPU's clock, sampled every 5 s through those windows (`/sys/class/devfreq/3d00000.gpu/cur_freq`): 231 MHz (its
+lowest) at 1x, 366 to 578 MHz at 2x, 834 to 903 MHz (its highest) at 3x. In the opening cinematic (r6, no ride) 4x
+also held 59.9 fps at the median with the lowest window at 58.0 and one 50 ms frame, the GPU at its top clock.
+The GPU stayed at 44 to 56 C.
+
+Per-thread CPU (`top -H`, 15 s, % of one core) at 2x: readback (r2, riding) a celosia thread 26%, the game thread
+24%, the render thread 21%, another celosia thread 10%, the GS raster thread 8%; shared (r4, on foot) the busiest
+thread 30%, the next 14%, the game thread 10%, the render thread 5%. RSS about 380 MB, 43 threads, spread over cores
+3 to 7.
+
+Boot: the first picture 0.19 s after start, GAMECORE entered 0.34 s, the SCEA logo within the first 5 s.
+
+What limits it: the host loop. The game is variable-step and released on guest VBlanks up to 60 Hz, and the host
+loop runs at `SetTargetFPS(60)`, so it never goes past 60. Nothing on the CPU is close to a core, and the GPU still
+has room at 3x but not much: the clock governor runs it flat out there, and 4x is where the first slow windows show.
+I didn't measure GPU busy time directly: a `GL_TIME_ELAPSED` pair around the render thread's frame read the whole
+frame period on Zink (the begin and end span the thread's waits), so it isn't a GPU-busy number and I took it out.
+A Turnip trace (`MESA_GPU_TRACES`) is the next step for real per-pass times.
+
+Not proven yet:
+
+- Controllers from a Steam launch. The scripted pad (`vpad`, uinput) never reaches the game: its event node is
+  `root:input 0660` with no ACL, and from inside the runtime container the game only sees the nodes Steam gives the
+  user an ACL on (the light sensor and the controllers' own). So the unattended runs drive the game with the runtime's
+  input script, which feeds the same pad state the game reads. The Frame's own controllers come through Steam Input's
+  virtual pad, which should show up the same way the sensor does; that needs a run with someone holding them.
+- Saves across a container reset, and the rest of the game past the first ride.
+- `shownFps` in the `[stats]` line reads 0 with the shared texture (it counts the read-back uploads); the frame log's
+  numbers are the ones to read.
+
+## What the OpenGL renderer doesn't have that Metal does
+
+From the settings table (`native_renderer::tuningItems`, the items marked Metal-only) and the code:
+
+- MSAA and the "effect detail" item are Metal-only, and so is the Max preset's anisotropic 16x filtering.
+- The bloom is a different implementation: Metal draws the GS's own chain at its fixed sizes, OpenGL has its own blur
+  with the GL-only `bloom_rounds` / `bloom_spread` items. STATUS.md's bloom shape issue is about that look.
+- Everything else in the High preset draws on OpenGL (it's what the Vita runs). The pictures I looked at had the
+  fog, bloom, shadows, depth of field and the characters right.
 
 ## What VR will need from the renderer
 
@@ -119,3 +196,6 @@ RESULTS
   own screen position) need checking per eye; some read the previous frame's picture (the motion trail).
 - The game is variable-step, so it doesn't care about the display rate; the eyes would be paced by `xrWaitFrame` with
   the game's frames replayed when they don't arrive in time.
+- The shared-texture present is already the shape an eye swapchain needs: the render thread finishes a picture, fences
+  it, and someone else consumes it. Two eyes at 3x would be about the GPU's whole budget going by the clock here, so
+  plan for 2x or foveation.
