@@ -53,6 +53,29 @@ fi
 export SOTC_FRAME_SYSROOT="$sysroot"
 export ZIG_GLOBAL_CACHE_DIR="$work/zig-cache" ZIG_LOCAL_CACHE_DIR="$work/zig-cache"
 
+# The OpenXR loader for the VR title (SotCFrameVR is the same package): Khronos' loader from the pinned SDK, built as a
+# shared library with the same toolchain and shipped in lib/ (the Steam Linux Runtime container has none on the library
+# path). celosia opens it with dlopen only when SOTC_VR=1 (native_vr.cpp). The same pin as the God Hand port.
+openxr_url="https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.63.tar.gz"
+openxr_sha="5b8dac0608f49498fe8e95f562fe6bcf0bc781e561f137348a8c251d06a88b6f"
+openxr_lib="$work/openxr/lib/libopenxr_loader.so.1.1.63"
+if [[ ! -f "$openxr_lib" ]]; then
+    if [[ ! -f "$cache/OpenXR-SDK-release-1.1.63.tar.gz" ]]; then
+        curl --fail --location --retry 3 --output "$cache/OpenXR-SDK-release-1.1.63.tar.gz.part" "$openxr_url"
+        mv -- "$cache/OpenXR-SDK-release-1.1.63.tar.gz.part" "$cache/OpenXR-SDK-release-1.1.63.tar.gz"
+    fi
+    echo "$openxr_sha  $cache/OpenXR-SDK-release-1.1.63.tar.gz" | sha256sum --check --quiet ||
+        { echo "SHA-256 mismatch: OpenXR SDK" >&2; exit 2; }
+    rm -rf -- "$work/openxr-src" "$work/openxr-build" "$work/openxr"
+    mkdir -p -- "$work/openxr-src"
+    tar -xzf "$cache/OpenXR-SDK-release-1.1.63.tar.gz" -C "$work/openxr-src" --strip-components=1
+    cmake -S "$work/openxr-src" -B "$work/openxr-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        "-DCMAKE_TOOLCHAIN_FILE=$src/tools/steam_frame/linux-arm64-frame.cmake" -DDYNAMIC_LOADER=ON -DBUILD_TESTS=OFF \
+        -DBUILD_API_LAYERS=OFF -DBUILD_WITH_WAYLAND_HEADERS=OFF -DBUILD_WITH_XCB_HEADERS=OFF \
+        -DBUILD_WITH_SYSTEM_JSONCPP=OFF "-DCMAKE_INSTALL_PREFIX=$work/openxr" -DCMAKE_INSTALL_LIBDIR=lib
+    cmake --build "$work/openxr-build" --parallel "$jobs"
+    cmake --install "$work/openxr-build"
+fi
 deps=()
 for name in raylib imgui rlimgui sse2neon; do
     [[ -d "$host/cmake/_deps/$name-src" ]] && deps+=("-DFETCHCONTENT_SOURCE_DIR_${name^^}=$host/cmake/_deps/$name-src")
@@ -81,18 +104,22 @@ if [[ -n "$strip" && -n "$objcopy" ]]; then
     "$strip" --strip-debug "$package/celosia"
     "$objcopy" --add-gnu-debuglink="$work/debug/celosia.debug" "$package/celosia"
 fi
+mkdir -p -- "$package/lib"
+cp -L -- "$openxr_lib" "$package/lib/libopenxr_loader.so.1"
+[[ -n "$strip" ]] && "$strip" --strip-debug "$package/lib/libopenxr_loader.so.1"
 cp -- "$src/tools/steam_frame/LAUNCH-STEAM-FRAME.sh" "$package/"
 chmod +x "$package/LAUNCH-STEAM-FRAME.sh" "$package/celosia"
 bash -n "$package/LAUNCH-STEAM-FRAME.sh"
 cp -- "$src/LICENSE" "$package/licenses/celosia.txt"
+cp -- "$src/PS2Recomp/ps2xRuntime/thirdparty/openxr/LICENSE" "$package/licenses/OpenXR.txt"
 [[ -f "$host/cmake/_deps/raylib-src/LICENSE" ]] && cp -- "$host/cmake/_deps/raylib-src/LICENSE" "$package/licenses/raylib.txt"
 [[ -f "$host/cmake/_deps/imgui-src/LICENSE.txt" ]] && cp -- "$host/cmake/_deps/imgui-src/LICENSE.txt" "$package/licenses/imgui.txt"
 [[ -f "$host/cmake/_deps/sse2neon-src/LICENSE" ]] && cp -- "$host/cmake/_deps/sse2neon-src/LICENSE" "$package/licenses/sse2neon.txt"
 
 python3 "$src/tools/steam_frame/validate_elf.py" --sysroot "$sysroot" --output "$work/ELF-CHECK.json" \
-    "celosia=$package/celosia"
+    "celosia=$package/celosia" "libopenxr_loader.so.1=$package/lib/libopenxr_loader.so.1"
 python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" \
-    --pin "sysroot=$sysroot_sha" --pin "zig=$(zig version)"
+    --pin "sysroot=$sysroot_sha" --pin "zig=$(zig version)" --pin "openxr-sdk-1.1.63=$openxr_sha"
 # The test tool frame.sh's scripted runs use (not part of the package): a controller through uinput (vpad).
 "$src/tools/steam_frame/zig-cc" -O2 -o "$work/vpad" "$src/tools/steam_frame/vpad.c"
 echo "Package: $package"

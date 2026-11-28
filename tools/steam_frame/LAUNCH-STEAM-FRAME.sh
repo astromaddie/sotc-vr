@@ -18,14 +18,24 @@ if [ -f "$state/diag.env" ]; then
     . "$state/diag.env"
     rm -f "$state/diag.env"
 fi
+# The VR title (SotCFrameVR, the same package): stereo on unless diag.env said otherwise, and the flat title's disc
+# when it has none of its own (tools/steam_frame/frame.sh disc fills either).
+disc="$state/disc"
+case "$(basename "$here")" in
+*VR)
+    : "${SOTC_VR:=1}"
+    export SOTC_VR
+    [ -f "$disc/SCUS_974.72" ] || disc="$XDG_DATA_HOME/$(basename "$here" VR)/disc"
+    ;;
+esac
 # celosia_settings.cfg, logs/ and shots/ are relative to the working directory.
 cd "$state" || exit 1
-if [ ! -f "$state/disc/SCUS_974.72" ]; then
-    echo "no disc in $state/disc (tools/steam_frame/frame.sh disc)" >"$state/logs/run.log"
+if [ ! -f "$disc/SCUS_974.72" ]; then
+    echo "no disc in $disc (tools/steam_frame/frame.sh disc)" >"$state/logs/run.log"
     exit 1
 fi
 # An unattended run (diag.env) stops on its own even if its driver goes away.
 if [ -n "${SOTC_RUN_SECONDS:-}" ]; then
-    exec timeout -k 10 "$SOTC_RUN_SECONDS" "$here/celosia" "$state/disc/SCUS_974.72" >"$state/logs/run.log" 2>&1
+    exec timeout -k 10 "$SOTC_RUN_SECONDS" "$here/celosia" "$disc/SCUS_974.72" >"$state/logs/run.log" 2>&1
 fi
-exec "$here/celosia" "$state/disc/SCUS_974.72" >"$state/logs/run.log" 2>&1
+exec "$here/celosia" "$disc/SCUS_974.72" >"$state/logs/run.log" 2>&1

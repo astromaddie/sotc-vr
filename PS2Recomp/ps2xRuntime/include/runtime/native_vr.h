@@ -1,0 +1,158 @@
+#pragma once
+
+// The Steam Frame VR title (SOTC_VR=1, set by the launcher for the SotCFrameVR folder): an OpenXR session on the
+// native renderer's own GL context, the eyes drawn by the GL backend's render thread (native_renderer_gl.cpp) from the
+// newest recorded frame at the display's rate, the Frame's controllers merged into the game's pad. Linux AArch64 only
+// (PS2X_VR); everywhere else enabled() is false and nothing here runs.
+
+#include <cstdint>
+
+namespace native_vr
+{
+    // SOTC_VR=1 on a PS2X_VR build. Read once.
+    bool enabled();
+
+    // ---- game thread ----
+    // The camera the frame being recorded was drawn with: the camera context's clip matrix (+0x5A0, the model hooks'
+    // camera) and view matrix (+0x1A0), columns; the cinema bars' amount (0 none, 1 full). Called before endFrame.
+    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame);
+    struct FrameCamera
+    {
+        float clip[16] = {};
+        float view[16] = {};
+        float bars = 0.0f;
+        uint64_t gameFrame = 0;
+        bool valid = false;
+    };
+    FrameCamera takeFrameCamera(); // the GL backend's endFrame: what was noted for the frame it hands over
+    // Focus pause: while a session runs unfocused (standby, the system menu, a Steam launch before the headset is in
+    // view) the game thread waits here; forced test runs never wait. Called by the GL backend's endFrame.
+    void holdWhileUnfocused();
+    bool held(); // the host loop pauses the sound stream while this is true
+
+    // ---- input thread ----
+    // The controllers as the game's pad. Buttons are PadButton bits (pressed = 1), axes left x, left y, right x,
+    // right y in -1..1 with y down (the pad's own sense). False while there's no live input (no session, unfocused,
+    // or a control still held from before focus came back).
+    enum PadButton : uint32_t
+    {
+        kCross = 1u << 0, kCircle = 1u << 1, kSquare = 1u << 2, kTriangle = 1u << 3,
+        kL1 = 1u << 4, kR1 = 1u << 5, kL2 = 1u << 6, kR2 = 1u << 7, kL3 = 1u << 8, kR3 = 1u << 9,
+        kStart = 1u << 10, kSelect = 1u << 11, kUp = 1u << 12, kDown = 1u << 13, kLeft = 1u << 14, kRight = 1u << 15,
+    };
+    bool pad(uint32_t &buttons, float axes[4]);
+
+    // ---- render thread (the GL backend's eye loop, its GL context current) ----
+    struct View
+    {
+        float pos[3] = {};               // metres, in the recentred play space (x right, y up, z back)
+        float quat[4] = {0, 0, 0, 1};    // x y z w
+        float fov[4] = {-1, 1, 1, -1};   // angle left, right, up, down (radians)
+    };
+    struct Frame
+    {
+        bool render = false;     // draw the eyes (the runtime asked, or a forced run)
+        bool submit = false;     // a real OpenXR frame (xrBeginFrame done): end it with endFrame
+        bool paced = false;      // a forced run's own-clock frame in standby (no OpenXR frame)
+        bool focused = false;
+        int64_t displayTime = 0; // predictedDisplayTime (ns)
+        int64_t period = 0;      // predictedDisplayPeriod (ns)
+        View eye[2];
+        View head;               // the head between the eyes (for the HUD plane and the cinema's placing)
+        double now = 0;          // seconds (steady clock)
+        uint64_t index = 0;      // eye frames so far
+        bool recentred = false;  // this frame applied a recentre (the HUD and the cinema are placed again)
+    };
+    // Instance, session, swapchains and actions on the current GL context; eye size out. False: no runtime, the game
+    // runs flat (the caller keeps its flat loop).
+    bool start(uint32_t &eyeWidth, uint32_t &eyeHeight);
+    bool running(); // a session exists (until it ends)
+    // Waits for the next display frame (xrWaitFrame, or a forced run's own clock) and begins it. False: nothing to
+    // draw this time round (no session yet, stopping, idle); quit() says whether to stop for good.
+    bool beginFrame(Frame &f);
+    bool quit();
+    // The eye swapchains (0 left, 1 right): the GL texture to draw into this frame.
+    uint32_t acquire(int eye);
+    void release(int eye);
+    // Ends a real frame: one projection layer, each view with the pose it was drawn from, the eye's image rect.
+    void endFrame(const Frame &f, bool drawn, uint32_t width, uint32_t height);
+    void stop();
+
+    // ---- the eye maths ----
+    // From a frame's camera: the game's intrinsics (clip x, y, w rows over camera space) inverted, with the camera
+    // space turned into the play space's sense (x right, y up, z back); false when the camera can't be read.
+    struct Intrinsics
+    {
+        float inv[9] = {}; // rows: canonical camera space = inv x (clip x, clip y, clip w)
+        float fwd[9] = {}; // its inverse: (clip x, clip y, clip w) = fwd x canonical camera space
+        float sign[3] = {1, 1, 1}; // canonical = sign x the game's camera space, axis by axis
+        float fx = 0, fy = 0, cx = 0, cy = 0; // the game's: x_ndc = fx x / d + cx (d the depth), y alike
+        float level[9] = {}; // rows: the levelled game camera frame from the canonical camera frame (pitch and roll out)
+        float pitchDeg = 0, rollDeg = 0;
+        bool ok = false;
+    };
+    Intrinsics intrinsics(const FrameCamera &camera);
+    enum class EyeMode : int
+    {
+        Gameplay, // the game camera, levelled, plus the head's pose; the runtime's fov
+        Cinema,   // the game camera from +-32 mm, its own projection, shifted so 3 m sits on the screen
+        Identity, // the game camera and projection, both eyes (the replay purity gate)
+    };
+    // G: canonical camera space (model space through the draw's own clip and inv) to the eye's clip (x, y, w rows;
+    // z row = w row). worldScale: apparent size (2 = twice as big).
+    void eyeMatrix(const Intrinsics &in, const View &eye, int side, EyeMode mode, float G[16]);
+    // A draw's clip matrix to the eye's: G x [inv x (clip rows x, y, w); 0 0 0 1].
+    void eyeClip(const float G[16], const Intrinsics &in, const float clip[16], float out[16]);
+    // The cinema screen: corners (top left, top right, bottom left, bottom right) in the play space, placed at yaw
+    // `yaw` (radians) in front of a head at `height`, `aspect` = height / width of the picture.
+    void cinemaCorners(float yaw, float height, float aspect, float out[4][3]);
+    // The HUD plane's corners for a head view (yaw and pitch of the head, no roll), `aspect` as above.
+    void hudCorners(const View &head, float aspect, float out[4][3]);
+    // A play-space point into the eye's clip (x, y, w; z = w).
+    void project(const View &eye, const float p[3], float clip[4]);
+    float headYaw(const View &v); // radians, 0 looking down -z, left positive
+
+    // The world's steadiness for one eye of one displayed frame: static points (a draw's clip and a model-space point)
+    // as this eye shows them (through G) against where they belong for the pose it goes out with (through the frame
+    // camera's full inverse, not the eye path's), in degrees: out = mean, 95th, max; then the same for the picture
+    // drawn with the last eye frame's G (what showing a stale picture without reprojection would be off by).
+    struct SteadyPoint
+    {
+        const float *clip = nullptr;
+        float v[3] = {};
+    };
+    void steadyStats(const Intrinsics &in, const FrameCamera &cam, const View &eye, const float G[16], const float Gprev[16], const SteadyPoint *pts, int n,
+                     double out[6]);
+
+    // ---- settings and diagnostics (SOTC_VR_<KEY> at start) ----
+    struct Settings
+    {
+        float worldScale = 1.0f;     // world_scale
+        float headTranslation = 1.0f;// head_translation
+        bool levelPitch = true;      // level_pitch
+        float hudDistance = 1.5f;    // hud_distance (m)
+        float hudFovDeg = 50.0f;     // hud_fov: degrees tall the game's 448 lines are on the HUD plane
+        float cinemaDistance = 3.0f; // cinema_distance (m)
+        float cinemaWidth = 3.6f;    // cinema_width (m)
+        bool cinema = true;          // cutscenes = cinema
+        uint32_t eyeSize = 0;        // eye_size: square eye images (0: 1440, clamped to the runtime's limit)
+        float hudScale = 2.0f;       // the HUD picture's scale over 512 x 448
+        bool forceRender = false;    // force_render
+        bool headPath = false;       // head_path: the scripted head of a forced run
+        float diagYaw = 0, diagPitch = 0; // diag_yaw, diag_pitch (degrees)
+        float forceHz = 72.0f;       // force_hz: a forced run's own-clock rate in standby
+        int dumpEvery = 0;           // dump_every: eye pictures every n eye frames (dump_dir)
+        const char *dumpDir = nullptr;
+        const char *steady = nullptr;// steady: the steadiness measure's file
+        EyeMode eyeMode = EyeMode::Gameplay; // eye: gameplay / identity
+        float runSeconds = 0;        // the run's length (forced runs), for the log
+    };
+    const Settings &settings();
+    // A forced run's head path is on and this is a test run: the [vr] SAFETY rule (a run that sees the session go
+    // visible or focused stops at once).
+    bool testRun();
+    // The steadiness measure's line for one displayed frame (render thread).
+    void steadyLine(const char *line);
+    // [vr-perf] parts the eye loop times (render thread).
+    void notePerf(double cpuMs, double gpuMs, double waitMs, bool fresh, uint32_t eyeW, uint32_t eyeH, const char *scene);
+}

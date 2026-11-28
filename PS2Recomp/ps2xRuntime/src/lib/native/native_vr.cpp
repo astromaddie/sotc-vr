@@ -1,0 +1,1620 @@
+// The Steam Frame VR title's OpenXR side (runtime/native_vr.h): the session on the native renderer's own GL context
+// (XR_KHR_opengl_enable, the GLX binding: the renderer's hidden GLFW window is a GLX context on Zink), the eye
+// swapchains, the frame loop's waits, the head's pose, recentring, the controllers as the game's pad, the focus
+// pause and the eye maths. The GL backend's render thread drives it (native_renderer_gl.cpp, vrLoop) and draws the
+// eyes itself from the newest recorded frame. docs/VR_ARCHITECTURE.md has the whole design.
+
+#include "runtime/native_vr.h"
+
+#if defined(PS2X_VR)
+
+#define XR_NO_PROTOTYPES 1
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform_defines.h>
+
+#include <dlfcn.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace native_vr
+{
+    namespace
+    {
+        constexpr double kPi = 3.14159265358979323846;
+        double nowS() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        double threadS()
+        {
+            timespec t{};
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+            return t.tv_sec + t.tv_nsec * 1e-9;
+        }
+        const char *env(const char *key)
+        {
+            const char *v = std::getenv(key);
+            return (v && *v) ? v : nullptr;
+        }
+        float envF(const char *key, float fallback)
+        {
+            const char *v = env(key);
+            return v ? static_cast<float>(std::atof(v)) : fallback;
+        }
+        bool envB(const char *key, bool fallback)
+        {
+            const char *v = env(key);
+            return v ? (std::atoi(v) != 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0) : fallback;
+        }
+
+        // ---- small maths (column-major 4x4, row-major 3x3) ----
+        void quatRotate(const float q[4], const float v[3], float out[3])
+        {
+            // v' = q v q*
+            const float x = q[0], y = q[1], z = q[2], w = q[3];
+            const float tx = 2.0f * (y * v[2] - z * v[1]), ty = 2.0f * (z * v[0] - x * v[2]), tz = 2.0f * (x * v[1] - y * v[0]);
+            out[0] = v[0] + w * tx + (y * tz - z * ty);
+            out[1] = v[1] + w * ty + (z * tx - x * tz);
+            out[2] = v[2] + w * tz + (x * ty - y * tx);
+        }
+        void quatMul(const float a[4], const float b[4], float out[4])
+        {
+            const float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+            const float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+            const float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+            const float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+            out[0] = x, out[1] = y, out[2] = z, out[3] = w;
+        }
+        void quatYaw(float yaw, float q[4]) { q[0] = 0, q[1] = std::sin(yaw * 0.5f), q[2] = 0, q[3] = std::cos(yaw * 0.5f); }
+        float yawOf(const float q[4])
+        {
+            // the forward (-z) projected onto the floor
+            const float f[3] = {0, 0, -1};
+            float d[3];
+            quatRotate(q, f, d);
+            return std::atan2(-d[0], -d[2]);
+        }
+        float pitchOf(const float q[4])
+        {
+            const float f[3] = {0, 0, -1};
+            float d[3];
+            quatRotate(q, f, d);
+            return std::asin(std::clamp(d[1], -1.0f, 1.0f));
+        }
+        bool invert4(const float m[16], float out[16])
+        {
+            float inv[16];
+            inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+            inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+            inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+            inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+            inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+            inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+            inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+            inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+            inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+            inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+            inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+            inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+            inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+            inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+            inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+            inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+            double det = static_cast<double>(m[0]) * inv[0] + static_cast<double>(m[1]) * inv[4] + static_cast<double>(m[2]) * inv[8] + static_cast<double>(m[3]) * inv[12];
+            if (!(std::fabs(det) > 1e-30))
+                return false;
+            const float r = static_cast<float>(1.0 / det);
+            for (int i = 0; i < 16; ++i)
+                out[i] = inv[i] * r;
+            return true;
+        }
+        bool invert3(const float m[9], float out[9])
+        {
+            const double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+            const double A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+            const double det = a * A + b * B + c * C;
+            if (!(std::fabs(det) > 1e-30))
+                return false;
+            const double r = 1.0 / det;
+            out[0] = static_cast<float>(A * r), out[1] = static_cast<float>(-(b * i - c * h) * r), out[2] = static_cast<float>((b * f - c * e) * r);
+            out[3] = static_cast<float>(B * r), out[4] = static_cast<float>((a * i - c * g) * r), out[5] = static_cast<float>(-(a * f - c * d) * r);
+            out[6] = static_cast<float>(C * r), out[7] = static_cast<float>(-(a * h - b * g) * r), out[8] = static_cast<float>((a * e - b * d) * r);
+            return true;
+        }
+        void mul4(const float a[16], const float b[16], float out[16])
+        {
+            float r[16];
+            for (int c = 0; c < 4; ++c)
+                for (int k = 0; k < 4; ++k)
+                {
+                    float s = 0.0f;
+                    for (int j = 0; j < 4; ++j)
+                        s += a[j * 4 + k] * b[c * 4 + j];
+                    r[c * 4 + k] = s;
+                }
+            std::memcpy(out, r, sizeof(r));
+        }
+        // The eye's projection from its fov (the four angles): x_c = (2 x + (r + l) d) / (r - l) with d = -z, w = d.
+        void fovProjection(const float fov[4], float P[16])
+        {
+            const float l = std::tan(fov[0]), r = std::tan(fov[1]), u = std::tan(fov[2]), d = std::tan(fov[3]);
+            std::memset(P, 0, sizeof(float) * 16);
+            P[0] = 2.0f / (r - l);
+            P[8] = (r + l) / (r - l);
+            P[5] = 2.0f / (u - d);
+            P[9] = (u + d) / (u - d);
+            P[11] = -1.0f; // w = -z
+            P[10] = -1.0f; // z row = w row (the backend takes depth from w)
+        }
+    }
+
+    // ---------------------------------------------------------------- settings
+    const Settings &settings()
+    {
+        static const Settings s = []
+        {
+            Settings v;
+            v.worldScale = std::clamp(envF("SOTC_VR_WORLD_SCALE", 1.0f), 0.1f, 10.0f);
+            v.headTranslation = std::clamp(envF("SOTC_VR_HEAD_TRANSLATION", 1.0f), 0.0f, 2.0f);
+            v.levelPitch = envB("SOTC_VR_LEVEL_PITCH", true);
+            v.hudDistance = std::clamp(envF("SOTC_VR_HUD_DISTANCE", 1.5f), 0.5f, 10.0f);
+            v.hudFovDeg = std::clamp(envF("SOTC_VR_HUD_FOV", 50.0f), 20.0f, 100.0f);
+            v.cinemaDistance = std::clamp(envF("SOTC_VR_CINEMA_DISTANCE", 3.0f), 1.0f, 20.0f);
+            v.cinemaWidth = std::clamp(envF("SOTC_VR_CINEMA_WIDTH", 3.6f), 0.5f, 30.0f);
+            if (const char *c = env("SOTC_VR_CUTSCENES"))
+                v.cinema = std::strcmp(c, "immersive") != 0;
+            v.eyeSize = static_cast<uint32_t>(std::max(0, std::atoi(env("SOTC_VR_EYE_SIZE") ? env("SOTC_VR_EYE_SIZE") : "0")));
+            v.hudScale = std::clamp(envF("SOTC_VR_HUD_SCALE", 2.0f), 1.0f, 4.0f);
+            v.forceRender = envB("SOTC_VR_FORCE_RENDER", false);
+            v.headPath = v.forceRender && envB("SOTC_VR_HEAD_PATH", false);
+            v.diagYaw = envF("SOTC_VR_DIAG_YAW", 0.0f);
+            v.diagPitch = envF("SOTC_VR_DIAG_PITCH", 0.0f);
+            v.forceHz = std::clamp(envF("SOTC_VR_FORCE_HZ", 72.0f), 0.0f, 144.0f);
+            v.dumpEvery = std::max(0, std::atoi(env("SOTC_VR_DUMP_EVERY") ? env("SOTC_VR_DUMP_EVERY") : "0"));
+            v.dumpDir = env("SOTC_VR_DUMP_DIR");
+            v.steady = env("SOTC_VR_STEADY");
+            if (const char *e = env("SOTC_VR_EYE"))
+                v.eyeMode = std::strcmp(e, "identity") == 0 ? EyeMode::Identity : EyeMode::Gameplay;
+            v.runSeconds = envF("SOTC_RUN_SECONDS", 0.0f);
+            return v;
+        }();
+        return s;
+    }
+
+    bool enabled()
+    {
+        static const bool on = []
+        {
+            const char *v = env("SOTC_VR");
+            return v && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+
+    bool testRun()
+    {
+        const Settings &s = settings();
+        return s.forceRender || s.headPath || s.diagYaw != 0.0f || s.diagPitch != 0.0f || env("SOTC_VR_DIAG_YAW_LIST") || env("PS2X_INPUT_SCRIPT") ||
+               env("SOTC_RUN_SECONDS");
+    }
+
+    // ---------------------------------------------------------------- the frame's camera (game thread)
+    namespace
+    {
+        std::mutex g_camMutex;
+        FrameCamera g_cam;
+    }
+    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame)
+    {
+        std::lock_guard<std::mutex> lock(g_camMutex);
+        std::memcpy(g_cam.clip, clip, sizeof(g_cam.clip));
+        std::memcpy(g_cam.view, view, sizeof(g_cam.view));
+        g_cam.bars = bars;
+        g_cam.gameFrame = gameFrame;
+        g_cam.valid = true;
+    }
+    FrameCamera takeFrameCamera()
+    {
+        std::lock_guard<std::mutex> lock(g_camMutex);
+        return g_cam;
+    }
+
+    // ---------------------------------------------------------------- the eye maths
+    Intrinsics intrinsics(const FrameCamera &cam)
+    {
+        Intrinsics in;
+        if (!cam.valid)
+            return in;
+        float vinv[16], P[16];
+        if (!invert4(cam.view, vinv))
+            return in;
+        mul4(cam.clip, vinv, P); // the projection the clip matrix was made with
+        auto at = [&](int r, int c) { return P[c * 4 + r]; };
+        // x, y, w rows over camera space (no translation column for a perspective camera)
+        const float L[9] = {at(0, 0), at(0, 1), at(0, 2), at(1, 0), at(1, 1), at(1, 2), at(3, 0), at(3, 1), at(3, 2)};
+        const float scale = std::max({std::fabs(L[0]), std::fabs(L[4]), std::fabs(L[8]), 1e-6f});
+        const float trans = std::max({std::fabs(at(0, 3)), std::fabs(at(1, 3)), std::fabs(at(3, 3))});
+        // The camera's own sense: x right where clip x grows, y up where clip y grows, forward where w grows.
+        const float sx = L[0] >= 0 ? 1.0f : -1.0f, sy = L[4] >= 0 ? 1.0f : -1.0f, sz = L[8] >= 0 ? -1.0f : 1.0f;
+        float LS[9] = {L[0] * sx, L[1] * sy, L[2] * sz, L[3] * sx, L[4] * sy, L[5] * sz, L[6] * sx, L[7] * sy, L[8] * sz};
+        float inv[9];
+        if (!invert3(LS, inv))
+            return in;
+        std::memcpy(in.inv, inv, sizeof(inv));
+        std::memcpy(in.fwd, LS, sizeof(LS));
+        in.sign[0] = sx, in.sign[1] = sy, in.sign[2] = sz;
+        // In the canonical sense (x right, y up, z back, depth d = -z): x_c = fx x + cx d
+        in.fx = LS[0];
+        in.cx = -LS[2];
+        in.fy = LS[4];
+        in.cy = -LS[5];
+        // World up in camera space: the view matrix's column of the world axis that's most vertical in the picture.
+        float best = -1.0f;
+        float up[3] = {0, 1, 0};
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const float c[3] = {cam.view[axis * 4 + 0] * sx, cam.view[axis * 4 + 1] * sy, cam.view[axis * 4 + 2] * sz};
+            const float n = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+            if (n < 1e-6f)
+                continue;
+            if (std::fabs(c[1] / n) > best)
+            {
+                best = std::fabs(c[1] / n);
+                const float s = c[1] >= 0 ? 1.0f : -1.0f;
+                up[0] = s * c[0] / n, up[1] = s * c[1] / n, up[2] = s * c[2] / n;
+            }
+        }
+        static int logged = 0;
+        if (logged < 1 || (trans > 1e-3f * scale && logged < 3))
+        {
+            ++logged;
+            std::fprintf(stderr, "[vr] game camera: fx %.4f fy %.4f cx %.4f cy %.4f (fov %.1f x %.1f deg), w row %.3f %.3f %.3f, translation %.5f (of %.3f), "
+                                 "world up in camera %.3f %.3f %.3f\n",
+                         in.fx, in.fy, in.cx, in.cy, 2.0 * std::atan(1.0 / std::fabs(in.fx)) * 180.0 / kPi, 2.0 * std::atan(1.0 / std::fabs(in.fy)) * 180.0 / kPi,
+                         LS[6], LS[7], LS[8], trans, scale, up[0], up[1], up[2]);
+        }
+        // The levelled frame: up, and the forward (-z) laid flat.
+        float f[3] = {0, 0, -1};
+        const float fu = f[0] * up[0] + f[1] * up[1] + f[2] * up[2];
+        float fl[3] = {f[0] - fu * up[0], f[1] - fu * up[1], f[2] - fu * up[2]};
+        float n = std::sqrt(fl[0] * fl[0] + fl[1] * fl[1] + fl[2] * fl[2]);
+        if (n < 1e-3f || !settings().levelPitch)
+        {
+            const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            std::memcpy(in.level, id, sizeof(id));
+        }
+        else
+        {
+            fl[0] /= n, fl[1] /= n, fl[2] /= n;
+            // right = forward x up
+            const float r[3] = {fl[1] * up[2] - fl[2] * up[1], fl[2] * up[0] - fl[0] * up[2], fl[0] * up[1] - fl[1] * up[0]};
+            const float b[3] = {-fl[0], -fl[1], -fl[2]};
+            const float lv[9] = {r[0], r[1], r[2], up[0], up[1], up[2], b[0], b[1], b[2]};
+            std::memcpy(in.level, lv, sizeof(lv));
+        }
+        in.pitchDeg = static_cast<float>(std::asin(std::clamp(fu, -1.0f, 1.0f)) * 180.0 / kPi);
+        in.rollDeg = static_cast<float>(std::atan2(up[0], up[1]) * 180.0 / kPi);
+        in.ok = true;
+        return in;
+    }
+
+    void eyeMatrix(const Intrinsics &in, const View &eye, int side, EyeMode mode, float G[16])
+    {
+        std::memset(G, 0, sizeof(float) * 16);
+        if (mode == EyeMode::Identity || mode == EyeMode::Cinema)
+        {
+            // The game's own projection over canonical camera space (its x, y, w rows exactly: Identity gives back the
+            // draw's own clip), from an eye b along x, with the picture shifted so that what lies 3 m off sits on the
+            // screen (Cinema): G = shift x Pgame x translate(-b).
+            const float b = mode == EyeMode::Cinema ? 0.032f * (side == 0 ? -1.0f : 1.0f) : 0.0f;
+            const float z0 = 3.0f;
+            const float shift = b * in.fx / z0;
+            const int rows[4] = {0, 1, 2, 2}; // clip rows x, y, z (= w), w from LS's rows x, y, w
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 3; ++c)
+                    G[c * 4 + r] = in.fwd[rows[r] * 3 + c] + (r == 0 ? shift * in.fwd[6 + c] : 0.0f);
+            for (int r = 0; r < 4; ++r)
+                G[12 + r] = -b * G[r]; // translate(-b, 0, 0): column 3 = -b x column 0
+            return;
+        }
+        // Gameplay: canonical camera -> the levelled game camera frame (the play space, scaled) -> the eye.
+        const Settings &s = settings();
+        float T[16] = {};
+        // eye space = R^T (worldScale x level x q - eyePos)
+        float R[9]; // the eye's rotation, rows = its axes in the play space
+        {
+            const float ex[3] = {1, 0, 0}, ey[3] = {0, 1, 0}, ez[3] = {0, 0, 1};
+            float ax[3], ay[3], az[3];
+            quatRotate(eye.quat, ex, ax);
+            quatRotate(eye.quat, ey, ay);
+            quatRotate(eye.quat, ez, az);
+            const float r[9] = {ax[0], ax[1], ax[2], ay[0], ay[1], ay[2], az[0], az[1], az[2]};
+            std::memcpy(R, r, sizeof(r));
+        }
+        float M[9]; // R x level x scale
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+            {
+                float sum = 0.0f;
+                for (int k = 0; k < 3; ++k)
+                    sum += R[i * 3 + k] * in.level[k * 3 + j];
+                M[i * 3 + j] = sum * s.worldScale;
+            }
+        float t[3];
+        for (int i = 0; i < 3; ++i)
+            t[i] = -(R[i * 3 + 0] * eye.pos[0] + R[i * 3 + 1] * eye.pos[1] + R[i * 3 + 2] * eye.pos[2]);
+        for (int c = 0; c < 3; ++c)
+            for (int r = 0; r < 3; ++r)
+                T[c * 4 + r] = M[r * 3 + c];
+        T[12] = t[0], T[13] = t[1], T[14] = t[2], T[15] = 1.0f;
+        float P[16];
+        fovProjection(eye.fov, P);
+        mul4(P, T, G);
+    }
+
+    void eyeClip(const float G[16], const Intrinsics &in, const float clip[16], float out[16])
+    {
+        // CM: rows 0-2 = inv x (clip rows 0, 1, 3), row 3 = (0 0 0 1)
+        float CM[16];
+        for (int c = 0; c < 4; ++c)
+        {
+            const float qx = clip[c * 4 + 0], qy = clip[c * 4 + 1], qw = clip[c * 4 + 3];
+            CM[c * 4 + 0] = in.inv[0] * qx + in.inv[1] * qy + in.inv[2] * qw;
+            CM[c * 4 + 1] = in.inv[3] * qx + in.inv[4] * qy + in.inv[5] * qw;
+            CM[c * 4 + 2] = in.inv[6] * qx + in.inv[7] * qy + in.inv[8] * qw;
+            CM[c * 4 + 3] = c == 3 ? 1.0f : 0.0f;
+        }
+        mul4(G, CM, out);
+    }
+
+    void project(const View &eye, const float p[3], float clip[4])
+    {
+        const float d[3] = {p[0] - eye.pos[0], p[1] - eye.pos[1], p[2] - eye.pos[2]};
+        const float qi[4] = {-eye.quat[0], -eye.quat[1], -eye.quat[2], eye.quat[3]};
+        float e[3];
+        quatRotate(qi, d, e);
+        float P[16];
+        fovProjection(eye.fov, P);
+        clip[0] = P[0] * e[0] + P[8] * e[2];
+        clip[1] = P[5] * e[1] + P[9] * e[2];
+        clip[3] = -e[2];
+        clip[2] = clip[3];
+    }
+
+    float headYaw(const View &v) { return yawOf(v.quat); }
+
+    void steadyStats(const Intrinsics &in, const FrameCamera &cam, const View &eye, const float G[16], const float Gprev[16], const SteadyPoint *pts, int n,
+                     double out[6])
+    {
+        for (int i = 0; i < 6; ++i)
+            out[i] = 0.0;
+        float cinv[16];
+        if (n <= 0 || !in.ok || !invert4(cam.clip, cinv))
+            return;
+        const Settings &s = settings();
+        const float qi[4] = {-eye.quat[0], -eye.quat[1], -eye.quat[2], eye.quat[3]};
+        const float tl = std::tan(eye.fov[0]), tr = std::tan(eye.fov[1]), tu = std::tan(eye.fov[2]), td = std::tan(eye.fov[3]);
+        std::vector<double> err[2];
+        err[0].reserve(static_cast<size_t>(n));
+        err[1].reserve(static_cast<size_t>(n));
+        for (int k = 0; k < n; ++k)
+        {
+            const float *c = pts[k].clip;
+            const float v[4] = {pts[k].v[0], pts[k].v[1], pts[k].v[2], 1.0f};
+            float clip[4];
+            for (int r = 0; r < 4; ++r)
+                clip[r] = c[r] * v[0] + c[4 + r] * v[1] + c[8 + r] * v[2] + c[12 + r];
+            // Where it belongs: the world point through the camera's full inverse, its view, the levelling, the scale,
+            // then into the eye's own frame for the pose the frame is submitted with.
+            float wp[4];
+            for (int r = 0; r < 4; ++r)
+                wp[r] = cinv[r] * clip[0] + cinv[4 + r] * clip[1] + cinv[8 + r] * clip[2] + cinv[12 + r] * clip[3];
+            if (std::fabs(wp[3]) < 1e-9f)
+                continue;
+            for (int r = 0; r < 3; ++r)
+                wp[r] /= wp[3];
+            float pc[3];
+            for (int r = 0; r < 3; ++r)
+                pc[r] = (cam.view[r] * wp[0] + cam.view[4 + r] * wp[1] + cam.view[8 + r] * wp[2] + cam.view[12 + r]) * in.sign[r];
+            float pp[3];
+            for (int r = 0; r < 3; ++r)
+                pp[r] = s.worldScale * (in.level[r * 3] * pc[0] + in.level[r * 3 + 1] * pc[1] + in.level[r * 3 + 2] * pc[2]);
+            const float d[3] = {pp[0] - eye.pos[0], pp[1] - eye.pos[1], pp[2] - eye.pos[2]};
+            float want[3];
+            quatRotate(qi, d, want);
+            if (want[2] > -0.2f) // behind or at the eye: not shown
+                continue;
+            const double wn = std::sqrt(static_cast<double>(want[0]) * want[0] + want[1] * want[1] + want[2] * want[2]);
+            for (int g = 0; g < 2; ++g)
+            {
+                // As the eye shows it: the eye path's clip (G x [inv x (x, y, w); 0 0 0 1]), back to a direction by the fov.
+                float ec[16];
+                eyeClip(g == 0 ? G : Gprev, in, c, ec);
+                float e[4];
+                for (int r = 0; r < 4; ++r)
+                    e[r] = ec[r] * v[0] + ec[4 + r] * v[1] + ec[8 + r] * v[2] + ec[12 + r];
+                if (e[3] <= 1e-6f)
+                    continue;
+                const float nx = e[0] / e[3], ny = e[1] / e[3];
+                const float tx = tl + (nx + 1.0f) * 0.5f * (tr - tl), ty = td + (ny + 1.0f) * 0.5f * (tu - td);
+                const double sn = std::sqrt(static_cast<double>(tx) * tx + ty * ty + 1.0);
+                const double cosang = (tx * want[0] + ty * want[1] - want[2]) / (sn * wn);
+                err[g].push_back(std::acos(std::clamp(cosang, -1.0, 1.0)) * 180.0 / kPi);
+            }
+        }
+        for (int g = 0; g < 2; ++g)
+        {
+            std::vector<double> &e = err[g];
+            if (e.empty())
+                continue;
+            double sum = 0.0;
+            for (double x : e)
+                sum += x;
+            std::sort(e.begin(), e.end());
+            out[g * 3 + 0] = sum / static_cast<double>(e.size());
+            out[g * 3 + 1] = e[std::min(e.size() - 1, static_cast<size_t>(0.95 * static_cast<double>(e.size())))];
+            out[g * 3 + 2] = e.back();
+        }
+    }
+
+    void cinemaCorners(float yaw, float height, float aspect, float out[4][3])
+    {
+        const Settings &s = settings();
+        const float W = s.cinemaWidth, H = s.cinemaWidth * aspect, D = s.cinemaDistance;
+        const float f[3] = {-std::sin(yaw), 0.0f, -std::cos(yaw)}, r[3] = {std::cos(yaw), 0.0f, -std::sin(yaw)};
+        const float c[3] = {f[0] * D, height, f[2] * D};
+        for (int k = 0; k < 4; ++k)
+        {
+            const float sxk = (k & 1) ? 0.5f : -0.5f, syk = (k & 2) ? -0.5f : 0.5f;
+            for (int i = 0; i < 3; ++i)
+                out[k][i] = c[i] + r[i] * W * sxk + (i == 1 ? H * syk : 0.0f);
+        }
+    }
+
+    void hudCorners(const View &head, float aspect, float out[4][3])
+    {
+        const Settings &s = settings();
+        const float yaw = yawOf(head.quat), pitch = pitchOf(head.quat);
+        const float f[3] = {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+        const float r[3] = {std::cos(yaw), 0.0f, -std::sin(yaw)};
+        const float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+        const float D = s.hudDistance, H = 2.0f * D * std::tan(s.hudFovDeg * 0.5f * static_cast<float>(kPi) / 180.0f), W = H / aspect;
+        for (int k = 0; k < 4; ++k)
+        {
+            const float sxk = (k & 1) ? 0.5f : -0.5f, syk = (k & 2) ? -0.5f : 0.5f;
+            for (int i = 0; i < 3; ++i)
+                out[k][i] = head.pos[i] + f[i] * D + r[i] * W * sxk + u[i] * H * syk;
+        }
+    }
+
+    // ---------------------------------------------------------------- OpenXR
+    namespace
+    {
+#define SVR_XR_FUNCS(X)                                                                                                     \
+    X(xrEnumerateInstanceExtensionProperties) X(xrCreateInstance) X(xrDestroyInstance) X(xrGetInstanceProperties)           \
+    X(xrGetSystem) X(xrGetSystemProperties) X(xrCreateSession) X(xrDestroySession) X(xrCreateReferenceSpace)                \
+    X(xrDestroySpace) X(xrEnumerateSwapchainFormats) X(xrEnumerateViewConfigurationViews) X(xrCreateSwapchain)               \
+    X(xrDestroySwapchain) X(xrEnumerateSwapchainImages) X(xrAcquireSwapchainImage) X(xrWaitSwapchainImage)                   \
+    X(xrReleaseSwapchainImage) X(xrPollEvent) X(xrBeginSession) X(xrEndSession) X(xrRequestExitSession) X(xrWaitFrame)       \
+    X(xrBeginFrame) X(xrEndFrame) X(xrLocateViews) X(xrLocateSpace) X(xrResultToString) X(xrStringToPath) X(xrPathToString)   \
+    X(xrCreateActionSet) X(xrDestroyActionSet) X(xrCreateAction) X(xrSuggestInteractionProfileBindings)                     \
+    X(xrAttachSessionActionSets) X(xrSyncActions) X(xrGetActionStateBoolean) X(xrGetActionStateFloat)                       \
+    X(xrGetActionStateVector2f) X(xrApplyHapticFeedback) X(xrGetCurrentInteractionProfile)
+
+        // XR_KHR_opengl_enable's GLX binding and image, laid out as openxr_platform.h has them (without the X11 / GLX
+        // headers: the handles are pointers and an XID).
+        constexpr XrStructureType kBindingGlx = static_cast<XrStructureType>(1000023001);
+        constexpr XrStructureType kImageGl = static_cast<XrStructureType>(1000023004);
+        constexpr XrStructureType kReqGl = static_cast<XrStructureType>(1000023005);
+        struct BindingGlx
+        {
+            XrStructureType type;
+            const void *next;
+            void *xDisplay;
+            uint32_t visualid;
+            void *glxFBConfig;
+            unsigned long glxDrawable;
+            void *glxContext;
+        };
+        struct ImageGl
+        {
+            XrStructureType type;
+            void *next;
+            uint32_t image;
+        };
+        struct ReqGl
+        {
+            XrStructureType type;
+            void *next;
+            XrVersion minApiVersionSupported, maxApiVersionSupported;
+        };
+        typedef XrResult(XRAPI_PTR *PfnGlReq)(XrInstance, XrSystemId, ReqGl *);
+        typedef XrResult(XRAPI_PTR *PfnEnumRates)(XrSession, uint32_t, uint32_t *, float *);
+        typedef XrResult(XRAPI_PTR *PfnGetRate)(XrSession, float *);
+
+        struct Api
+        {
+            void *lib = nullptr;
+            PFN_xrGetInstanceProcAddr gipa = nullptr;
+#define X(name) PFN_##name name = nullptr;
+            SVR_XR_FUNCS(X)
+#undef X
+            PfnGlReq glReq = nullptr;
+            PfnEnumRates enumRates = nullptr;
+            PfnGetRate getRate = nullptr;
+        } a;
+
+        struct Chain
+        {
+            XrSwapchain chain = XR_NULL_HANDLE;
+            std::vector<uint32_t> images;
+            uint32_t index = 0;
+            bool acquired = false;
+        };
+
+        struct Actions
+        {
+            XrActionSet set = XR_NULL_HANDLE;
+            XrPath hands[2] = {XR_NULL_PATH, XR_NULL_PATH};
+            XrAction stick = XR_NULL_HANDLE, stickClick = XR_NULL_HANDLE, bumper = XR_NULL_HANDLE, trigger = XR_NULL_HANDLE, haptic = XR_NULL_HANDLE;
+            XrAction a = XR_NULL_HANDLE, b = XR_NULL_HANDLE, x = XR_NULL_HANDLE, y = XR_NULL_HANDLE, menu = XR_NULL_HANDLE;
+            XrAction up = XR_NULL_HANDLE, down = XR_NULL_HANDLE, left = XR_NULL_HANDLE, right = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+            bool attached = false;
+            double attachedAt = -1;
+            bool profilesLogged = false;
+        } g_act;
+
+        struct Host
+        {
+            XrInstance instance = XR_NULL_HANDLE;
+            XrSystemId system = XR_NULL_SYSTEM_ID;
+            XrSession session = XR_NULL_HANDLE;
+            XrSpace local = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+            std::atomic<int> state{XR_SESSION_STATE_UNKNOWN};
+            std::atomic<bool> running{false}, quit{false}, exists{false};
+            bool hasRefresh = false, hasFrameProfile = false;
+            Chain eyes[2];
+            uint32_t w = 0, h = 0;
+            int64_t format = 0;
+            // recentre: the play space = yaw(-yaw0) (local - origin)
+            float yaw0 = 0, origin[3] = {0, 0, 0};
+            bool recentrePending = true, recentred = false;
+            std::atomic<bool> recentreRequest{false};
+            double focusedSince = -1;
+            bool focused = false;
+            uint64_t index = 0;
+            // forced runs: own-clock frames in standby
+            double pacedUntil = 0, nextPaced = 0, t0 = -1;
+            // [vr-perf]
+            double perfSince = 0;
+            uint64_t frames = 0, missed = 0, submitted = 0, fresh = 0, paced = 0, gpuN = 0;
+            double waitS = 0, cpuS = 0, gpuS = 0, eyeCpuS = 0, eyeWaitS = 0;
+            double periodMs = 0;
+            int64_t lastDisplay = 0;
+            uint32_t eyeW = 0, eyeH = 0;
+            uint64_t scenes[3] = {};
+            // SAFETY
+            bool safety = false;
+            FILE *steady = nullptr;
+            double steadyFlush = 0;
+        } x;
+
+        bool ok(XrResult r, const char *what)
+        {
+            if (XR_SUCCEEDED(r))
+                return true;
+            char name[XR_MAX_RESULT_STRING_SIZE] = {};
+            if (!x.instance || !a.xrResultToString || XR_FAILED(a.xrResultToString(x.instance, r, name)))
+                std::snprintf(name, sizeof(name), "%d", static_cast<int>(r));
+            std::fprintf(stderr, "[openxr] %s failed: %s\n", what, name);
+            return false;
+        }
+
+        bool loadLoader()
+        {
+            std::string own;
+            Dl_info info{};
+            if (dladdr(reinterpret_cast<void *>(&loadLoader), &info) && info.dli_fname)
+            {
+                own = info.dli_fname;
+                own = own.substr(0, own.find_last_of('/') + 1) + "lib/libopenxr_loader.so.1";
+            }
+            const char *names[] = {own.c_str(), "libopenxr_loader.so.1", "libopenxr_loader.so"};
+            for (const char *n : names)
+                if (*n && (a.lib = dlopen(n, RTLD_NOW | RTLD_LOCAL)))
+                {
+                    std::fprintf(stderr, "[openxr] loader: %s\n", n);
+                    break;
+                }
+            if (!a.lib)
+            {
+                std::fprintf(stderr, "[openxr] no OpenXR loader (%s): the game runs flat\n", dlerror());
+                return false;
+            }
+            a.gipa = reinterpret_cast<PFN_xrGetInstanceProcAddr>(dlsym(a.lib, "xrGetInstanceProcAddr"));
+            if (!a.gipa)
+                return false;
+            a.gipa(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties", reinterpret_cast<PFN_xrVoidFunction *>(&a.xrEnumerateInstanceExtensionProperties));
+            a.gipa(XR_NULL_HANDLE, "xrCreateInstance", reinterpret_cast<PFN_xrVoidFunction *>(&a.xrCreateInstance));
+            return a.xrEnumerateInstanceExtensionProperties && a.xrCreateInstance;
+        }
+
+        bool loadFunctions()
+        {
+            bool all = true;
+#define X(name)                                                                                                          \
+    if (!a.name)                                                                                                         \
+        all &= XR_SUCCEEDED(a.gipa(x.instance, #name, reinterpret_cast<PFN_xrVoidFunction *>(&a.name))) && a.name != nullptr;
+            SVR_XR_FUNCS(X)
+#undef X
+            a.gipa(x.instance, "xrGetOpenGLGraphicsRequirementsKHR", reinterpret_cast<PFN_xrVoidFunction *>(&a.glReq));
+            if (x.hasRefresh)
+            {
+                a.gipa(x.instance, "xrEnumerateDisplayRefreshRatesFB", reinterpret_cast<PFN_xrVoidFunction *>(&a.enumRates));
+                a.gipa(x.instance, "xrGetDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction *>(&a.getRate));
+            }
+            return all && a.glReq;
+        }
+
+        XrPath toPath(const char *s)
+        {
+            XrPath p = XR_NULL_PATH;
+            a.xrStringToPath(x.instance, s, &p);
+            return p;
+        }
+
+        bool makeAction(XrAction &out, const char *name, const char *loc, XrActionType type, bool hands)
+        {
+            XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
+            ci.actionType = type;
+            std::snprintf(ci.actionName, sizeof(ci.actionName), "%s", name);
+            std::snprintf(ci.localizedActionName, sizeof(ci.localizedActionName), "%s", loc);
+            if (hands)
+            {
+                ci.countSubactionPaths = 2;
+                ci.subactionPaths = g_act.hands;
+            }
+            return ok(a.xrCreateAction(g_act.set, &ci, &out), name);
+        }
+
+        bool suggest(const std::vector<std::pair<XrAction, const char *>> &binds, const char *what)
+        {
+            std::vector<XrActionSuggestedBinding> list;
+            for (const auto &[act, path] : binds)
+                list.push_back({act, toPath(path)});
+            XrInteractionProfileSuggestedBinding s{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            s.interactionProfile = toPath("/interaction_profiles/valve/frame_controller_valve");
+            s.suggestedBindings = list.data();
+            s.countSuggestedBindings = static_cast<uint32_t>(list.size());
+            const XrResult r = a.xrSuggestInteractionProfileBindings(x.instance, &s);
+            char name[XR_MAX_RESULT_STRING_SIZE] = {};
+            if (XR_FAILED(a.xrResultToString(x.instance, r, name)))
+                std::snprintf(name, sizeof(name), "%d", static_cast<int>(r));
+            std::fprintf(stderr, "[openxr] suggest /interaction_profiles/valve/frame_controller_valve (%zu bindings, %s): %s\n", list.size(), what, name);
+            return XR_SUCCEEDED(r);
+        }
+
+        bool makeActions()
+        {
+            XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+            std::snprintf(si.actionSetName, sizeof(si.actionSetName), "gamepad");
+            std::snprintf(si.localizedActionSetName, sizeof(si.localizedActionSetName), "Gamepad");
+            if (!ok(a.xrCreateActionSet(x.instance, &si, &g_act.set), "xrCreateActionSet"))
+                return false;
+            g_act.hands[0] = toPath("/user/hand/left");
+            g_act.hands[1] = toPath("/user/hand/right");
+            const XrActionType B = XR_ACTION_TYPE_BOOLEAN_INPUT, F = XR_ACTION_TYPE_FLOAT_INPUT, V = XR_ACTION_TYPE_VECTOR2F_INPUT;
+            const bool made = makeAction(g_act.stick, "stick", "Sticks", V, true) && makeAction(g_act.stickClick, "stick_click", "Stick Clicks (L3, R3)", B, true) &&
+                              makeAction(g_act.bumper, "bumper", "Bumpers (L1, R1)", B, true) && makeAction(g_act.trigger, "trigger", "Triggers (L2, R2)", F, true) &&
+                              makeAction(g_act.haptic, "rumble", "Rumble", XR_ACTION_TYPE_VIBRATION_OUTPUT, true) &&
+                              makeAction(g_act.a, "cross", "Cross", B, false) && makeAction(g_act.b, "circle", "Circle", B, false) &&
+                              makeAction(g_act.x, "square", "Square", B, false) && makeAction(g_act.y, "triangle", "Triangle", B, false) &&
+                              makeAction(g_act.menu, "start", "Start", B, false) && makeAction(g_act.view, "select", "Select (Hold to Recentre)", B, false) &&
+                              makeAction(g_act.up, "dpad_up", "D-Pad Up", B, false) && makeAction(g_act.down, "dpad_down", "D-Pad Down", B, false) &&
+                              makeAction(g_act.left, "dpad_left", "D-Pad Left", B, false) && makeAction(g_act.right, "dpad_right", "D-Pad Right", B, false);
+            if (!made)
+            {
+                std::fprintf(stderr, "[openxr] controller actions unavailable (an action wasn't made)\n");
+                return false;
+            }
+            // Every path is in tools/steam_frame/check_xr_bindings.py's list for the Frame profile (A, B, X, Y and Menu on the
+            // right only, View and the D-pad on the left only).
+            std::vector<std::pair<XrAction, const char *>> binds = {
+                {g_act.stick, "/user/hand/left/input/thumbstick"},       {g_act.stick, "/user/hand/right/input/thumbstick"},
+                {g_act.bumper, "/user/hand/left/input/bumper/click"},    {g_act.bumper, "/user/hand/right/input/bumper/click"},
+                {g_act.trigger, "/user/hand/left/input/trigger/value"},  {g_act.trigger, "/user/hand/right/input/trigger/value"},
+                {g_act.haptic, "/user/hand/left/output/haptic"},         {g_act.haptic, "/user/hand/right/output/haptic"},
+                {g_act.a, "/user/hand/right/input/a/click"},             {g_act.b, "/user/hand/right/input/b/click"},
+                {g_act.x, "/user/hand/right/input/x/click"},             {g_act.y, "/user/hand/right/input/y/click"},
+                {g_act.menu, "/user/hand/right/input/menu/click"},       {g_act.view, "/user/hand/left/input/view/click"},
+                {g_act.up, "/user/hand/left/input/dpad_up/click"},       {g_act.down, "/user/hand/left/input/dpad_down/click"},
+                {g_act.left, "/user/hand/left/input/dpad_left/click"},   {g_act.right, "/user/hand/left/input/dpad_right/click"},
+            };
+            auto clicks = binds;
+            clicks.push_back({g_act.stickClick, "/user/hand/left/input/thumbstick/click"});
+            clicks.push_back({g_act.stickClick, "/user/hand/right/input/thumbstick/click"});
+            if (!suggest(clicks, "with the stick clicks") && !suggest(binds, "without the stick clicks"))
+            {
+                std::fprintf(stderr, "[openxr] controller actions unavailable (the Frame profile refused)\n");
+                return false;
+            }
+            return true;
+        }
+
+        void logProfiles(const char *why)
+        {
+            if (!g_act.attached)
+                return;
+            std::string line;
+            for (int h = 0; h < 2; ++h)
+            {
+                XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
+                char name[XR_MAX_PATH_LENGTH] = "none";
+                uint32_t n = 0;
+                const XrResult r = a.xrGetCurrentInteractionProfile(x.session, g_act.hands[h], &st);
+                if (XR_FAILED(r))
+                    std::snprintf(name, sizeof(name), "error %d", static_cast<int>(r));
+                else if (st.interactionProfile != XR_NULL_PATH)
+                    a.xrPathToString(x.instance, st.interactionProfile, sizeof(name), &n, name);
+                line += h == 0 ? " left " : ", right ";
+                line += name;
+            }
+            std::fprintf(stderr, "[openxr] active interaction profile (%s):%s\n", why, line.c_str());
+        }
+
+        // ---- the pad (eye thread writes, input thread reads) ----
+        std::mutex g_padMutex;
+        uint32_t g_padButtons = 0;
+        float g_padAxes[4] = {};
+        bool g_padLive = false;
+        struct PadLoop
+        {
+            bool live = false;
+            uint32_t armed = 0;
+            uint32_t last = 0;
+            int logged = 0;
+            double viewSince = -1;
+            bool viewFired = false;
+            bool triggers[2] = {};
+        } g_pl;
+
+        void haptic(int hand, float amplitude, double seconds)
+        {
+            if (!g_act.attached || !g_act.haptic)
+                return;
+            XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
+            v.amplitude = amplitude;
+            v.duration = static_cast<XrDuration>(seconds * 1e9);
+            v.frequency = XR_FREQUENCY_UNSPECIFIED;
+            XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+            hi.action = g_act.haptic;
+            hi.subactionPath = g_act.hands[hand];
+            a.xrApplyHapticFeedback(x.session, &hi, reinterpret_cast<const XrHapticBaseHeader *>(&v));
+        }
+
+        void readPad(bool live, double now)
+        {
+            uint32_t b = 0;
+            float axes[4] = {};
+            if (g_act.attached)
+            {
+                XrActiveActionSet as{g_act.set, XR_NULL_PATH};
+                XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
+                si.countActiveActionSets = 1;
+                si.activeActionSets = &as;
+                a.xrSyncActions(x.session, &si);
+                XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+                const auto boolean = [&](XrAction act, int hand)
+                {
+                    gi.action = act;
+                    gi.subactionPath = hand >= 0 ? g_act.hands[hand] : XR_NULL_PATH;
+                    XrActionStateBoolean s{XR_TYPE_ACTION_STATE_BOOLEAN};
+                    return XR_SUCCEEDED(a.xrGetActionStateBoolean(x.session, &gi, &s)) && s.isActive && s.currentState;
+                };
+                const auto scalar = [&](XrAction act, int hand)
+                {
+                    gi.action = act;
+                    gi.subactionPath = g_act.hands[hand];
+                    XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
+                    return XR_SUCCEEDED(a.xrGetActionStateFloat(x.session, &gi, &s)) && s.isActive ? s.currentState : 0.0f;
+                };
+                const auto vec = [&](int hand, float &vx, float &vy)
+                {
+                    gi.action = g_act.stick;
+                    gi.subactionPath = g_act.hands[hand];
+                    XrActionStateVector2f s{XR_TYPE_ACTION_STATE_VECTOR2F};
+                    vx = vy = 0.0f;
+                    if (XR_SUCCEEDED(a.xrGetActionStateVector2f(x.session, &gi, &s)) && s.isActive)
+                        vx = s.currentState.x, vy = s.currentState.y;
+                };
+                if (boolean(g_act.a, -1)) b |= kCross;
+                if (boolean(g_act.b, -1)) b |= kCircle;
+                if (boolean(g_act.x, -1)) b |= kSquare;
+                if (boolean(g_act.y, -1)) b |= kTriangle;
+                if (boolean(g_act.menu, -1)) b |= kStart;
+                if (boolean(g_act.view, -1)) b |= kSelect;
+                if (boolean(g_act.up, -1)) b |= kUp;
+                if (boolean(g_act.down, -1)) b |= kDown;
+                if (boolean(g_act.left, -1)) b |= kLeft;
+                if (boolean(g_act.right, -1)) b |= kRight;
+                if (boolean(g_act.bumper, 0)) b |= kL1;
+                if (boolean(g_act.bumper, 1)) b |= kR1;
+                if (boolean(g_act.stickClick, 0)) b |= kL3;
+                if (boolean(g_act.stickClick, 1)) b |= kR3;
+                for (int h = 0; h < 2; ++h)
+                {
+                    const float t = scalar(g_act.trigger, h);
+                    g_pl.triggers[h] = g_pl.triggers[h] ? t > 0.35f : t > 0.55f;
+                    if (g_pl.triggers[h])
+                        b |= h == 0 ? kL2 : kR2;
+                }
+                float lx, ly, rx, ry;
+                vec(0, lx, ly);
+                vec(1, rx, ry);
+                axes[0] = lx, axes[1] = -ly, axes[2] = rx, axes[3] = -ry; // OpenXR's y up -> the pad's y down
+                if (!g_act.profilesLogged && now - g_act.attachedAt > 2.0)
+                {
+                    g_act.profilesLogged = true;
+                    logProfiles("2 s after attaching");
+                }
+            }
+            // View held 1 s: recentre (its press still reaches the game as Select), with the system buzz on both hands.
+            if (b & kSelect)
+            {
+                if (g_pl.viewSince < 0)
+                    g_pl.viewSince = now;
+                if (!g_pl.viewFired && now - g_pl.viewSince >= 1.0)
+                {
+                    g_pl.viewFired = true;
+                    x.recentreRequest = true;
+                    haptic(0, 0.6f, 0.08);
+                    haptic(1, 0.6f, 0.08);
+                    std::fprintf(stderr, "[vr] recentre: View held 1 s\n");
+                }
+            }
+            else
+                g_pl.viewSince = -1, g_pl.viewFired = false;
+            // Live input: a control acts only once it's been seen released since input went live.
+            if (!live)
+            {
+                g_pl.live = false;
+                g_pl.armed = 0;
+            }
+            else
+            {
+                if (!g_pl.live)
+                {
+                    g_pl.live = true;
+                    g_pl.armed = 0;
+                }
+                g_pl.armed |= ~b;
+                b &= g_pl.armed;
+            }
+            if (b != g_pl.last && g_pl.logged < 60)
+            {
+                ++g_pl.logged;
+                std::fprintf(stderr, "[vr-pad] buttons %04x axes %+.2f %+.2f %+.2f %+.2f%s\n", b, axes[0], axes[1], axes[2], axes[3], live ? "" : " (not live)");
+            }
+            g_pl.last = b;
+            std::lock_guard<std::mutex> lock(g_padMutex);
+            g_padButtons = live ? b : 0u;
+            for (int i = 0; i < 4; ++i)
+                g_padAxes[i] = live ? axes[i] : 0.0f;
+            g_padLive = live;
+        }
+
+        // ---- the scripted head (forced runs) ----
+        // 30 s cycle (as God Hand's round 15): 4 s still; 12 s smooth (yaw 40 degrees either way every 4 s, pitch 12
+        // every 5.3 s); 12 s of sharp turns (50 to 80 degrees in 0.3 s, held 1.2 s between); 2 s still.
+        void headPath(double t, double &yaw, double &pitch)
+        {
+            const double c = std::fmod(std::max(0.0, t), 30.0);
+            yaw = pitch = 0;
+            if (c >= 4.0 && c < 16.0)
+            {
+                const double u = c - 4.0;
+                yaw = 40.0 * std::sin(2.0 * kPi * u / 4.0);
+                pitch = 12.0 * std::sin(2.0 * kPi * u / 5.3);
+            }
+            else if (c >= 16.0 && c < 28.0)
+            {
+                static const double stops[] = {0, 50, -30, 40, -40, 20, -30, 30, 0};
+                const double u = c - 16.0;
+                const int k = std::min(7, static_cast<int>(u / 1.5));
+                const double v = std::clamp((u - 1.5 * k) / 0.3, 0.0, 1.0);
+                const double s = v * v * v * (10.0 - 15.0 * v + 6.0 * v * v);
+                yaw = stops[k] + (stops[k + 1] - stops[k]) * s;
+            }
+        }
+        // A synthetic head in the local space: a neck pivot 1.5 m up, the eyes 11 cm above and 8 cm in front of it.
+        void syntheticHead(double t, float q[4], float pos[3])
+        {
+            const Settings &s = settings();
+            double yaw = s.diagYaw, pitch = s.diagPitch;
+            if (const char *list = env("SOTC_VR_DIAG_YAW_LIST")) // "<deg>,<deg>,...[:<seconds each>]" (eye dumps at several yaws)
+            {
+                std::vector<double> yaws;
+                double each = 6.0;
+                const char *p = list;
+                while (*p && *p != ':')
+                {
+                    yaws.push_back(std::atof(p));
+                    while (*p && *p != ',' && *p != ':')
+                        ++p;
+                    if (*p == ',')
+                        ++p;
+                }
+                if (*p == ':')
+                    each = std::max(0.5, std::atof(p + 1));
+                if (!yaws.empty())
+                    yaw += yaws[static_cast<size_t>(std::max(0.0, t) / each) % yaws.size()];
+            }
+            if (s.headPath)
+            {
+                double hy, hp;
+                headPath(t, hy, hp);
+                yaw += hy, pitch += hp;
+            }
+            const double y = yaw * kPi / 180.0, p = pitch * kPi / 180.0;
+            const double cy = std::cos(y / 2), sy = std::sin(y / 2), cp = std::cos(p / 2), sp = std::sin(p / 2);
+            q[0] = static_cast<float>(cy * sp), q[1] = static_cast<float>(sy * cp), q[2] = static_cast<float>(-sy * sp), q[3] = static_cast<float>(cy * cp);
+            const float neck[3] = {0.0f, 0.11f, -0.08f};
+            float off[3];
+            quatRotate(q, neck, off);
+            pos[0] = off[0], pos[1] = 1.5f + off[1], pos[2] = off[2];
+        }
+
+        void tripSafety(int state)
+        {
+            if (x.safety)
+                return;
+            x.safety = true;
+            for (int i = 0; i < 3; ++i)
+                std::fprintf(stderr, "[vr] SAFETY: session state %d (someone may be wearing the headset) during a test run: the run stops now\n", state);
+            std::fflush(stderr);
+            if (x.session)
+                a.xrRequestExitSession(x.session);
+            x.quit = true;
+        }
+
+        void pollEvents()
+        {
+            XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
+            while (a.xrPollEvent(x.instance, &ev) == XR_SUCCESS)
+            {
+                if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
+                {
+                    const auto *sc = reinterpret_cast<const XrEventDataSessionStateChanged *>(&ev);
+                    x.state = sc->state;
+                    std::fprintf(stderr, "[vr] session state %d\n", static_cast<int>(sc->state));
+                    if (sc->state == XR_SESSION_STATE_READY)
+                    {
+                        XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+                        bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                        if (ok(a.xrBeginSession(x.session, &bi), "xrBeginSession"))
+                            x.running = true;
+                    }
+                    else if (sc->state == XR_SESSION_STATE_STOPPING)
+                    {
+                        a.xrEndSession(x.session);
+                        x.running = false;
+                    }
+                    else if (sc->state == XR_SESSION_STATE_EXITING || sc->state == XR_SESSION_STATE_LOSS_PENDING)
+                    {
+                        x.running = false;
+                        x.quit = true;
+                    }
+                    if ((sc->state == XR_SESSION_STATE_VISIBLE || sc->state == XR_SESSION_STATE_FOCUSED) && testRun())
+                        tripSafety(static_cast<int>(sc->state));
+                    x.focusedSince = sc->state == XR_SESSION_STATE_FOCUSED ? nowS() : -1.0;
+                }
+                else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED)
+                    logProfiles("changed");
+                else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING)
+                    x.recentrePending = true; // a system recentre: taken the same way
+                else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
+                    x.quit = true;
+                ev = {XR_TYPE_EVENT_DATA_BUFFER};
+            }
+        }
+
+        // The head's local pose into the recentred play space.
+        void toPlay(const float qIn[4], const float pIn[3], float qOut[4], float pOut[3])
+        {
+            float qy[4];
+            quatYaw(-x.yaw0, qy);
+            quatMul(qy, qIn, qOut);
+            const float d[3] = {pIn[0] - x.origin[0], pIn[1] - x.origin[1], pIn[2] - x.origin[2]};
+            quatRotate(qy, d, pOut);
+        }
+
+        void perfLine(double now)
+        {
+            const double span = now - x.perfSince;
+            if (x.perfSince <= 0 || span < 10.0)
+                return;
+            const double n = std::max<double>(1.0, static_cast<double>(x.frames));
+            // GPU: that frame's timestamps (begin of the first eye to the end of the last copy), read 3 frames later.
+            std::fprintf(stderr,
+                         "[vr-perf] fps=%.1f missed=%llu cpu=%.2fms gpu=%.2fms wait=%.2fms eye=%ux%u period=%.2fms fresh=%.1f/s submitted=%llu paced=%llu "
+                         "scenes play %llu cinema %llu flat %llu | thread cpu %.2fms\n",
+                         x.frames / span, static_cast<unsigned long long>(x.missed), x.eyeCpuS / n * 1e3, x.gpuN ? x.gpuS / static_cast<double>(x.gpuN) * 1e3 : 0.0,
+                         x.waitS / n * 1e3, x.eyeW, x.eyeH, x.periodMs, x.fresh / span, static_cast<unsigned long long>(x.submitted),
+                         static_cast<unsigned long long>(x.paced), static_cast<unsigned long long>(x.scenes[0]), static_cast<unsigned long long>(x.scenes[1]),
+                         static_cast<unsigned long long>(x.scenes[2]), x.cpuS / n * 1e3);
+            x.perfSince = now;
+            x.frames = x.missed = x.submitted = x.fresh = x.paced = x.gpuN = 0;
+            x.waitS = x.cpuS = x.gpuS = x.eyeCpuS = x.eyeWaitS = 0;
+            x.scenes[0] = x.scenes[1] = x.scenes[2] = 0;
+        }
+
+        // ---- GLX (the binding), through libGL's own exports ----
+        struct Glx
+        {
+            void *(*getCurrentDisplay)() = nullptr;
+            void *(*getCurrentContext)() = nullptr;
+            unsigned long (*getCurrentDrawable)() = nullptr;
+            int (*queryDrawable)(void *, unsigned long, int, unsigned int *) = nullptr;
+            int (*queryContext)(void *, void *, int, int *) = nullptr;
+            void **(*chooseFBConfig)(void *, int, const int *, int *) = nullptr;
+            void *(*getVisualFromFBConfig)(void *, void *) = nullptr;
+        };
+        bool glxBinding(BindingGlx &b)
+        {
+            void *gl = dlopen("libGL.so.1", RTLD_NOW | RTLD_NOLOAD);
+            if (!gl)
+                gl = dlopen("libGL.so.1", RTLD_NOW);
+            if (!gl)
+            {
+                std::fprintf(stderr, "[openxr] no libGL.so.1 for the GLX binding\n");
+                return false;
+            }
+            Glx g;
+            g.getCurrentDisplay = reinterpret_cast<void *(*)()>(dlsym(gl, "glXGetCurrentDisplay"));
+            g.getCurrentContext = reinterpret_cast<void *(*)()>(dlsym(gl, "glXGetCurrentContext"));
+            g.getCurrentDrawable = reinterpret_cast<unsigned long (*)()>(dlsym(gl, "glXGetCurrentDrawable"));
+            g.queryDrawable = reinterpret_cast<int (*)(void *, unsigned long, int, unsigned int *)>(dlsym(gl, "glXQueryDrawable"));
+            g.queryContext = reinterpret_cast<int (*)(void *, void *, int, int *)>(dlsym(gl, "glXQueryContext"));
+            g.chooseFBConfig = reinterpret_cast<void **(*)(void *, int, const int *, int *)>(dlsym(gl, "glXChooseFBConfig"));
+            g.getVisualFromFBConfig = reinterpret_cast<void *(*)(void *, void *)>(dlsym(gl, "glXGetVisualFromFBConfig"));
+            if (!g.getCurrentDisplay || !g.getCurrentContext || !g.getCurrentDrawable || !g.chooseFBConfig)
+                return false;
+            b = BindingGlx{};
+            b.type = kBindingGlx;
+            b.xDisplay = g.getCurrentDisplay();
+            b.glxContext = g.getCurrentContext();
+            b.glxDrawable = g.getCurrentDrawable();
+            if (!b.xDisplay || !b.glxContext)
+            {
+                std::fprintf(stderr, "[openxr] the renderer's context isn't a GLX one (display %p, context %p): no session\n", b.xDisplay, b.glxContext);
+                return false;
+            }
+            // The FBConfig from the drawable (Zink's glXQueryContext(GLX_FBCONFIG_ID) reads -1: performance-and-graphics.md).
+            constexpr int kFbConfigId = 0x8013, kScreen = 0x800C;
+            unsigned int id = 0;
+            if (g.queryDrawable)
+                g.queryDrawable(b.xDisplay, b.glxDrawable, kFbConfigId, &id);
+            int ctxId = -1, screen = 0;
+            if (g.queryContext)
+            {
+                g.queryContext(b.xDisplay, b.glxContext, kFbConfigId, &ctxId);
+                g.queryContext(b.xDisplay, b.glxContext, kScreen, &screen);
+            }
+            const int attrs[] = {kFbConfigId, static_cast<int>(id ? id : static_cast<unsigned int>(std::max(ctxId, 0))), 0};
+            int count = 0;
+            void **configs = (id || ctxId > 0) ? g.chooseFBConfig(b.xDisplay, screen, attrs, &count) : nullptr;
+            if (configs && count > 0)
+            {
+                b.glxFBConfig = configs[0];
+                if (g.getVisualFromFBConfig)
+                    if (void *vi = g.getVisualFromFBConfig(b.xDisplay, configs[0]))
+                    {
+                        struct XVisualInfoHead
+                        {
+                            void *visual;
+                            unsigned long visualid;
+                        };
+                        b.visualid = static_cast<uint32_t>(static_cast<XVisualInfoHead *>(vi)->visualid);
+                    }
+            }
+            std::fprintf(stderr, "[openxr] GLX binding: display %p context %p drawable 0x%lx, FBConfig id %u from the drawable (context's %d), %d matched, visual 0x%x\n",
+                         b.xDisplay, b.glxContext, b.glxDrawable, id, ctxId, count, b.visualid);
+            return true;
+        }
+    }
+
+    bool start(uint32_t &eyeW, uint32_t &eyeH)
+    {
+        if (!enabled() || !loadLoader())
+            return false;
+        uint32_t n = 0;
+        if (XR_FAILED(a.xrEnumerateInstanceExtensionProperties(nullptr, 0, &n, nullptr)))
+            return false;
+        std::vector<XrExtensionProperties> ext(n, {XR_TYPE_EXTENSION_PROPERTIES});
+        a.xrEnumerateInstanceExtensionProperties(nullptr, n, &n, ext.data());
+        const auto offered = [&](const char *name)
+        {
+            for (const auto &e : ext)
+                if (!std::strcmp(e.extensionName, name))
+                    return true;
+            return false;
+        };
+        if (!offered("XR_KHR_opengl_enable"))
+        {
+            std::fprintf(stderr, "[openxr] the runtime has no XR_KHR_opengl_enable: the game runs flat\n");
+            return false;
+        }
+        std::vector<const char *> on{"XR_KHR_opengl_enable"};
+        x.hasRefresh = offered("XR_FB_display_refresh_rate");
+        if (x.hasRefresh)
+            on.push_back("XR_FB_display_refresh_rate");
+        x.hasFrameProfile = offered("XR_VALVE_frame_controller_interaction");
+        if (x.hasFrameProfile)
+            on.push_back("XR_VALVE_frame_controller_interaction");
+        else
+            std::fprintf(stderr, "[openxr] the runtime has no XR_VALVE_frame_controller_interaction: no controller actions\n");
+        XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
+        std::snprintf(ci.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "SotC Frame VR");
+        std::snprintf(ci.applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "celosia");
+        ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+        ci.enabledExtensionCount = static_cast<uint32_t>(on.size());
+        ci.enabledExtensionNames = on.data();
+        if (!ok(a.xrCreateInstance(&ci, &x.instance), "xrCreateInstance"))
+            return false;
+        if (!loadFunctions())
+        {
+            std::fprintf(stderr, "[openxr] the runtime is missing a function this build uses\n");
+            return false;
+        }
+        XrInstanceProperties props{XR_TYPE_INSTANCE_PROPERTIES};
+        a.xrGetInstanceProperties(x.instance, &props);
+        std::fprintf(stderr, "[openxr] runtime %s %u.%u.%u, %u extensions offered\n", props.runtimeName, static_cast<unsigned>(XR_VERSION_MAJOR(props.runtimeVersion)),
+                     static_cast<unsigned>(XR_VERSION_MINOR(props.runtimeVersion)), static_cast<unsigned>(XR_VERSION_PATCH(props.runtimeVersion)), n);
+        XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};
+        si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+        if (!ok(a.xrGetSystem(x.instance, &si, &x.system), "xrGetSystem"))
+            return false;
+        ReqGl req{kReqGl, nullptr, 0, 0};
+        if (!ok(a.glReq(x.instance, x.system, &req), "xrGetOpenGLGraphicsRequirementsKHR"))
+            return false;
+        std::fprintf(stderr, "[openxr] OpenGL %u.%u to %u.%u\n", static_cast<unsigned>(XR_VERSION_MAJOR(req.minApiVersionSupported)),
+                     static_cast<unsigned>(XR_VERSION_MINOR(req.minApiVersionSupported)), static_cast<unsigned>(XR_VERSION_MAJOR(req.maxApiVersionSupported)),
+                     static_cast<unsigned>(XR_VERSION_MINOR(req.maxApiVersionSupported)));
+        BindingGlx binding{};
+        if (!glxBinding(binding))
+            return false;
+        XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
+        sci.next = &binding;
+        sci.systemId = x.system;
+        if (!ok(a.xrCreateSession(x.instance, &sci, &x.session), "xrCreateSession"))
+            return false;
+        x.exists = true;
+        std::fprintf(stderr, "[openxr] session on the native renderer's GL context\n");
+        XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        rs.poseInReferenceSpace.orientation.w = 1.0f;
+        rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        if (!ok(a.xrCreateReferenceSpace(x.session, &rs, &x.local), "LOCAL space"))
+            return false;
+        rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+        ok(a.xrCreateReferenceSpace(x.session, &rs, &x.view), "VIEW space");
+        // Eye size: square images at eye_size (1440 by default: Measured in docs/VR_ARCHITECTURE.md), clamped.
+        uint32_t vc = 0;
+        a.xrEnumerateViewConfigurationViews(x.instance, x.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &vc, nullptr);
+        std::vector<XrViewConfigurationView> views(vc, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+        a.xrEnumerateViewConfigurationViews(x.instance, x.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, vc, &vc, views.data());
+        if (vc < 2)
+            return false;
+        const uint32_t want = settings().eyeSize ? settings().eyeSize : 1440u;
+        x.w = std::min(want, views[0].maxImageRectWidth);
+        x.h = std::min(want, views[0].maxImageRectHeight);
+        std::fprintf(stderr, "[openxr] eyes: recommended %ux%u, max %ux%u; drawing %ux%u\n", views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight,
+                     views[0].maxImageRectWidth, views[0].maxImageRectHeight, x.w, x.h);
+        uint32_t fc = 0;
+        a.xrEnumerateSwapchainFormats(x.session, 0, &fc, nullptr);
+        std::vector<int64_t> formats(fc);
+        a.xrEnumerateSwapchainFormats(x.session, fc, &fc, formats.data());
+        std::string list;
+        for (int64_t f : formats)
+            list += " 0x" + [&] { char b[16]; std::snprintf(b, sizeof b, "%llx", static_cast<long long>(f)); return std::string(b); }();
+        const int64_t srgb = 0x8C43, rgba8 = 0x8058;
+        x.format = std::find(formats.begin(), formats.end(), srgb) != formats.end() ? srgb : std::find(formats.begin(), formats.end(), rgba8) != formats.end() ? rgba8 : (fc ? formats[0] : 0);
+        std::fprintf(stderr, "[openxr] swapchain formats:%s; using 0x%llx (the pictures are gamma-encoded: copied raw, framebuffer sRGB off)\n", list.c_str(),
+                     static_cast<long long>(x.format));
+        for (int e = 0; e < 2; ++e)
+        {
+            XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+            sc.format = x.format;
+            sc.sampleCount = 1;
+            sc.width = x.w;
+            sc.height = x.h;
+            sc.faceCount = 1;
+            sc.arraySize = 1;
+            sc.mipCount = 1;
+            if (!ok(a.xrCreateSwapchain(x.session, &sc, &x.eyes[e].chain), "xrCreateSwapchain"))
+                return false;
+            uint32_t ic = 0;
+            a.xrEnumerateSwapchainImages(x.eyes[e].chain, 0, &ic, nullptr);
+            std::vector<ImageGl> imgs(ic, ImageGl{kImageGl, nullptr, 0});
+            a.xrEnumerateSwapchainImages(x.eyes[e].chain, ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader *>(imgs.data()));
+            for (const ImageGl &im : imgs)
+                x.eyes[e].images.push_back(im.image);
+        }
+        std::fprintf(stderr, "[openxr] two eye swapchains, %zu images each\n", x.eyes[0].images.size());
+        if (x.hasFrameProfile && makeActions())
+        {
+            XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+            ai.countActionSets = 1;
+            ai.actionSets = &g_act.set;
+            if (ok(a.xrAttachSessionActionSets(x.session, &ai), "xrAttachSessionActionSets"))
+            {
+                g_act.attached = true;
+                g_act.attachedAt = nowS();
+                std::fprintf(stderr, "[openxr] controller actions attached\n");
+            }
+        }
+        if (x.hasRefresh && a.getRate)
+        {
+            float rate = 0;
+            if (XR_SUCCEEDED(a.getRate(x.session, &rate)))
+                std::fprintf(stderr, "[openxr] display refresh %.1f Hz (the per-app SteamVR setting decides; no request made)\n", rate);
+        }
+        const Settings &s = settings();
+        std::fprintf(stderr, "[vr] settings: world_scale %.2f head_translation %.2f level_pitch %d hud_distance %.2f hud_fov %.0f cinema %.1f m x %.1f m at %.1f m "
+                             "(cutscenes %s) eye %s%s%s\n",
+                     s.worldScale, s.headTranslation, s.levelPitch ? 1 : 0, s.hudDistance, s.hudFovDeg, s.cinemaWidth, s.cinemaWidth * 0.75f, s.cinemaDistance,
+                     s.cinema ? "cinema" : "immersive", s.eyeMode == EyeMode::Identity ? "identity" : "gameplay", s.forceRender ? ", forced render" : "",
+                     s.headPath ? ", scripted head" : "");
+        if (testRun())
+            std::fprintf(stderr, "[vr] test run: it stops if the session goes visible or focused (someone may be wearing the headset)\n");
+        eyeW = x.w;
+        eyeH = x.h;
+        x.eyeW = x.w, x.eyeH = x.h;
+        x.perfSince = nowS();
+        return true;
+    }
+
+    bool running() { return x.exists; }
+    bool quit() { return x.quit.load(); }
+
+    bool beginFrame(Frame &f)
+    {
+        f = Frame{};
+        if (!x.session)
+            return false;
+        pollEvents();
+        if (x.quit)
+            return false;
+        const Settings &s = settings();
+        const double now = nowS();
+        f.now = now;
+        if (!x.running)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return false;
+        }
+        perfLine(now);
+        // A forced run in standby: own-clock frames for force_hz between the runtime's (about 10 a second there).
+        if (s.forceRender && s.forceHz > 0 && now < x.pacedUntil)
+        {
+            const double period = 1.0 / s.forceHz;
+            if (x.nextPaced > now)
+            {
+                const double waitStart = nowS();
+                std::this_thread::sleep_for(std::chrono::duration<double>(x.nextPaced - now));
+                x.waitS += nowS() - waitStart;
+            }
+            x.nextPaced = std::max(x.nextPaced + period, nowS());
+            f.paced = true;
+            f.render = true;
+            f.focused = false;
+            f.period = static_cast<int64_t>(period * 1e9);
+            ++x.paced;
+        }
+        else
+        {
+            XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
+            XrFrameState fs{XR_TYPE_FRAME_STATE};
+            const double waitStart = nowS();
+            if (!ok(a.xrWaitFrame(x.session, &wi, &fs), "xrWaitFrame"))
+                return false;
+            x.waitS += nowS() - waitStart;
+            XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
+            if (!ok(a.xrBeginFrame(x.session, &bi), "xrBeginFrame"))
+                return false;
+            f.submit = true;
+            f.displayTime = fs.predictedDisplayTime;
+            f.period = fs.predictedDisplayPeriod;
+            f.render = fs.shouldRender || s.forceRender;
+            x.periodMs = fs.predictedDisplayPeriod / 1e6;
+            if (x.lastDisplay && fs.predictedDisplayPeriod > 0)
+            {
+                const double steps = static_cast<double>(fs.predictedDisplayTime - x.lastDisplay) / static_cast<double>(fs.predictedDisplayPeriod);
+                if (steps > 1.5)
+                    x.missed += static_cast<uint64_t>(steps - 0.5);
+            }
+            x.lastDisplay = fs.predictedDisplayTime;
+            if (s.forceRender && !fs.shouldRender && s.forceHz > 0)
+            {
+                x.pacedUntil = now + 2.0;
+                x.nextPaced = nowS() + 1.0 / s.forceHz;
+            }
+        }
+        // Focus.
+        const int state = x.state.load();
+        x.focused = state == XR_SESSION_STATE_FOCUSED;
+        f.focused = x.focused;
+        // The head.
+        float headQ[4] = {0, 0, 0, 1}, headP[3] = {0, 1.5f, 0};
+        XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+        bool located = false;
+        if (f.submit && !s.forceRender)
+        {
+            XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+            li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            li.displayTime = f.displayTime;
+            li.space = x.local;
+            XrViewState vs{XR_TYPE_VIEW_STATE};
+            uint32_t vn = 0;
+            if (XR_SUCCEEDED(a.xrLocateViews(x.session, &li, &vs, 2, &vn, views)) && vn == 2 &&
+                (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) && (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT))
+            {
+                located = true;
+                // the head: the eyes' middle, their orientation
+                for (int i = 0; i < 3; ++i)
+                    headP[i] = 0.5f * ((&views[0].pose.position.x)[i] + (&views[1].pose.position.x)[i]);
+                std::memcpy(headQ, &views[0].pose.orientation, sizeof(headQ));
+                static bool fovLogged = false;
+                if (!fovLogged)
+                {
+                    fovLogged = true;
+                    for (int e = 0; e < 2; ++e)
+                        std::fprintf(stderr, "[vr] eye %d fov L %.3f R %.3f U %.3f D %.3f rad, at %.4f %.4f %.4f\n", e, views[e].fov.angleLeft, views[e].fov.angleRight,
+                                     views[e].fov.angleUp, views[e].fov.angleDown, views[e].pose.position.x, views[e].pose.position.y, views[e].pose.position.z);
+                }
+            }
+        }
+        if (s.forceRender)
+        {
+            if (x.t0 < 0)
+                x.t0 = now;
+            syntheticHead(now - x.t0, headQ, headP);
+            for (int e = 0; e < 2; ++e)
+            {
+                const float off[3] = {e == 0 ? -0.032f : 0.032f, 0, 0};
+                float o[3];
+                quatRotate(headQ, off, o);
+                std::memcpy(&views[e].pose.orientation, headQ, sizeof(headQ));
+                views[e].pose.position = {headP[0] + o[0], headP[1] + o[1], headP[2] + o[2]};
+                views[e].fov = {e == 0 ? -1.028f : -0.885f, e == 0 ? 0.885f : 1.028f, 0.864f, -1.048f}; // the Frame's (platform.md)
+            }
+            located = true;
+        }
+        // Recentre: once the app is really in view (0.4 s focused), on View held, on a system recentre; forced runs at once.
+        if (x.recentreRequest.exchange(false))
+            x.recentrePending = true;
+        const bool inView = s.forceRender || (x.focused && x.focusedSince > 0 && now - x.focusedSince >= 0.4);
+        if (located && x.recentrePending && inView)
+        {
+            x.recentrePending = false;
+            x.yaw0 = yawOf(headQ);
+            std::memcpy(x.origin, headP, sizeof(x.origin));
+            x.recentred = true;
+            f.recentred = true;
+            std::fprintf(stderr, "[vr] recentred: yaw %.1f deg, head at %.3f %.3f %.3f\n", x.yaw0 * 180.0 / kPi, headP[0], headP[1], headP[2]);
+        }
+        if (!located)
+            f.render = false;
+        for (int e = 0; e < 2; ++e)
+        {
+            float q[4], p[3];
+            toPlay(&views[e].pose.orientation.x, &views[e].pose.position.x, q, p);
+            std::memcpy(f.eye[e].quat, q, sizeof(q));
+            std::memcpy(f.eye[e].pos, p, sizeof(p));
+            f.eye[e].fov[0] = views[e].fov.angleLeft, f.eye[e].fov[1] = views[e].fov.angleRight;
+            f.eye[e].fov[2] = views[e].fov.angleUp, f.eye[e].fov[3] = views[e].fov.angleDown;
+            if (!(f.eye[e].fov[1] > f.eye[e].fov[0]) || !(f.eye[e].fov[2] > f.eye[e].fov[3]))
+            {
+                const float fb[4] = {e == 0 ? -1.028f : -0.885f, e == 0 ? 0.885f : 1.028f, 0.864f, -1.048f};
+                std::memcpy(f.eye[e].fov, fb, sizeof(fb));
+            }
+        }
+        {
+            float q[4], p[3];
+            toPlay(headQ, headP, q, p);
+            std::memcpy(f.head.quat, q, sizeof(q));
+            std::memcpy(f.head.pos, p, sizeof(p));
+        }
+        // head_translation: the head centre's movement scaled, the eye offsets kept.
+        if (s.headTranslation != 1.0f)
+            for (int e = 0; e < 2; ++e)
+                for (int i = 0; i < 3; ++i)
+                    f.eye[e].pos[i] = f.head.pos[i] * s.headTranslation + (f.eye[e].pos[i] - f.head.pos[i]);
+        readPad(x.focused && !s.forceRender, now);
+        f.index = x.index++;
+        return true;
+    }
+
+    uint32_t acquire(int eye)
+    {
+        Chain &c = x.eyes[eye];
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        if (!ok(a.xrAcquireSwapchainImage(c.chain, &ai, &c.index), "xrAcquireSwapchainImage"))
+            return 0;
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wi.timeout = XR_INFINITE_DURATION;
+        if (!ok(a.xrWaitSwapchainImage(c.chain, &wi), "xrWaitSwapchainImage"))
+            return 0;
+        c.acquired = true;
+        return c.index < c.images.size() ? c.images[c.index] : 0;
+    }
+
+    void release(int eye)
+    {
+        Chain &c = x.eyes[eye];
+        if (!c.acquired)
+            return;
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        a.xrReleaseSwapchainImage(c.chain, &ri);
+        c.acquired = false;
+    }
+
+    void endFrame(const Frame &f, bool drawn, uint32_t w, uint32_t h)
+    {
+        ++x.frames;
+        if (!f.submit)
+            return;
+        XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+        XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        const XrCompositionLayerBaseHeader *layers[1] = {reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer)};
+        XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
+        ei.displayTime = f.displayTime;
+        ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        if (drawn)
+        {
+            // Each view with the pose it was drawn from, back in the local space (the recentre's inverse).
+            float qy[4];
+            quatYaw(x.yaw0, qy);
+            for (int e = 0; e < 2; ++e)
+            {
+                float q[4], p[3];
+                quatMul(qy, f.eye[e].quat, q);
+                quatRotate(qy, f.eye[e].pos, p);
+                pv[e].pose.orientation = {q[0], q[1], q[2], q[3]};
+                pv[e].pose.position = {p[0] + x.origin[0], p[1] + x.origin[1], p[2] + x.origin[2]};
+                pv[e].fov = {f.eye[e].fov[0], f.eye[e].fov[1], f.eye[e].fov[2], f.eye[e].fov[3]};
+                pv[e].subImage.swapchain = x.eyes[e].chain;
+                pv[e].subImage.imageRect = {{0, 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}};
+                pv[e].subImage.imageArrayIndex = 0;
+            }
+            layer.space = x.local;
+            layer.viewCount = 2;
+            layer.views = pv;
+            ei.layerCount = 1;
+            ei.layers = layers;
+            ++x.submitted;
+        }
+        ok(a.xrEndFrame(x.session, &ei), "xrEndFrame");
+    }
+
+    void notePerf(double cpuMs, double gpuMs, double waitMs, bool fresh, uint32_t, uint32_t, const char *scene)
+    {
+        x.eyeCpuS += cpuMs / 1e3;
+        x.cpuS += threadS() * 0.0; // (the thread's CPU is sampled from /proc by the run scripts)
+        if (gpuMs > 0)
+            x.gpuS += gpuMs / 1e3, ++x.gpuN;
+        x.eyeWaitS += waitMs / 1e3;
+        x.fresh += fresh ? 1u : 0u;
+        if (scene)
+            ++x.scenes[scene[0] == 'p' ? 0 : scene[0] == 'c' ? 1 : 2];
+    }
+
+    void steadyLine(const char *line)
+    {
+        const char *path = settings().steady;
+        if (!path)
+            return;
+        if (!x.steady)
+            x.steady = std::fopen(path, "w");
+        if (!x.steady)
+            return;
+        std::fputs(line, x.steady);
+        const double now = nowS();
+        if (now - x.steadyFlush > 1.0)
+            std::fflush(x.steady), x.steadyFlush = now;
+    }
+
+    void stop()
+    {
+        if (x.steady)
+            std::fclose(x.steady), x.steady = nullptr;
+        if (x.session && x.running)
+        {
+            a.xrRequestExitSession(x.session);
+            // keep polling until it stops (a second at most)
+            const double until = nowS() + 1.0;
+            while (x.running && nowS() < until)
+            {
+                pollEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        for (Chain &c : x.eyes)
+            if (c.chain)
+                a.xrDestroySwapchain(c.chain), c.chain = XR_NULL_HANDLE;
+        if (g_act.set)
+            a.xrDestroyActionSet(g_act.set), g_act = Actions{};
+        if (x.view)
+            a.xrDestroySpace(x.view), x.view = XR_NULL_HANDLE;
+        if (x.local)
+            a.xrDestroySpace(x.local), x.local = XR_NULL_HANDLE;
+        if (x.session)
+            a.xrDestroySession(x.session), x.session = XR_NULL_HANDLE;
+        if (x.instance)
+            a.xrDestroyInstance(x.instance), x.instance = XR_NULL_HANDLE;
+        x.exists = false;
+        x.running = false;
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        g_padLive = false;
+        g_padButtons = 0;
+        std::fprintf(stderr, "[vr] OpenXR shut down%s\n", x.safety ? " (SAFETY stop)" : "");
+    }
+
+    // ---------------------------------------------------------------- the game's side
+    bool held()
+    {
+        if (!enabled() || !x.exists || settings().forceRender)
+            return false;
+        const int s = x.state.load();
+        return s != XR_SESSION_STATE_FOCUSED && s != XR_SESSION_STATE_STOPPING && s != XR_SESSION_STATE_EXITING && s != XR_SESSION_STATE_LOSS_PENDING &&
+               !x.quit.load();
+    }
+
+    void holdWhileUnfocused()
+    {
+        if (!held())
+            return;
+        std::fprintf(stderr, "[vr] not focused: the game holds\n");
+        const double start = nowS();
+        while (held())
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::fprintf(stderr, "[vr] headset focused: the game goes on (held %.1f s)\n", nowS() - start);
+    }
+
+    bool pad(uint32_t &buttons, float axes[4])
+    {
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        buttons = g_padButtons;
+        for (int i = 0; i < 4; ++i)
+            axes[i] = g_padAxes[i];
+        return g_padLive;
+    }
+}
+
+#else // !PS2X_VR
+
+namespace native_vr
+{
+    bool enabled() { return false; }
+    void noteFrameCamera(const float *, const float *, float, uint64_t) {}
+    FrameCamera takeFrameCamera() { return {}; }
+    void holdWhileUnfocused() {}
+    bool held() { return false; }
+    bool pad(uint32_t &buttons, float axes[4])
+    {
+        buttons = 0;
+        axes[0] = axes[1] = axes[2] = axes[3] = 0.0f;
+        return false;
+    }
+}
+
+#endif

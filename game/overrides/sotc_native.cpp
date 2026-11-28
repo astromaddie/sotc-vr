@@ -29,6 +29,7 @@
 #include "runtime/native_recorder.h"
 #include "runtime/host_menu.h"
 #include "runtime/native_renderer.h"
+#include "runtime/native_vr.h"
 #include "runtime/ps2_diag.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -5214,6 +5215,27 @@ namespace sotc_native
         z4ScPost.close();
         sotc_p2::close(z4Scene.token);
         z4Scene.token = 0u;
+#if defined(PS2X_VR)
+        if (native_vr::enabled() && g_cameraContext)
+        {
+            // The VR title: the camera this frame was drawn with, handed over with its draws (the eye maths read the
+            // game's intrinsics and its up from it), and the cinema bars' amount (*0x1465A68: getDemoBarFade's 1 - x).
+            float clipM[16], viewM[16];
+            for (uint32_t i = 0; i < 16u; ++i)
+            {
+                clipM[i] = real(g_cameraContext + 0x5A0u + i * 4u);
+                viewM[i] = real(g_cameraContext + 0x1A0u + i * 4u);
+            }
+            const float bars = real(0x01465A68u);
+            static float lastBars = -1.0f;
+            if (std::fabs(bars - lastBars) > 0.25f || (bars == 0.0f) != (lastBars == 0.0f))
+            {
+                std::fprintf(stderr, "[vr] cinema bars %.2f at game frame %llu\n", bars, (unsigned long long)g_frame);
+                lastBars = bars;
+            }
+            native_vr::noteFrameCamera(clipM, viewM, bars, g_frame);
+        }
+#endif
         {
             const sotc_p2::Scope z4b(z4sync::id(z4sync::bHandover));
             native_renderer::endFrame(static_cast<uint32_t>(512.0f * scale + 0.5f), static_cast<uint32_t>(448.0f * scale + 0.5f));
