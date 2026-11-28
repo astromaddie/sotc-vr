@@ -83,6 +83,7 @@ extern "C" void ps2x_vita_pace_tag(uint32_t seq);        // raylib_vita.cpp (rou
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <regex>
 #include <unordered_set>
 #include <vector>
 #include <array>
@@ -2529,6 +2530,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             int lastCount[kMainUniforms] = {};
             GLint palette = -1;
             uint64_t paletteSent = ~0ull; // frame << 32 | handle: what its palette holds
+            float rec[24 * 4] = {}; // VR round 3 (vrRec): its per-draw values, copied into the frame's draw data at each draw
         };
         // Round 45: slot 10 the shadow volumes' program (kVolumeFragment).
         // Round 73: 11-18 the lean ones reading a one-level texture without a
@@ -2562,6 +2564,15 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         std::vector<float> palettes;      // this frame's skin palettes (framePalette)
         void uniform4(MainUniform slot, const float *v, int count)
         {
+#if defined(PS2X_VR)
+            if (vrRecOn)
+            {
+                static constexpr int kRecOff[kMainUniforms] = {0, 8, 12, 16, 17, 18, 19, 20, 21, 22, 23};
+                std::memcpy(mains[mainSlot].rec + kRecOff[slot] * 4, v, static_cast<size_t>(count) * 4u * sizeof(float));
+                ++vrRecValues;
+                return;
+            }
+#endif
             MainSlot &m = mains[mainSlot];
             if (m.location[slot] < 0) // not read by this program
                 return;
@@ -2598,6 +2609,15 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         bool g1Fast = false;
         __attribute__((always_inline)) inline void uniform4g1(MainUniform slot, const float *v, int count)
         {
+#if defined(PS2X_VR)
+            if (vrRecOn)
+            {
+                static constexpr int kRecOff[kMainUniforms] = {0, 8, 12, 16, 17, 18, 19, 20, 21, 22, 23};
+                std::memcpy(mains[mainSlot].rec + kRecOff[slot] * 4, v, static_cast<size_t>(count) * 4u * sizeof(float));
+                ++vrRecValues;
+                return;
+            }
+#endif
             MainSlot &m = mains[mainSlot];
             const GLint location = m.location[slot];
             if (location < 0)
@@ -4174,6 +4194,111 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         std::function<void()> vrLocalFlip; // render()'s own references to eye pictures, to the other eye's (vrEye)
         GLuint vrMvMain = 0, vrMvSkin = 0;  // the multiview main and skinning programs (mainsStore[1] holds the rest)
         GLuint vrMvQuad = 0;                // the multiview full-screen program (vrmv::fx)
+        // VR round 3 (SOTC_VR_DRAW_DATA, default on): the multiview passes' per-draw values (both eyes' clips, lights,
+        // fog, alpha test...) written into one persistently mapped buffer, a record of 24 vec4 a draw, read by the
+        // programs through a buffer texture at the record the draw's base instance names (an instanced attribute):
+        // no uniform updates between draws for the driver. Three regions, one per stereo render, fenced.
+        static constexpr uint32_t kRecCap = 32768;
+        bool vrRecOn = false, vrRecReady = false;
+        GLuint vrRecBuf = 0, vrRecTex = 0, vrRecIds = 0;
+        float *vrRecMap = nullptr;
+        uint32_t vrRecRegion = 0, vrRecN = 0;
+        GLsync vrRecFence[3] = {};
+        uint64_t vrRecDraws = 0, vrRecValues = 0, vrRecOverflow = 0;
+        void (*vrDrawArraysBI)(GLenum, GLint, GLsizei, GLsizei, GLuint) = nullptr;
+        void (*vrDrawElementsBI)(GLenum, GLsizei, GLenum, const void *, GLsizei, GLuint) = nullptr;
+        bool vrRecSetup()
+        {
+            static const bool off = std::getenv("SOTC_VR_DRAW_DATA") && std::atoi(std::getenv("SOTC_VR_DRAW_DATA")) == 0;
+            if (off)
+                return false;
+            auto bufferStorage = reinterpret_cast<void (*)(GLenum, GLsizeiptr, const void *, GLbitfield)>(vrmv::proc("glBufferStorage"));
+            vrDrawArraysBI = reinterpret_cast<void (*)(GLenum, GLint, GLsizei, GLsizei, GLuint)>(vrmv::proc("glDrawArraysInstancedBaseInstance"));
+            vrDrawElementsBI = reinterpret_cast<void (*)(GLenum, GLsizei, GLenum, const void *, GLsizei, GLuint)>(vrmv::proc("glDrawElementsInstancedBaseInstance"));
+            if (!bufferStorage || !vrDrawArraysBI || !vrDrawElementsBI)
+                return false;
+            const GLsizeiptr bytes = static_cast<GLsizeiptr>(3u) * kRecCap * 24u * 16u;
+            glGenBuffers(1, &vrRecBuf);
+            glBindBuffer(GL_TEXTURE_BUFFER, vrRecBuf);
+            bufferStorage(GL_TEXTURE_BUFFER, bytes, nullptr, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+            vrRecMap = static_cast<float *>(glMapBufferRange(GL_TEXTURE_BUFFER, 0, bytes, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT));
+            glBindBuffer(GL_TEXTURE_BUFFER, 0);
+            if (!vrRecMap)
+                return false;
+            glGenTextures(1, &vrRecTex);
+            glBindTexture(GL_TEXTURE_BUFFER, vrRecTex);
+            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, vrRecBuf);
+            glBindTexture(GL_TEXTURE_BUFFER, 0);
+            std::vector<float> ids(3u * kRecCap);
+            for (size_t i = 0; i < ids.size(); ++i)
+                ids[i] = static_cast<float>(i);
+            glGenBuffers(1, &vrRecIds);
+            glBindBuffer(GL_ARRAY_BUFFER, vrRecIds);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(ids.size() * sizeof(float)), ids.data(), GL_STATIC_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            const GLenum err = glGetError();
+            std::fprintf(stderr, "[vr-rec] per-draw data: %u records a render, %.1f MB mapped (GL error 0x%x)\n", kRecCap, bytes / 1048576.0, err);
+            return err == GL_NO_ERROR;
+        }
+        void vrRecFrameStart()
+        {
+            vrRecRegion = (vrRecRegion + 1u) % 3u;
+            if (vrRecFence[vrRecRegion])
+            {
+                glClientWaitSync(vrRecFence[vrRecRegion], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                glDeleteSync(vrRecFence[vrRecRegion]);
+                vrRecFence[vrRecRegion] = nullptr;
+            }
+            vrRecN = 0;
+        }
+        void vrRecFrameEnd()
+        {
+            vrRecFence[vrRecRegion] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
+        GLuint vrRecPush()
+        {
+            if (vrRecN >= kRecCap)
+            {
+                ++vrRecOverflow; // (never seen: the frame's draws a render are a few thousand)
+                vrRecN = kRecCap - 1u;
+            }
+            const GLuint at = vrRecRegion * kRecCap + vrRecN++;
+            std::memcpy(vrRecMap + static_cast<size_t>(at) * 96u, mains[mainSlot].rec, sizeof(float) * 96u);
+            ++vrRecDraws;
+            return at;
+        }
+        // The multiview programs read their per-draw values from the record (vrRec): the uniforms become globals loaded
+        // at the vertex stage's start, the fragment stage's through flat varyings.
+        static std::string vrRecVertex(std::string s)
+        {
+            for (const char *pat : {R"(\nuniform vec4 uClip\[8\],[^\n]*)", R"(\nuniform vec4 uMisc;[^\n]*)", R"(\nuniform vec4 uFogB;[^\n]*)", R"(\nuniform vec4 uFogC;[^\n]*)",
+                                    R"(\nuniform vec4 uGuard;[^\n]*)"})
+                s = std::regex_replace(s, std::regex(pat), "");
+            const size_t at = s.find("layout(location = 0) in vec3 aPos;");
+            s.insert(at, "uniform samplerBuffer uDrawData;\nlayout(location = 6) in float aDraw;\n"
+                         "vec4 uClip[8], uDirections[4], uColours[4];\nvec4 uMisc, uFogA, uFogB, uFogC, uFogColour, uDebug, uAlpha, uGuard;\n"
+                         "flat out vec4 dFogA, dFogC, dFogColour, dDebug, dAlpha;\n"
+                         "void loadDraw()\n{\n    int b = int(aDraw + 0.5) * 24;\n"
+                         "    for (int k = 0; k < 8; ++k)\n        uClip[k] = texelFetch(uDrawData, b + k);\n"
+                         "    for (int k = 0; k < 4; ++k)\n    {\n        uDirections[k] = texelFetch(uDrawData, b + 8 + k);\n        uColours[k] = texelFetch(uDrawData, b + 12 + k);\n    }\n"
+                         "    uMisc = texelFetch(uDrawData, b + 16);\n    uFogA = texelFetch(uDrawData, b + 17);\n    uFogB = texelFetch(uDrawData, b + 18);\n"
+                         "    uFogC = texelFetch(uDrawData, b + 19);\n    uFogColour = texelFetch(uDrawData, b + 20);\n    uDebug = texelFetch(uDrawData, b + 21);\n"
+                         "    uAlpha = texelFetch(uDrawData, b + 22);\n    uGuard = texelFetch(uDrawData, b + 23);\n"
+                         "    dFogA = uFogA;\n    dFogC = uFogC;\n    dFogColour = uFogColour;\n    dDebug = uDebug;\n    dAlpha = uAlpha;\n}\n");
+            const size_t m = s.find("void main()\n{\n");
+            s.insert(m + std::strlen("void main()\n{\n"), "    loadDraw();\n");
+            return s;
+        }
+        static std::string vrRecFragment(std::string s)
+        {
+            for (const char *pat : {R"(\nuniform vec4 uFogA;[^\n]*)", R"(\nuniform vec4 uFogC;[^\n]*)", R"(\nuniform vec4 uFogColour;[^\n]*)", R"(\nuniform vec4 uDebug;[^\n]*)",
+                                    R"(\nuniform vec4 uAlpha;[^\n]*)"})
+                s = std::regex_replace(s, std::regex(pat), "");
+            const size_t nl = s.find("#define VRTEX");
+            s.insert(nl, "flat in vec4 dFogA, dFogC, dFogColour, dDebug, dAlpha;\n#define uFogA dFogA\n#define uFogC dFogC\n#define uFogColour dFogColour\n"
+                         "#define uDebug dDebug\n#define uAlpha dAlpha\n");
+            return s;
+        }
         int vrMvState = 0;                  // 0 not built, 1 built, -1 failed
         uint64_t vrArenaUploaded = ~0ull; // the frame whose arena is in the GPU's buffer (the replays don't send it again)
         native_vr::FrameCamera vrCam;     // the frame's camera (handed over with its draws)
@@ -4662,6 +4787,17 @@ void main()
         {
             vrmv::mvPass = true;
             mains = mainsStore[1];
+            if (vrRecReady && vr.stereo)
+            {
+                glActiveTexture(GL_TEXTURE7);
+                glBindTexture(GL_TEXTURE_BUFFER, vrRecTex);
+                glBindBuffer(GL_ARRAY_BUFFER, vrRecIds);
+                glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
+                glVertexAttribDivisor(6, 1);
+                glEnableVertexAttribArray(6);
+                cache.buffer = ~0u;
+                vrRecOn = true;
+            }
             std::swap(mainProgram, vrMvMain);
             std::swap(skinProgram, vrMvSkin);
             boundProgram = boundFbo = ~0u;
@@ -4688,6 +4824,12 @@ void main()
                 return;
             vrmv::mvPass = false;
             mains = mainsStore[0];
+            if (vrRecOn)
+            {
+                glDisableVertexAttribArray(6);
+                glVertexAttribDivisor(6, 0);
+                vrRecOn = false;
+            }
             std::swap(mainProgram, vrMvMain);
             std::swap(skinProgram, vrMvSkin);
             boundProgram = boundFbo = ~0u;
@@ -4747,7 +4889,8 @@ void main()
                 return vrMvState > 0;
             vrMvState = -1;
             MainSlot *m = mainsStore[1];
-            const std::string vs = vrMvSource(kMainVertex, true);
+            vrRecReady = vrRecSetup();
+            const std::string vs = vrRecReady ? vrRecVertex(vrMvSource(kMainVertex, true)) : vrMvSource(kMainVertex, true);
             if (vs.find("VIEW4 + 3") == std::string::npos)
             {
                 std::fprintf(stderr, "[vr-mv] the main vertex program's clip line wasn't found\n");
@@ -4758,7 +4901,8 @@ void main()
             const GLuint skinVertex = skinProgram && !skin.empty() ? compile(GL_VERTEX_SHADER, skin.c_str()) : 0;
             const std::initializer_list<const char *> plainAttrs = {"aPos", "aNormal", "aColor", "aUV"};
             const std::initializer_list<const char *> skinAttrs = {"aPos", "aNormal", "aColor", "aUV", "aBones", "aWeights"};
-            const std::string mainFs = vrMvSource(kMainFragment, false);
+            auto fsOf = [&](const std::string &src) { return vrRecReady ? vrRecFragment(vrMvSource(src, false)) : vrMvSource(src, false); };
+            const std::string mainFs = fsOf(kMainFragment);
             m[0].program = program(mainVertex, mainFs.c_str(), plainAttrs);
             m[1].program = skinVertex ? program(skinVertex, mainFs.c_str(), skinAttrs) : 0;
             for (int skinned = 0; skinned < 2; ++skinned)
@@ -4767,7 +4911,7 @@ void main()
                     {
                         if (!mainsStore[0][2 + skinned * 4 + bg * 2 + cut].program || (skinned && !skinVertex))
                             continue;
-                        const std::string fs = vrMvSource(worldFragment(bg != 0, cut != 0, false), false);
+                        const std::string fs = fsOf(worldFragment(bg != 0, cut != 0, false));
                         m[2 + skinned * 4 + bg * 2 + cut].program = skinned ? program(skinVertex, fs.c_str(), skinAttrs) : program(mainVertex, fs.c_str(), plainAttrs);
                     }
             if (mainsStore[0][kVolumeSlot].program)
@@ -4784,7 +4928,7 @@ void main()
                 const char *names[kMainUniforms] = {"uClip", "uDirections", "uColours", "uMisc", "uFogA", "uFogB", "uFogC", "uFogColour", "uDebug", "uAlpha", "uGuard"};
                 for (int k = 0; k < kMainUniforms; ++k)
                     m[i].location[k] = glGetUniformLocation(p, names[k]);
-                for (const auto &[name, unit] : {std::pair<const char *, int>{"uTex", 0}, {"uBackground", 1}, {"uReflection", 2}, {"uRefraction", 3}})
+                for (const auto &[name, unit] : {std::pair<const char *, int>{"uTex", 0}, {"uBackground", 1}, {"uReflection", 2}, {"uRefraction", 3}, {"uDrawData", 7}})
                 {
                     const GLint at = glGetUniformLocation(p, name);
                     if (at >= 0)
@@ -4793,6 +4937,7 @@ void main()
                 m[i].palette = glGetUniformLocation(p, "uPalette");
             }
             glUseProgram(0);
+            std::fprintf(stderr, "[vr-rec] the multiview programs read %s\n", vrRecReady ? "their per-draw values from the draw data" : "uniforms");
             boundProgram = ~0u;
             std::fprintf(stderr, "[vr-mv] multiview programs: %d of %d built\n", built, wanted);
             if (built != wanted || !m[0].program)
@@ -4868,6 +5013,15 @@ void main()
                 }
                 std::fprintf(stderr, "%s\n", line.c_str());
             }
+            if (vrRecReady)
+                vrRecFrameStart();
+            if (vrRecDraws >= 200000u)
+            {
+                std::fprintf(stderr, "[vr-rec] %llu draws from the draw data, %llu per-draw values written there instead of sent as uniforms (%.1f a draw), %llu overflows\n",
+                             static_cast<unsigned long long>(vrRecDraws), static_cast<unsigned long long>(vrRecValues), vrRecValues / static_cast<double>(vrRecDraws),
+                             static_cast<unsigned long long>(vrRecOverflow));
+                vrRecDraws = vrRecValues = 0;
+            }
             vrmv::alloc = true;
             static const bool fxWanted = std::getenv("SOTC_VR_MV_FX") && std::atoi(std::getenv("SOTC_VR_MV_FX")) != 0;
             if (fxWanted && vrMvQuad)
@@ -4878,6 +5032,8 @@ void main()
                 vrmv::fx = true;
             }
             render(w, h);
+            if (vrRecReady)
+                vrRecFrameEnd();
             if (vrmv::fx)
             {
                 vrmv::fx = false;
@@ -5000,12 +5156,32 @@ void main()
             const uint32_t count = diagHalf(mesh.count);
             if (!mesh.indexed)
             {
-                glDrawArrays(GL_TRIANGLES, firstVertex, static_cast<GLsizei>(count));
+                drawArrays(firstVertex, static_cast<GLsizei>(count));
                 return;
             }
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.dynamic ? indexBuffers[arenaIndex] : mesh.indexBuffer);
             const uintptr_t first = mesh.dynamic ? mesh.firstIndex : 0u;
+#if defined(PS2X_VR)
+            if (vrRecOn)
+            {
+                const GLuint at = vrRecPush();
+                vrDrawElementsBI(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(first * sizeof(uint32_t)), 1, at);
+                return;
+            }
+#endif
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(first * sizeof(uint32_t)));
+        }
+        void drawArrays(GLint first, GLsizei count)
+        {
+#if defined(PS2X_VR)
+            if (vrRecOn)
+            {
+                const GLuint at = vrRecPush();
+                vrDrawArraysBI(GL_TRIANGLES, first, count, 1, at);
+                return;
+            }
+#endif
+            glDrawArrays(GL_TRIANGLES, first, count);
         }
         // Round 92 diagnostic (Tuning glDiag92Half, picture wrong): a mesh
         // draw's first half of its triangles (at least one).
@@ -8115,7 +8291,7 @@ void main()
                 {
                     drawStats.merged += planned.run - 1u;
                     ++(planned.runPool >= 0 ? drawStats.indexed : drawStats.ranges);
-                    glDrawArrays(GL_TRIANGLES, firstVertex, static_cast<GLsizei>(diagHalf(planned.mergedCount)));
+                    drawArrays(firstVertex, static_cast<GLsizei>(diagHalf(planned.mergedCount)));
                 }
                 else
                     drawMesh(mesh, firstVertex);
@@ -8193,7 +8369,7 @@ void main()
                         px98Add(less98 ? "pass-less" : passKind, target, k, mainSlot, static_cast<int>(d.state.blend), 2, !softSecond && !cutUsed);
                     const uint64_t secondStart = phases.on ? native_renderer::nowUs() : 0u;
                     if (planned.run > 1)
-                        glDrawArrays(GL_TRIANGLES, firstVertex, static_cast<GLsizei>(diagHalf(planned.mergedCount)));
+                        drawArrays(firstVertex, static_cast<GLsizei>(diagHalf(planned.mergedCount)));
                     else
                         drawMesh(mesh, firstVertex);
                     if (less98)
