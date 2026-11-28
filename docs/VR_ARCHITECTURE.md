@@ -581,6 +581,32 @@ and draw-batching can't help with a texture change at almost every draw. Steadin
 
 Not shipped: the ride doesn't hold the ceiling at 2 000 draws.
 
+### Round 3, fourth pass: what's left of the recording cost (2026-11-29)
+
+- Bindless: Zink on the Frame lists `GL_ARB_bindless_texture` (glxinfo on both X displays). Measured first what it
+  would buy (run rD2, the batches' end counted by cause): with the multi-draws on, 1.5 to 1.6 draws a driver call;
+  with every texture change taken away, 1.7 to 2.0. Eight in ten batches end on other state (the program variant,
+  blend, depth writes, the second alpha-test pass, buffers), so bindless can't make the batches long. Not built.
+- The far landscape: the pieces outside the game's view over 20 m across and 120 m away are 730 to 1 590 draw visits
+  a render, 45 to 53 vertices each, every one already in a shared pool (none in a buffer of its own), 72 to 92
+  textures, and in draw order the texture changes every 3.6 pieces. The renderer's own merging (runs of neighbours
+  with the same state and matrix, round 74) only joins neighbours with the same matrix. I built the next step, a run
+  of neighbours alike but for their matrix drawn as one, each vertex finding its member's record by `gl_VertexID`
+  (bit-identical: A/B rAB8, 0 pixels at all 11 dump frames). It found 18 to 24 such neighbour pairs a render in the
+  ride (8 to 11 more differ in their lights): a few dozen draws out of 2 000, because neighbours in draw order rarely
+  share a texture, and putting same-texture pieces together means reordering the draws, which changes pixels where
+  they overlap. So I took it out again. Fewer draws for the far landscape would need the pieces merged per area at
+  load (their vertices joined in one buffer per texture with their own matrices baked in), which changes the
+  vertex arithmetic, and a draw order by texture: not bit-identical.
+- Timing (the default: drawn ahead, draw data): rT14 58.9 to 68.5 eye frames a second (draws up to 1 800); rT15
+  crashed at 110 s (below). Ride eye dumps of the default: `rAB8-ride-sheet.png` and the `rAB8-ride-eye*` pictures in
+  the round's scratch (the steps, the opening to the field, the run across the field to Agro).
+- Two runs ended in a heap corruption abort: rT12 (multi-draws on) at 255 s, "double free or corruption", and rT15
+  (the default) at 110 s, "corrupted size vs. prev_size", found in the hook worker's upload queue. Both builds have
+  the eyes drawn ahead and the draw data; none of the about 20 runs before them crashed, and rT10, rT11, rT13, rT14
+  with the same changes didn't. I haven't found the cause. It needs bisecting (`SOTC_VR_AHEAD=0`,
+  `SOTC_VR_DRAW_DATA=0`) and an address-sanitized host run before these two defaults can be trusted.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With

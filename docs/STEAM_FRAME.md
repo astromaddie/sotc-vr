@@ -244,3 +244,7 @@ Third pass: the eyes are drawn one display frame ahead (the pose predicted one p
 multiview draws read their per-draw values from one mapped buffer, both with the same pixels as two-pass. The shrine
 holds the stand-in's ceiling; the ride holds it up to about 1 770 draws and reads 54 to 59 at 2 000, so round 1 stays
 installed.
+
+Fourth pass (2026-11-29): bindless textures and merging the far landscape's draws were measured and wouldn't buy
+enough without changing pixels or draw order (docs/VR_ARCHITECTURE.md). Two runs of builds with the eyes drawn
+ahead and the draw data aborted on a heap corruption, cause not found yet. Round 1 stays installed.
