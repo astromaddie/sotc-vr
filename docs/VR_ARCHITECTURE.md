@@ -314,6 +314,7 @@ default 15 degree margin (half angles 73.9 x 75.0 degrees against the game's 25.
 | --- | --- | --- | --- | --- | --- |
 | game's (round 1, run rb) | 57.1 to 68.4 | 6.8 to 9.5 ms | 0.9 to 1.6 ms | 350 to 1 000 | 2.1 to 2.4 ms |
 | head's, margin 15 (runs rB, rB2) | 27.1 to 55.1 | 9.6 to 19.4 ms | 1.7 to 4.2 ms | 900 to 2 240 | 3.0 to 4.0 ms |
+| head's, margin 5 (run rC) | 33.7 to 58.6 | 9.0 to 15.7 ms | 1.5 to 3.2 ms | 720 to 1 540 | 3.1 to 3.7 ms |
 
 The eye pictures now cost what the draws cost: the span grows with the draw count (about 8 ms a frame per 1 000
 draws, both eyes). The heaviest windows are riding in the open field (2 200 draws, 19 ms). That fails 72 Hz at 1024
