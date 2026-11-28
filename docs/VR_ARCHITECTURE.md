@@ -315,6 +315,12 @@ default 15 degree margin (half angles 73.9 x 75.0 degrees against the game's 25.
 | game's (round 1, run rb) | 57.1 to 68.4 | 6.8 to 9.5 ms | 0.9 to 1.6 ms | 350 to 1 000 | 2.1 to 2.4 ms |
 | head's, margin 15 (runs rB, rB2) | 27.1 to 55.1 | 9.6 to 19.4 ms | 1.7 to 4.2 ms | 900 to 2 240 | 3.0 to 4.0 ms |
 | head's, margin 5 (run rC) | 33.7 to 58.6 | 9.0 to 15.7 ms | 1.5 to 3.2 ms | 720 to 1 540 | 3.1 to 3.7 ms |
+| head's, eyes' own fov per side, margin 15 (run rD) | 31.5 to 51.4 | 10.2 to 16.7 ms | 2.0 to 3.6 ms | 870 to 1 770 | 3.2 to 4.1 ms |
+| head's, eyes' own fov per side, margin 5 (run rE) | 41.1 to 57.1 | 9.3 to 12.9 ms | 1.8 to 3.0 ms | 755 to 1 210 | 3.1 to 3.8 ms |
+
+The eyes' own fov per side (left and right 73.9, up 64.5, down 75.0 degrees at margin 15) is the widest half angle
+both ways everywhere but up, so it saves little. Steadiness in rD and rE: still 0.024 / 0.032 / 0.09, turning 0.030
+to 0.031 / 0.076 to 0.078 / 0.42 to 0.44, fast 0.024 / 0.033 / 0.09 (mean / 95th / max, degrees).
 
 The eye pictures now cost what the draws cost: the span grows with the draw count (about 8 ms a frame per 1 000
 draws, both eyes). The heaviest windows are riding in the open field (2 200 draws, 19 ms). That fails 72 Hz at 1024
@@ -323,6 +329,32 @@ back are still to do: the eye loop replays every draw twice, so draw count is th
 own asymmetric fov instead of the widest half angle both ways, a distance limit on small objects outside the game's
 own view), and those change what pops in at the edge of a fast turn. Foveation (below) wouldn't touch a draw-bound
 frame.
+
+### Where the eye time goes (run rP: a Turnip trace and top -H, head culling, 1024 eyes, the scripted head)
+
+`MESA_GPU_TRACES=print_json` over the whole run, summed in 10 s windows (`s/trace.py` in the round's scratch): the GPU
+is busy 44 to 54% of the wall time in gameplay, about 11 ms of GPU work per eye frame at the 40 to 48 eye frames a
+second the run made. Nearly all of it is eye-sized render passes: about 26 per eye frame at 1024 x 1024 (13 per eye:
+the world pass and the effect chain's full-size passes), 0.33 to 0.50 ms each; the 256 x 256 reflection and effect
+passes add about 1 ms a frame, the HUD's 1024 x 896 passes about 0.2 ms.
+
+top -H in the field ride (15 s): the two Zink driver threads (the GL threaded context and the submit thread) at 58%
+and 38% of a core, the game thread 16%, the eye loop's own thread (VREyes) 11%. None of them is pinned.
+
+So it's both, in series. Each eye frame is the driver recording the draws (about 13 ms of the threaded context's time
+at 45 frames a second), then the GPU executing them (about 11 ms), overlapped only per eye: eye 0 is flushed while
+eye 1 is recorded, and the frame ends in one glFinish before the swapchain images go back. Roughly half the frame is
+CPU submit (Zink's per-draw cost, doubled by drawing every draw once per eye) and half GPU execution; neither alone
+fits 13.9 ms with the head's culling at 1024. The eye loop's own CPU (the per-draw eye matrix) is small.
+
+What that points to, in order:
+- Single-pass stereo: Zink on the Frame exposes `GL_OVR_multiview`, `GL_OVR_multiview2`, `GL_ARB_shader_viewport_layer_array`
+  and `GL_AMD_vertex_shader_layer` (eglinfo). Drawing each recorded draw once into a two-layer target halves the
+  driver's recording and the vertex work; the fill stays. It touches every pass of the eye pipeline (each picture-sized
+  target becomes an array, each effect shader reads its layer), which is the size of a renderer round, not a tweak.
+- The eye-sized passes: 13 per eye. Which of them could share a pass (Zink splits a render pass wherever a draw samples
+  the target it renders to) needs the passes labelled per eye in the trace.
+- Eye-independent work: none found yet; as in God Hand, every effect pass reads the eye's own picture.
 
 Steadiness with the head's culling (run rB, the scripted head):
 
