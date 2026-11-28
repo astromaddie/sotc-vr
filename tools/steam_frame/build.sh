@@ -76,6 +76,24 @@ if [[ ! -f "$openxr_lib" ]]; then
     cmake --build "$work/openxr-build" --parallel "$jobs"
     cmake --install "$work/openxr-build"
 fi
+# glslang for the VR title's Vulkan renderer (SOTC_VK): the renderer's GLSL turned into SPIR-V in the game, static,
+# built with the same toolchain (the sysroot's own glslang is built against libstdc++).
+glslang_url="https://github.com/KhronosGroup/glslang/archive/refs/tags/15.1.0.tar.gz"
+glslang_sha="4bdcd8cdb330313f0d4deed7be527b0ac1c115ff272e492853a6e98add61b4bc"
+if [[ ! -f "$work/glslang/lib/libglslang.a" ]]; then
+    if [[ ! -f "$cache/glslang-15.1.0.tar.gz" ]]; then
+        curl --fail --location --retry 3 --output "$cache/glslang-15.1.0.tar.gz.part" "$glslang_url"
+        mv -- "$cache/glslang-15.1.0.tar.gz.part" "$cache/glslang-15.1.0.tar.gz"
+    fi
+    echo "$glslang_sha  $cache/glslang-15.1.0.tar.gz" | sha256sum --check --quiet ||
+        { echo "SHA-256 mismatch: glslang" >&2; exit 2; }
+    rm -rf -- "$work/glslang-src" "$work/glslang-build" "$work/glslang"
+    mkdir -p -- "$work/glslang-src"
+    tar -xzf "$cache/glslang-15.1.0.tar.gz" -C "$work/glslang-src" --strip-components=1
+    cmake -S "$work/glslang-src" -B "$work/glslang-build" -G Ninja -DCMAKE_BUILD_TYPE=Release         "-DCMAKE_TOOLCHAIN_FILE=$src/tools/steam_frame/linux-arm64-frame.cmake" -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF         -DENABLE_GLSLANG_BINARIES=OFF -DENABLE_HLSL=OFF -DBUILD_SHARED_LIBS=OFF -DENABLE_SPVREMAPPER=OFF         -DGLSLANG_ENABLE_INSTALL=ON "-DCMAKE_INSTALL_PREFIX=$work/glslang" -DCMAKE_INSTALL_LIBDIR=lib
+    cmake --build "$work/glslang-build" --parallel "$jobs"
+    cmake --install "$work/glslang-build"
+fi
 deps=()
 for name in raylib imgui rlimgui sse2neon; do
     [[ -d "$host/cmake/_deps/$name-src" ]] && deps+=("-DFETCHCONTENT_SOURCE_DIR_${name^^}=$host/cmake/_deps/$name-src")
@@ -88,7 +106,7 @@ cmake -S "$src/PS2Recomp" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_ANALYZER=OFF \
     -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_FFMPEG=OFF -DPS2X_ENABLE_LTO=OFF -DPS2X_ENABLE_CCACHE=OFF \
     -DPS2X_ENABLE_SCCACHE=OFF -DCMAKE_EXE_LINKER_FLAGS= \
-    "-DPS2X_RUNNER_DIRS=$host/runner;$host/vu1rec;$src/game/overrides" "${deps[@]}"
+    "-DPS2X_RUNNER_DIRS=$host/runner;$host/vu1rec;$src/game/overrides" "-DPS2X_GLSLANG_DIR=$work/glslang" "${deps[@]}"
 cmake --build "$build" --target ps2EntryRunner --parallel "$jobs"
 
 package="$work/package/$title"
@@ -112,6 +130,7 @@ chmod +x "$package/LAUNCH-STEAM-FRAME.sh" "$package/celosia"
 bash -n "$package/LAUNCH-STEAM-FRAME.sh"
 cp -- "$src/LICENSE" "$package/licenses/celosia.txt"
 cp -- "$src/PS2Recomp/ps2xRuntime/thirdparty/openxr/LICENSE" "$package/licenses/OpenXR.txt"
+[[ -f "$work/glslang-src/LICENSE.txt" ]] && cp -- "$work/glslang-src/LICENSE.txt" "$package/licenses/glslang.txt"
 [[ -f "$host/cmake/_deps/raylib-src/LICENSE" ]] && cp -- "$host/cmake/_deps/raylib-src/LICENSE" "$package/licenses/raylib.txt"
 [[ -f "$host/cmake/_deps/imgui-src/LICENSE.txt" ]] && cp -- "$host/cmake/_deps/imgui-src/LICENSE.txt" "$package/licenses/imgui.txt"
 [[ -f "$host/cmake/_deps/sse2neon-src/LICENSE" ]] && cp -- "$host/cmake/_deps/sse2neon-src/LICENSE" "$package/licenses/sse2neon.txt"
@@ -119,7 +138,7 @@ cp -- "$src/PS2Recomp/ps2xRuntime/thirdparty/openxr/LICENSE" "$package/licenses/
 python3 "$src/tools/steam_frame/validate_elf.py" --sysroot "$sysroot" --output "$work/ELF-CHECK.json" \
     "celosia=$package/celosia" "libopenxr_loader.so.1=$package/lib/libopenxr_loader.so.1"
 python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" \
-    --pin "sysroot=$sysroot_sha" --pin "zig=$(zig version)" --pin "openxr-sdk-1.1.63=$openxr_sha"
+    --pin "sysroot=$sysroot_sha" --pin "zig=$(zig version)" --pin "openxr-sdk-1.1.63=$openxr_sha" --pin "glslang-15.1.0=$glslang_sha"
 # The test tool frame.sh's scripted runs use (not part of the package): a controller through uinput (vpad).
 "$src/tools/steam_frame/zig-cc" -O2 -o "$work/vpad" "$src/tools/steam_frame/vpad.c"
 echo "Package: $package"

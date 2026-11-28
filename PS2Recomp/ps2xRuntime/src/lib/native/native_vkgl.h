@@ -1,0 +1,177 @@
+#pragma once
+
+// The VR title's Vulkan renderer (SOTC_VK, Linux VR builds with glslang only): the native renderer's GL calls kept
+// as a shadow of the GL state and replayed on Vulkan. The GL backend's recording, planning and hand-off stay as they
+// are; only the layer under its GL calls changes. Every GL entry point native_renderer_gl.cpp uses that touches
+// state, resources or draws goes through the wrappers below (the macros at the end), which note the call and pass it
+// on to GL. Between passBegin and passEnd the draws are also recorded with the state they see, and replayed on
+// Vulkan at passEnd: pipelines from the state combinations (cached), the textures through one bindless array, the
+// per-draw values from the draw data buffer the GL path already writes, multiview rendering for both eyes.
+//
+// SOTC_VK=shadow: every stereo world pass replayed on Vulkan as well (its cost measured, the GL picture shown).
+// SOTC_VK=check: the same, and every SOTC_VK_CHECK_EVERY-th stereo frame each world pass starts on Vulkan from GL's
+// pictures (seeded) and the two results are compared pixel for pixel ([vk-check], dumps in SOTC_VR_DUMP_DIR).
+// SOTC_VK=timing (forced runs only): the world passes' draws go to Vulkan and not to GL, the effects stay on GL: what
+// the eye frame costs with the draws off Zink (the picture shown has no world in it).
+
+#if defined(PS2X_VK)
+
+#include <GL/glcorearb.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace vkgl
+{
+    enum class Mode
+    {
+        Off,
+        Shadow,
+        Check,
+        Timing, // a cost model: the world passes' draws on Vulkan only (GL draws the effects; the picture is wrong)
+    };
+    Mode mode();
+    inline bool on() { return mode() != Mode::Off; }
+
+    // The renderer's frame bounds and its multiview world passes.
+    void frameBegin(uint64_t index);
+    void frameEnd();
+    void passBegin(const char *what);
+    void passEnd();
+    // A GL buffer written through a mapping (the draw data ring): the same bytes into its Vulkan copy.
+    void bufferWrite(GLuint buffer, size_t offset, const void *data, size_t bytes);
+    // A texture's level count before its levels are given (glTexImage2D level by level).
+    void textureLevels(GLuint texture, uint32_t levels);
+    // [vk] lines every so often.
+    void report();
+
+    // The wrapped entry points.
+    void GenTextures(GLsizei n, GLuint *t);
+    void DeleteTextures(GLsizei n, const GLuint *t);
+    void BindTexture(GLenum target, GLuint t);
+    void ActiveTexture(GLenum unit);
+    void TexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *data);
+    void TexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data);
+    void TexParameteri(GLenum target, GLenum pname, GLint value);
+    void TexBuffer(GLenum target, GLenum internal, GLuint buffer);
+    void TexStorage3D(GLenum target, GLsizei levels, GLenum internal, GLsizei w, GLsizei h, GLsizei d);
+    void TextureView(GLuint view, GLenum target, GLuint orig, GLenum internal, GLuint minLevel, GLuint levels, GLuint minLayer, GLuint layers);
+    void GenBuffers(GLsizei n, GLuint *b);
+    void DeleteBuffers(GLsizei n, const GLuint *b);
+    void BindBuffer(GLenum target, GLuint b);
+    void BufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage);
+    void BufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data);
+    void BufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags);
+    void GenFramebuffers(GLsizei n, GLuint *f);
+    void DeleteFramebuffers(GLsizei n, const GLuint *f);
+    void BindFramebuffer(GLenum target, GLuint f);
+    void FramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint t, GLint level);
+    void FramebufferTextureMultiview(GLenum target, GLenum attachment, GLuint t, GLint level, GLint baseView, GLsizei views);
+    GLuint CreateShader(GLenum type);
+    void ShaderSource(GLuint s, GLsizei count, const GLchar *const *strings, const GLint *lengths);
+    GLuint CreateProgram();
+    void AttachShader(GLuint p, GLuint s);
+    void BindAttribLocation(GLuint p, GLuint index, const GLchar *name);
+    void LinkProgram(GLuint p);
+    void UseProgram(GLuint p);
+    GLint GetUniformLocation(GLuint p, const GLchar *name);
+    void Uniform1i(GLint loc, GLint v);
+    void Uniform1f(GLint loc, GLfloat v);
+    void Uniform2f(GLint loc, GLfloat a, GLfloat b);
+    void Uniform4f(GLint loc, GLfloat a, GLfloat b, GLfloat c, GLfloat d);
+    void Uniform1fv(GLint loc, GLsizei n, const GLfloat *v);
+    void Uniform2fv(GLint loc, GLsizei n, const GLfloat *v);
+    void Uniform4fv(GLint loc, GLsizei n, const GLfloat *v);
+    void BindVertexArray(GLuint a);
+    void VertexAttribPointer(GLuint i, GLint size, GLenum type, GLboolean norm, GLsizei stride, const void *offset);
+    void EnableVertexAttribArray(GLuint i);
+    void DisableVertexAttribArray(GLuint i);
+    void VertexAttribDivisor(GLuint i, GLuint d);
+    void Enable(GLenum cap);
+    void Disable(GLenum cap);
+    void BlendFunc(GLenum s, GLenum d);
+    void BlendFuncSeparate(GLenum s, GLenum d, GLenum sa, GLenum da);
+    void BlendEquation(GLenum e);
+    void BlendEquationSeparate(GLenum e, GLenum ea);
+    void ColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
+    void DepthFunc(GLenum f);
+    void DepthMask(GLboolean m);
+    void StencilFunc(GLenum f, GLint ref, GLuint mask);
+    void StencilFuncSeparate(GLenum face, GLenum f, GLint ref, GLuint mask);
+    void StencilOp(GLenum sf, GLenum df, GLenum dp);
+    void StencilOpSeparate(GLenum face, GLenum sf, GLenum df, GLenum dp);
+    void StencilMask(GLuint m);
+    void Viewport(GLint x, GLint y, GLsizei w, GLsizei h);
+    void ClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
+    void ClearDepth(GLdouble d);
+    void ClearStencil(GLint s);
+    void Clear(GLbitfield mask);
+    void DrawArrays(GLenum mode, GLint first, GLsizei count);
+    void DrawElements(GLenum mode, GLsizei count, GLenum type, const void *offset);
+    void DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint base);
+    void DrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void *offset, GLsizei instances, GLuint base);
+    // The GL entry points the GL path takes from glXGetProcAddress: the wrapped ones for those names.
+    void *proc(const char *name, void *gl);
+}
+
+#if !defined(VKGL_NO_MACROS)
+#define glGenTextures vkgl::GenTextures
+#define glDeleteTextures vkgl::DeleteTextures
+#define glBindTexture vkgl::BindTexture
+#define glActiveTexture vkgl::ActiveTexture
+#define glTexImage2D vkgl::TexImage2D
+#define glTexSubImage2D vkgl::TexSubImage2D
+#define glTexParameteri vkgl::TexParameteri
+#define glTexBuffer vkgl::TexBuffer
+#define glGenBuffers vkgl::GenBuffers
+#define glDeleteBuffers vkgl::DeleteBuffers
+#define glBindBuffer vkgl::BindBuffer
+#define glBufferData vkgl::BufferData
+#define glBufferSubData vkgl::BufferSubData
+#define glGenFramebuffers vkgl::GenFramebuffers
+#define glDeleteFramebuffers vkgl::DeleteFramebuffers
+#define glBindFramebuffer vkgl::BindFramebuffer
+#define glFramebufferTexture2D vkgl::FramebufferTexture2D
+#define glCreateShader vkgl::CreateShader
+#define glShaderSource vkgl::ShaderSource
+#define glCreateProgram vkgl::CreateProgram
+#define glAttachShader vkgl::AttachShader
+#define glBindAttribLocation vkgl::BindAttribLocation
+#define glLinkProgram vkgl::LinkProgram
+#define glUseProgram vkgl::UseProgram
+#define glGetUniformLocation vkgl::GetUniformLocation
+#define glUniform1i vkgl::Uniform1i
+#define glUniform1f vkgl::Uniform1f
+#define glUniform2f vkgl::Uniform2f
+#define glUniform4f vkgl::Uniform4f
+#define glUniform1fv vkgl::Uniform1fv
+#define glUniform2fv vkgl::Uniform2fv
+#define glUniform4fv vkgl::Uniform4fv
+#define glBindVertexArray vkgl::BindVertexArray
+#define glVertexAttribPointer vkgl::VertexAttribPointer
+#define glEnableVertexAttribArray vkgl::EnableVertexAttribArray
+#define glDisableVertexAttribArray vkgl::DisableVertexAttribArray
+#define glVertexAttribDivisor vkgl::VertexAttribDivisor
+#define glEnable vkgl::Enable
+#define glDisable vkgl::Disable
+#define glBlendFunc vkgl::BlendFunc
+#define glBlendFuncSeparate vkgl::BlendFuncSeparate
+#define glBlendEquation vkgl::BlendEquation
+#define glBlendEquationSeparate vkgl::BlendEquationSeparate
+#define glColorMask vkgl::ColorMask
+#define glDepthFunc vkgl::DepthFunc
+#define glDepthMask vkgl::DepthMask
+#define glStencilFunc vkgl::StencilFunc
+#define glStencilFuncSeparate vkgl::StencilFuncSeparate
+#define glStencilOp vkgl::StencilOp
+#define glStencilOpSeparate vkgl::StencilOpSeparate
+#define glStencilMask vkgl::StencilMask
+#define glViewport vkgl::Viewport
+#define glClearColor vkgl::ClearColor
+#define glClearDepth vkgl::ClearDepth
+#define glClearStencil vkgl::ClearStencil
+#define glClear vkgl::Clear
+#define glDrawArrays vkgl::DrawArrays
+#define glDrawElements vkgl::DrawElements
+#endif
+
+#endif
