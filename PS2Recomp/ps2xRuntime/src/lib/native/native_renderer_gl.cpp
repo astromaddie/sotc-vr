@@ -4272,7 +4272,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         {
             vrRecFence[vrRecRegion] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         }
-        // VR round 3 (vrBatch, SOTC_VR_BATCH, default on): consecutive multiview draws with no GL state change between
+        // VR round 3 (vrBatch, SOTC_VR_BATCH=1; off by default: slower on Zink here): consecutive multiview draws with no GL state change between
         // them (same program, textures, blend, depth, buffers) issued as one indirect multi-draw, in order; each
         // command's base instance still names its record. The commands go into a persistently mapped ring like the
         // draw data's.
@@ -4296,7 +4296,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         }
         bool vrBatchSetup()
         {
-            static const bool off = std::getenv("SOTC_VR_BATCH") && std::atoi(std::getenv("SOTC_VR_BATCH")) == 0;
+            static const bool off = !std::getenv("SOTC_VR_BATCH") || std::atoi(std::getenv("SOTC_VR_BATCH")) == 0; // (on with =1: measured slower, rT12)
             auto bufferStorage = reinterpret_cast<void (*)(GLenum, GLsizeiptr, const void *, GLbitfield)>(vrmv::proc("glBufferStorage"));
             vrMultiArrays = reinterpret_cast<void (*)(GLenum, const void *, GLsizei, GLsizei)>(vrmv::proc("glMultiDrawArraysIndirect"));
             vrMultiElements = reinterpret_cast<void (*)(GLenum, GLenum, const void *, GLsizei, GLsizei)>(vrmv::proc("glMultiDrawElementsIndirect"));

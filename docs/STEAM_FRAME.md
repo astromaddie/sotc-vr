@@ -239,3 +239,8 @@ Second pass the same day: two full-size passes per eye fewer with the same pixel
 stencil, the glow composited in the darkening's pass), checked against two-pass at 10 frames including the ride, and
 an edge cut for small far things outside the game's view (off: there are almost none, the extra draws are big far
 terrain). The field ride still reads 46 to 68 eye frames a second, so round 1 stays installed.
+
+Third pass: the eyes are drawn one display frame ahead (the pose predicted one period further, 13.9 ms) and the
+multiview draws read their per-draw values from one mapped buffer, both with the same pixels as two-pass. The shrine
+holds the stand-in's ceiling; the ride holds it up to about 1 770 draws and reads 54 to 59 at 2 000, so round 1 stays
+installed.

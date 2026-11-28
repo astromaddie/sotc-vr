@@ -539,6 +539,48 @@ take dumps of it.
 
 `SotCFrameVR` stays on round 1.
 
+### Round 3, third pass: the serial chain (2026-11-28)
+
+The eye frame was Zink recording the frame's draws (about 8.5 ms of its thread), then the GPU's tail, then
+`glFinish`, so the next frame's recording only started once the GPU was done. Three changes, the first two on by
+default, all in the stereo eye pass:
+
+- Drawn one ahead (`SOTC_VR_AHEAD`, default on). Each turn of the eye loop copies the pictures drawn last turn into
+  the swapchain images (with the HUD placed for the views they were drawn for), fences that, records the next
+  pictures, waits on the fence (the copies, and so everything before them) and releases. Zink records frame N+1
+  while the GPU finishes N; the wait before the release fell to 0.1 to 0.2 ms a frame (it was most of the frame).
+  The views are located for the display time after this one (`xrLocateViews` at `predictedDisplayTime` plus a
+  period), and the layer goes out with exactly those views, so the compositor gets a consistent pose; but the pose is
+  predicted one display period further ahead than before: 13.9 ms more latency at 72 Hz. Forced runs in standby
+  can't measure display latency itself. `SOTC_VR_AHEAD=0` gives the old order.
+- Per-draw values from one buffer (`SOTC_VR_DRAW_DATA`, default on). Both eyes' clips, the lights, the fog, debug and
+  alpha-test values a draw needs go into a record of 24 vec4 in one persistently mapped buffer (three regions, one
+  per stereo render, fenced). The multiview programs read their record through a buffer texture at the index an
+  instanced attribute gets from the draw's base instance; the fragment stage's values arrive as flat varyings. No
+  uniform goes to the driver between draws (7.7 values a draw before).
+- Indirect multi-draws (`SOTC_VR_BATCH=1`, off): consecutive draws with no GL state change between them issued as one
+  `glMultiDraw*Indirect`, any state change first issuing the batch. SotC changes texture nearly every draw, so it got
+  1.1 to 1.5 draws a call, and it read slower (rT12: 53 to 68), so it stays off.
+
+The pictures: A/B against two-pass with each change on (rAB6 with the first two, rAB7 with all three): 0 of 1 048 576
+pixels differ in either eye at all 10 dump frames each, the shrine to the ride.
+
+| Run | What | Eye frames a second | GPU span | Draws | Zink threads |
+| --- | --- | --- | --- | --- | --- |
+| rT6 | before (fusions) | 46.5 to 68.4 | 10.5 to 17.8 ms | 870 to 1 930 | 52 / 33 |
+| rT10 | drawn ahead | 58.5 to 68.5 | 11.9 to 16.2 ms | 870 to 2 220 | 60 / 37 |
+| rT11 | + draw data (the default) | 65.1 to 68.5 | 11.5 to 14.5 ms | 820 to 1 770 | 69 / 40 |
+| rT13 | the same again | 54.0 to 68.5 | 12.8 to 17.5 ms | 870 to 2 030 | 63 / 35 |
+| rT12 | + multi-draws | 53.1 to 67.9 | 13.1 to 17.9 ms | 870 to 1 770 | |
+
+The shrine and the steps now sit at the stand-in's ceiling (68.3 to 68.5). The ride depends on how much of the
+valley is in view: rT11's ride had up to 1 770 draws and held 67 to 68; rT13's reached 1 850 to 2 030 and read 54 to
+59. The Zink recording thread is now the limit (60 to 69% of a core, about 9 to 10 ms a frame at those draw counts),
+and draw-batching can't help with a texture change at almost every draw. Steadiness (rT13): still 0.025 / 0.033 /
+0.091, turning 0.031 / 0.076 / 0.532, fast 0.025 / 0.033 / 0.088 degrees (rT10, rT11 the same).
+
+Not shipped: the ride doesn't hold the ceiling at 2 000 draws.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
