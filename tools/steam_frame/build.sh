@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Cross-build celosia for the Steam Frame (Linux AArch64) from an x86-64 Linux host (WSL2 Ubuntu works), check the ELF
+# and put the package folder together. docs/STEAM_FRAME.md has the whole path.
+#
+#   tools/steam_frame/build.sh [work-dir]          default ~/build/sotc-frame
+#
+# The game code has to be generated first, on the same x86-64 host: ./celosia setup with CELOSIA_BUILD=<work>/host
+# (it recompiles the boot ELF, captures the three code modules by running the game, recompiles them and the VU1
+# microcode). Only the CMake build here is cross-compiled, with zig (0.16, on PATH or SOTC_ZIG) for
+# aarch64-linux-gnu.2.31 and the Steam Runtime sniper ARM64 sysroot's headers (tools/steam_frame/linux-arm64-frame.cmake).
+# The FetchContent sources come from the host build when it has them, so nothing is downloaded twice.
+#
+# Needs cmake 3.21+, ninja, python3, curl, aarch64-linux-gnu-readelf (or llvm-readelf).
+#
+# The package holds nothing from the disc: the game reads its extracted files at run time. Never put the disc, or
+# anything made from it (the recompiled code, captures, dumps), into the package or the repository.
+set -euo pipefail
+
+src="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+work="${1:-${SOTC_FRAME_WORK:-$HOME/build/sotc-frame}}"
+jobs="${SOTC_FRAME_JOBS:-12}"
+mkdir -p -- "$work/cache"
+work="$(cd -- "$work" && pwd)"
+cache="$work/cache"
+host="$work/host"
+build="$work/frame"
+title=SotCFrame
+
+[[ -n "$(find "$host/runner" -maxdepth 1 -name '*.cpp' -print -quit 2>/dev/null)" ]] || {
+    echo "no recompiled game code in $host/runner: run ./celosia setup with CELOSIA_BUILD=$host first" >&2; exit 2; }
+
+if [[ -n "${SOTC_ZIG:-}" ]]; then
+    export PATH="$(dirname -- "$SOTC_ZIG"):$PATH"
+fi
+command -v zig >/dev/null || { echo "zig 0.16 is not on PATH (or set SOTC_ZIG)" >&2; exit 2; }
+
+sysroot_url="https://repo.steampowered.com/steamrt-images-sniper/snapshots/3.0.20260415.224995/com.valvesoftware.SteamRuntime.Sdk-arm64-sniper-sysroot.tar.gz"
+sysroot_sha="8e162d235aeb1e6d283ab028e2c7b933061abc1d59830829c9e311cc73b3dd20"
+if [[ ! -f "$cache/sniper-arm64-sysroot.tar.gz" ]]; then
+    curl --fail --location --retry 3 --output "$cache/sniper-arm64-sysroot.tar.gz.part" "$sysroot_url"
+    mv -- "$cache/sniper-arm64-sysroot.tar.gz.part" "$cache/sniper-arm64-sysroot.tar.gz"
+fi
+sysroot="$work/sysroot"
+if [[ ! -f "$sysroot/.sha256" || "$(cat -- "$sysroot/.sha256")" != "$sysroot_sha" ]]; then
+    echo "$sysroot_sha  $cache/sniper-arm64-sysroot.tar.gz" | sha256sum --check --quiet ||
+        { echo "SHA-256 mismatch: sysroot" >&2; exit 2; }
+    rm -rf -- "$sysroot"
+    mkdir -p -- "$sysroot"
+    tar -xzf "$cache/sniper-arm64-sysroot.tar.gz" -C "$sysroot"
+    python3 "$src/tools/steam_frame/prepare_sysroot.py" "$sysroot"
+    printf '%s\n' "$sysroot_sha" > "$sysroot/.sha256"
+fi
+export SOTC_FRAME_SYSROOT="$sysroot"
+export ZIG_GLOBAL_CACHE_DIR="$work/zig-cache" ZIG_LOCAL_CACHE_DIR="$work/zig-cache"
+
+deps=()
+for name in raylib imgui rlimgui sse2neon; do
+    [[ -d "$host/cmake/_deps/$name-src" ]] && deps+=("-DFETCHCONTENT_SOURCE_DIR_${name^^}=$host/cmake/_deps/$name-src")
+done
+
+# The same switches as ./celosia's configure, for AArch64: no recompiler (it ran on the host), no FFmpeg (SotC has no
+# movies; the Vita build has it off too), no LTO (the whole recompiled game in one link is slow and memory hungry).
+cmake -S "$src/PS2Recomp" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    "-DCMAKE_TOOLCHAIN_FILE=$src/tools/steam_frame/linux-arm64-frame.cmake" \
+    -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_ANALYZER=OFF \
+    -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_FFMPEG=OFF -DPS2X_ENABLE_LTO=OFF -DPS2X_ENABLE_CCACHE=OFF \
+    -DPS2X_ENABLE_SCCACHE=OFF -DCMAKE_EXE_LINKER_FLAGS= \
+    "-DPS2X_RUNNER_DIRS=$host/runner;$host/vu1rec;$src/game/overrides" "${deps[@]}"
+cmake --build "$build" --target ps2EntryRunner --parallel "$jobs"
+
+package="$work/package/$title"
+rm -rf -- "$package"
+mkdir -p -- "$package/licenses"
+# Debug info goes into $work/debug (for reading crash addresses), not the package.
+strip=$(command -v aarch64-linux-gnu-strip || command -v llvm-strip || true)
+objcopy=$(command -v aarch64-linux-gnu-objcopy || command -v llvm-objcopy || true)
+mkdir -p -- "$work/debug"
+cp -L -- "$build/ps2xRuntime/ps2EntryRunner" "$package/celosia"
+if [[ -n "$strip" && -n "$objcopy" ]]; then
+    "$objcopy" --only-keep-debug "$package/celosia" "$work/debug/celosia.debug"
+    "$strip" --strip-debug "$package/celosia"
+    "$objcopy" --add-gnu-debuglink="$work/debug/celosia.debug" "$package/celosia"
+fi
+cp -- "$src/tools/steam_frame/LAUNCH-STEAM-FRAME.sh" "$package/"
+chmod +x "$package/LAUNCH-STEAM-FRAME.sh" "$package/celosia"
+bash -n "$package/LAUNCH-STEAM-FRAME.sh"
+cp -- "$src/LICENSE" "$package/licenses/celosia.txt"
+[[ -f "$host/cmake/_deps/raylib-src/LICENSE" ]] && cp -- "$host/cmake/_deps/raylib-src/LICENSE" "$package/licenses/raylib.txt"
+[[ -f "$host/cmake/_deps/imgui-src/LICENSE.txt" ]] && cp -- "$host/cmake/_deps/imgui-src/LICENSE.txt" "$package/licenses/imgui.txt"
+[[ -f "$host/cmake/_deps/sse2neon-src/LICENSE" ]] && cp -- "$host/cmake/_deps/sse2neon-src/LICENSE" "$package/licenses/sse2neon.txt"
+
+python3 "$src/tools/steam_frame/validate_elf.py" --sysroot "$sysroot" --output "$work/ELF-CHECK.json" \
+    "celosia=$package/celosia"
+python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" \
+    --pin "sysroot=$sysroot_sha" --pin "zig=$(zig version)"
+# The test tool frame.sh's scripted runs use (not part of the package): a controller through uinput (vpad).
+"$src/tools/steam_frame/zig-cc" -O2 -o "$work/vpad" "$src/tools/steam_frame/vpad.c"
+echo "Package: $package"

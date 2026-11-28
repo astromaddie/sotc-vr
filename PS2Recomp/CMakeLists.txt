@@ -62,6 +62,9 @@ if(PS2X_IS_ARM_TARGET)
     if(PS2X_IS_AARCH64_TARGET AND APPLE)
         # macOS ARM64 already uses optimal defaults
         message(STATUS "macOS ARM64 - using default compiler flags")
+    elseif(PS2X_IS_AARCH64_TARGET AND PS2X_STEAM_FRAME)
+        # The Steam Frame's toolchain (tools/steam_frame/linux-arm64-frame.cmake) picks the CPU (-mcpu=cortex_a76)
+        message(STATUS "Steam Frame ARM64 - CPU flags from the toolchain")
     elseif(PS2X_IS_AARCH64_TARGET AND MSVC)
         # Windows ARM64 - MSVC already uses optimal defaults
         message(STATUS "Windows ARM64 (MSVC) - using default compiler flags")
@@ -80,6 +83,12 @@ if(PS2X_IS_ARM_TARGET)
             add_compile_options(-march=armv8-a+fp+simd)
         endif()
     endif()
+endif()
+
+# x86-64 Linux (the host build that captures the modules): the runtime and the recompiled code use SSE4.1 intrinsics
+# (_mm_min_epi32, _mm_extract_epi32...), which GCC and Clang only inline with the ISA enabled.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT MSVC)
+    add_compile_options(-msse4.1)
 endif()
 
 if(PS2X_BUILD_RECOMP)

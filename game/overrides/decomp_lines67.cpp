@@ -8,7 +8,11 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace lines67
 {
@@ -52,7 +56,16 @@ namespace lines67
             static State s;
             return s;
         }
+#if defined(__APPLE__)
         uint64_t base() { return reinterpret_cast<uint64_t>(_dyld_get_image_header(0)); }
+#else
+        // Linux: the executable's load address, from any of its own symbols.
+        uint64_t base()
+        {
+            Dl_info info{};
+            return dladdr(reinterpret_cast<void *>(&state), &info) ? reinterpret_cast<uint64_t>(info.dli_fbase) : 0u;
+        }
+#endif
         uint64_t every()
         {
             static const uint64_t n = ps2_diag::env("SOTC_LINES67_EVERY") ? std::strtoull(ps2_diag::env("SOTC_LINES67_EVERY"), nullptr, 10) : 300u;

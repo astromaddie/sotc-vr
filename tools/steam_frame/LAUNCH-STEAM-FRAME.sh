@@ -1,0 +1,31 @@
+#!/bin/sh
+# Steam Frame launcher for celosia (Shadow of the Colossus). Steam runs it inside Steam Linux Runtime 4 (arm64). The
+# play folder ($XDG_DATA_HOME/<title>: settings, memory cards, logs, shots and the extracted disc in disc/) is outside
+# the install folder, so a reinstall keeps it. tools/steam_frame/frame.sh disc puts the disc there.
+here=$(cd "$(dirname "$0")" && pwd)
+: "${XDG_DATA_HOME:=$HOME/.local/share}"
+export XDG_DATA_HOME
+state="$XDG_DATA_HOME/$(basename "$here")"
+mkdir -p "$state/logs" "$state/memcards"
+[ -f "$state/logs/run.log" ] && mv -f "$state/logs/run.log" "$state/logs/run.previous.log"
+# The native renderer, sound and IOP, as ./celosia run plays (SOTC_NATIVE=0 in diag.env: the emulated PS2).
+: "${SOTC_NATIVE:=1}"
+export SOTC_NATIVE
+[ "$SOTC_NATIVE" = 0 ] && unset SOTC_NATIVE
+export PS2X_MEMCARD_DIR="$state/memcards"
+# One-shot diagnostics armed by tools/steam_frame/frame.sh: read, then deleted.
+if [ -f "$state/diag.env" ]; then
+    . "$state/diag.env"
+    rm -f "$state/diag.env"
+fi
+# celosia_settings.cfg, logs/ and shots/ are relative to the working directory.
+cd "$state" || exit 1
+if [ ! -f "$state/disc/SCUS_974.72" ]; then
+    echo "no disc in $state/disc (tools/steam_frame/frame.sh disc)" >"$state/logs/run.log"
+    exit 1
+fi
+# An unattended run (diag.env) stops on its own even if its driver goes away.
+if [ -n "${SOTC_RUN_SECONDS:-}" ]; then
+    exec timeout -k 10 "$SOTC_RUN_SECONDS" "$here/celosia" "$state/disc/SCUS_974.72" >"$state/logs/run.log" 2>&1
+fi
+exec "$here/celosia" "$state/disc/SCUS_974.72" >"$state/logs/run.log" 2>&1

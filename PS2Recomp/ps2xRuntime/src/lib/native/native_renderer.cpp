@@ -41,7 +41,7 @@ extern "C" int ps2x_c1_core3();                       // ps2_vita_runtime.cpp (r
 extern "C" int ps2x_k3_state();                       // ps2_vita_runtime.cpp (round K3): 0 off, 1 wanted / core 3 off, 2 core 3 ours
 #endif
 
-#if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM))
+#if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM)) || (defined(__linux__) && !defined(__ANDROID__))
 #define PS2X_NATIVE_GL 1
 #endif
 
@@ -94,6 +94,17 @@ namespace native_renderer
         // round 38 turns them on (Tuning::bodyShadows' default, a menu item).
         // Round 36: the particle sacrifice on by default (half the emitters'
         // work in particle-heavy scenes): the Vita's High preset has it.
+#elif defined(__linux__) && !defined(__ANDROID__)
+        // Linux (the Steam Frame): the OpenGL renderer threaded as on the
+        // Vita (it draws and shows on its own thread, textures and meshes
+        // built on a worker, the model hooks' host work beside the game
+        // thread, shaders compiled at start), since one Frame core is well
+        // under the Mac's. Each has its variable to turn it off.
+        d.renderThread = true;
+        d.asyncBuilds = true;
+        d.hookWorker = true;
+        d.holdIncomplete = true;
+        d.warmShaders = true;
 #endif
         return d;
     }
@@ -1249,8 +1260,8 @@ namespace
 
     bool wantGl()
     {
-#if defined(__vita__)
-        return true;
+#if defined(__vita__) || (defined(__linux__) && !defined(__ANDROID__))
+        return true; // no Metal here: OpenGL is the native renderer
 #else
         const char *gl = ps2_diag::env("SOTC_NATIVE_GL");
         return gl && (std::atoi(gl) != 0 || std::string(gl) == "check");
@@ -1307,6 +1318,7 @@ namespace native_renderer
 #endif
     }
     void setPresentHook(std::function<void(uint32_t, uint32_t, uint32_t)> hook) { g_presentHook = std::move(hook); }
+    bool hasPresentHook() { return static_cast<bool>(g_presentHook); }
 
     bool available()
     {
@@ -3110,6 +3122,8 @@ namespace native_renderer
         // SOTC_SCALE_CYCLE=N (testing a live resolution change, round 25):
         // every N frames the next render scale of 0.5, 1, 1.5, 2 (up to
         // kMaxRenderScale), as the menu's Resolution item sets it.
+        // SOTC_SCALE_CYCLE_LIST=1,2,3 (the Steam Frame's measurements): those
+        // scales instead, in that order, round and round.
         static const int scaleCycle = ps2_diag::env("SOTC_SCALE_CYCLE") ? std::atoi(ps2_diag::env("SOTC_SCALE_CYCLE")) : 0;
         if (scaleCycle > 0)
         {
@@ -3117,9 +3131,25 @@ namespace native_renderer
             static int next = 0;
             if (++frames % static_cast<uint64_t>(scaleCycle) == 0u)
             {
-                static const float scales[] = {0.5f, 1.0f, 1.5f, 2.0f, 1.5f, 1.0f};
+                static const std::vector<float> scales = []
+                {
+                    std::vector<float> v;
+                    if (const char *list = ps2_diag::env("SOTC_SCALE_CYCLE_LIST"))
+                        for (const char *p = list; *p;)
+                        {
+                            char *end = nullptr;
+                            const float f = std::strtof(p, &end);
+                            if (end == p)
+                                break;
+                            v.push_back(f);
+                            p = *end == ',' ? end + 1 : end;
+                        }
+                    if (v.empty())
+                        v = {0.5f, 1.0f, 1.5f, 2.0f, 1.5f, 1.0f};
+                    return v;
+                }();
                 Tuning &t = tuning();
-                t.renderScale = std::clamp(scales[next++ % 6], kMinRenderScale, kMaxRenderScale);
+                t.renderScale = std::clamp(scales[next++ % scales.size()], kMinRenderScale, kMaxRenderScale);
                 t.preset = static_cast<float>(matchingPreset(t));
                 std::fprintf(stderr, "[scale-cycle] frame %llu: render scale %g\n", static_cast<unsigned long long>(frames), t.renderScale);
             }

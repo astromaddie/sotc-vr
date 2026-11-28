@@ -35,7 +35,10 @@ function(EnableFastReleaseMode TargetName)
     endif()
 
     # Vita: LTO over the whole recompiled game is too slow and memory hungry.
-    if(IPO_SUPPORTED AND NOT PS2X_IS_VITA)
+    # PS2X_ENABLE_LTO=OFF: the same elsewhere (the Linux capture and Steam Frame builds).
+    if(DEFINED PS2X_ENABLE_LTO AND NOT PS2X_ENABLE_LTO)
+        message("> LTO off for ${TargetName} (PS2X_ENABLE_LTO=OFF)")
+    elseif(IPO_SUPPORTED AND NOT PS2X_IS_VITA)
         set_property(TARGET ${TargetName} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
     else()
         message(WARNING "Interprocedural optimization not supported: ${ipo_error}")

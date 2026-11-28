@@ -143,6 +143,8 @@ namespace native_renderer
     // host instead of reading it back (the Vita: Vita3K's CPU reads of render
     // targets do not see the GPU's output). Called from the render thread.
     void setPresentHook(std::function<void(uint32_t texture, uint32_t width, uint32_t height)> hook);
+    // A present hook is set: the renderer puts its pictures on screen itself and keeps no CPU copy (latestFrame).
+    bool hasPresentHook();
 
     bool hasMesh(uint64_t id);
     // The backend has this mesh now (not just a build of it on the worker).

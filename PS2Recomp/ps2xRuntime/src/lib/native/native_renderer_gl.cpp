@@ -19,12 +19,19 @@
 #include "runtime/ps2_stats.h"
 #include "runtime/ps2_thread_load.h"
 
-#if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM))
+#if defined(__APPLE__) || (defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM)) || (defined(__linux__) && !defined(__ANDROID__))
 
 #if defined(__APPLE__)
 #define GL_SILENCE_DEPRECATION
 #include <OpenGL/gl3.h>
 #include <malloc/malloc.h>
+#elif defined(__linux__)
+// Linux (the Steam Frame build, and x86-64 for the module capture): desktop GL 3.3 core
+// through libGL (Mesa; Zink on the Frame), entry points linked directly.
+#define GL_GLEXT_PROTOTYPES 1
+#include <GL/glcorearb.h>
+#include <malloc.h>
+#define PS2X_NATIVE_LINUX 1
 #else
 #include <mutex>
 #include <malloc.h>
@@ -375,6 +382,8 @@ namespace
     {
 #if defined(PS2X_NATIVE_VITA)
         return mallinfo().uordblks;
+#elif defined(PS2X_NATIVE_LINUX)
+        return static_cast<uint32_t>(mallinfo().uordblks); // glibc 2.31 floor: no mallinfo2
 #else
         malloc_statistics_t stats{};
         malloc_zone_statistics(nullptr, &stats);

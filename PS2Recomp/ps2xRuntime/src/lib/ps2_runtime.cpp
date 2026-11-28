@@ -1,5 +1,10 @@
-#if defined(__APPLE__)
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
 #include "GLFW/glfw3.h"
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+// rlgl's (raylib, C): the shared picture drawn without blending. Declared here, since rlgl.h before raylib.h
+// defines raylib's types a second time.
+extern "C" void rlSetBlendFactors(int glSrcFactor, int glDstFactor, int glEquation);
 #endif
 #include "runtime/ps2_diag.h"
 #include "runtime/gs/gs_hw_backend.h"
@@ -447,7 +452,7 @@ static Texture2D g_directFrame{};
 
 static void waitDirectFrame(uint64_t fence)
 {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
     // glWaitSync without pulling GL headers in here (GLFW owns them).
     using WaitSync = void (*)(void *, unsigned int, uint64_t);
     static WaitSync waitSync = reinterpret_cast<WaitSync>(glfwGetProcAddress("glWaitSync"));
@@ -456,6 +461,49 @@ static void waitDirectFrame(uint64_t fence)
 #else
     (void)fence;
 #endif
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+// Linux (the Steam Frame build), SOTC_LINUX_PRESENT=shared (the default): the native renderer's context shares objects
+// with the window's, and its render thread hands each finished picture over as a texture and a fence (its present hook)
+// instead of a copy read back into memory and uploaded again. The host loop waits on the fence on its own context (on
+// the GPU, not the CPU) and draws the texture. "readback": the Mac's SOTC_NATIVE_GL path (latestFrame, a copy); on the
+// Frame it held 60 too, with the render thread at 8 to 11 ms a frame instead of under 1 (docs/STEAM_FRAME.md).
+static bool linuxSharedPresent()
+{
+    static const bool on = []
+    {
+        const char *e = std::getenv("SOTC_LINUX_PRESENT");
+        return !(e && std::string(e) == "readback");
+    }();
+    return on;
+}
+struct LinuxSharedFrame
+{
+    std::mutex mutex;
+    uint32_t texture = 0, width = 0, height = 0;
+    void *fence = nullptr; // the newest picture's, until the host loop takes it
+};
+static LinuxSharedFrame g_linuxShared;
+using LinuxFenceSync = void *(*)(unsigned int, unsigned int);
+using LinuxDeleteSync = void (*)(void *);
+using LinuxWaitSync = void (*)(void *, unsigned int, uint64_t);
+using LinuxFlush = void (*)();
+#endif
+
+// A picture of what the window shows, for the snapshots: a GL render target handed over as it is (SOTC_LINUX_PRESENT=
+// shared) is y-up and keeps the picture's alpha, which the display ignores.
+static Image shownImage(const Texture2D &shown, bool flipY)
+{
+    Image shot = LoadImageFromTexture(shown);
+    if (flipY)
+    {
+        ImageFlipVertical(&shot);
+        if (shot.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
+            for (size_t i = 3; i < static_cast<size_t>(shot.width) * shot.height * 4u; i += 4)
+                static_cast<uint8_t *>(shot.data)[i] = 255u;
+    }
+    return shot;
 }
 
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
@@ -1085,6 +1133,12 @@ bool PS2Runtime::initialize(const char *title)
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (std::getenv("PS2X_HIDDEN_WINDOW") ? FLAG_WINDOW_HIDDEN : 0));
 #endif
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+#if defined(__linux__) && !defined(__ANDROID__)
+        // PS2X_GAMEPAD_MAPPING=<SDL-style mapping line(s)>: pads GLFW's own table doesn't know (the Steam Frame
+        // build's scripted test pad, tools/steam_frame/vpad.c, passes its line through diag.env).
+        if (const char *mapping = std::getenv("PS2X_GAMEPAD_MAPPING"); mapping && *mapping)
+            std::fprintf(stderr, "[pad] extra gamepad mapping: %s\n", SetGamepadMappings(mapping) ? "taken" : "refused");
+#endif
 #if defined(__APPLE__)
         if (std::getenv("PS2X_GS_HW"))
         {
@@ -1128,6 +1182,53 @@ bool PS2Runtime::initialize(const char *title)
                                               { glfwMakeContextCurrent(nativeContext); });
             else
                 std::cerr << "[native] could not create the OpenGL context" << std::endl;
+        }
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+        // Linux has no Metal: the native renderer is the OpenGL one (as SOTC_NATIVE_GL=1
+        // on the Mac), on a hidden context of its own, current on its render thread.
+        if (std::getenv("SOTC_NATIVE"))
+        {
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+            glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+            glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+            GLFWwindow *mainWindow = glfwGetCurrentContext();
+            const bool shared = linuxSharedPresent();
+            GLFWwindow *nativeContext = glfwCreateWindow(16, 16, "native", nullptr, shared ? mainWindow : nullptr);
+            glfwWindowHint(GLFW_VISIBLE, GLFW_TRUE);
+            glfwMakeContextCurrent(mainWindow);
+            if (nativeContext)
+                native_renderer::setGlContext([nativeContext]
+                                              { glfwMakeContextCurrent(nativeContext); });
+            else
+                std::cerr << "[native] could not create the OpenGL context" << std::endl;
+            if (nativeContext && shared)
+            {
+                // On the render thread, its context current: a fence after the picture's last pass, flushed so the
+                // GPU has it, then the texture and the fence for the host loop (an older fence it never took goes).
+                native_renderer::setPresentHook([](uint32_t texture, uint32_t width, uint32_t height)
+                                                {
+                    static const auto fenceSync = reinterpret_cast<LinuxFenceSync>(glfwGetProcAddress("glFenceSync"));
+                    static const auto deleteSync = reinterpret_cast<LinuxDeleteSync>(glfwGetProcAddress("glDeleteSync"));
+                    static const auto flush = reinterpret_cast<LinuxFlush>(glfwGetProcAddress("glFlush"));
+                    void *fence = fenceSync(0x9117u /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0u);
+                    flush();
+                    void *stale = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(g_linuxShared.mutex);
+                        stale = g_linuxShared.fence;
+                        g_linuxShared.texture = texture;
+                        g_linuxShared.width = width;
+                        g_linuxShared.height = height;
+                        g_linuxShared.fence = fence;
+                    }
+                    if (stale)
+                        deleteSync(stale); });
+            }
+            std::fprintf(stderr, "[native] Linux: OpenGL renderer on its own context, picture %s\n",
+                         shared ? "handed over as a shared texture (SOTC_LINUX_PRESENT=shared)" : "read back and uploaded");
         }
 #endif
 #if defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM)
@@ -3181,6 +3282,7 @@ void PS2Runtime::run()
     // overlay, the debug UI and the settings menu.
     // Set while the native renderer's GL picture is shown: GL textures are y-up.
     bool hostFrameFlipY = false;
+    bool hostFrameOpaque = false; // drawn without blending: the display ignores the picture's alpha
     std::function<void(const Texture2D &, uint32_t, uint32_t)> drawHostFrame = [&](const Texture2D &shown, uint32_t presentWidth, uint32_t presentHeight)
     {
             BeginDrawing();
@@ -3211,7 +3313,14 @@ void PS2Runtime::run()
                 (screenHeight - dstHeight) * 0.5f,
                 dstWidth,
                 dstHeight};
+            if (hostFrameOpaque)
+            {
+                rlSetBlendFactors(1 /* GL_ONE */, 0 /* GL_ZERO */, 0x8006 /* GL_FUNC_ADD */);
+                BeginBlendMode(BLEND_CUSTOM);
+            }
             DrawTexturePro(shown, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            if (hostFrameOpaque)
+                EndBlendMode();
             if (GetTime() < g_pictureLabelUntil) // F9 just flipped the picture: say which one shows
             {
                 const char *label = g_pictureLabelNative ? "NATIVE" : "GS (emulated)";
@@ -3492,12 +3601,45 @@ void PS2Runtime::run()
 #else
         UploadFrame(frameTex, this, presentWidth, presentHeight);
 #endif
+        bool shownFlipY = false; // the picture shown is a GL render target as it is (y-up, its alpha kept)
 #if !(defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM))
         // The native renderer's picture at its own size (it may draw larger
         // than the PS2's 512 x 448), filtered: not through the GS's display.
         static Texture2D nativeTex{};
         static std::vector<uint8_t> nativePixels;
         bool nativeOnScreen = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+        static Texture2D linuxSharedTex{};
+        if (native_renderer::shown() && linuxSharedPresent())
+        {
+            void *fence = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(g_linuxShared.mutex);
+                if (g_linuxShared.fence)
+                {
+                    fence = g_linuxShared.fence;
+                    g_linuxShared.fence = nullptr;
+                    linuxSharedTex = Texture2D{g_linuxShared.texture, static_cast<int>(g_linuxShared.width), static_cast<int>(g_linuxShared.height), 1,
+                                               PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+                }
+            }
+            if (fence)
+            {
+                static const auto waitSync = reinterpret_cast<LinuxWaitSync>(glfwGetProcAddress("glWaitSync"));
+                static const auto deleteSync = reinterpret_cast<LinuxDeleteSync>(glfwGetProcAddress("glDeleteSync"));
+                waitSync(fence, 0u, 0xFFFFFFFFFFFFFFFFull /* GL_TIMEOUT_IGNORED */);
+                deleteSync(fence);
+            }
+            if (linuxSharedTex.id)
+            {
+                presentWidth = static_cast<uint32_t>(linuxSharedTex.width);
+                presentHeight = static_cast<uint32_t>(linuxSharedTex.height);
+                nativeOnScreen = true;
+                shownFlipY = true;
+            }
+        }
+        else
+#endif
         if (native_renderer::shown())
         {
             uint32_t nw = 0, nh = 0;
@@ -3522,7 +3664,11 @@ void PS2Runtime::run()
                 nativeOnScreen = true;
             }
         }
+#if defined(__linux__) && !defined(__ANDROID__)
+        const Texture2D &shownTex = shownFlipY ? linuxSharedTex : nativeOnScreen ? nativeTex : (g_directFrame.id ? g_directFrame : frameTex);
+#else
         const Texture2D &shownTex = nativeOnScreen ? nativeTex : (g_directFrame.id ? g_directFrame : frameTex);
+#endif
         // F8: the same moment twice, for comparing: the emulated picture (the
         // native one hidden for a few frames so the GS draws), the native one,
         // and the list of the native draws of that frame, in shots/f8_<n>_*.
@@ -3554,7 +3700,7 @@ void PS2Runtime::run()
             else if (f8Wait > 0 && --f8Wait == 0)
             {
                 const std::string base = "shots/f8_" + std::to_string(f8Count++);
-                Image shot = LoadImageFromTexture(shownTex);
+                Image shot = shownImage(shownTex, shownFlipY);
                 ImageCrop(&shot, Rectangle{0.0f, 0.0f, static_cast<float>(presentWidth), static_cast<float>(presentHeight)});
                 ExportImage(shot, (base + "_emulated.png").c_str());
                 UnloadImage(shot);
@@ -3840,7 +3986,7 @@ void PS2Runtime::run()
             const int snapRequest = ps2_stats::snapshotRequest.exchange(-1, std::memory_order_relaxed);
             if (snapRequest >= 0)
             {
-                Image shot = LoadImageFromTexture(shownTex);
+                Image shot = shownImage(shownTex, shownFlipY);
                 ImageCrop(&shot, Rectangle{0.0f, 0.0f, static_cast<float>(presentWidth), static_cast<float>(presentHeight)});
                 ExportImage(shot, (std::string(snapshotDir) + "/snap_" + std::to_string(snapRequest) + ".png").c_str());
                 UnloadImage(shot);
@@ -3869,7 +4015,7 @@ void PS2Runtime::run()
             {
                 if (!burstShot)
                     nextSnapshot += snapshotPeriod;
-                Image shot = LoadImageFromTexture(shownTex);
+                Image shot = shownImage(shownTex, shownFlipY);
                 ImageCrop(&shot, Rectangle{0.0f, 0.0f, static_cast<float>(presentWidth), static_cast<float>(presentHeight)});
                 const std::string path = std::string(snapshotDir) + "/frame_" + std::to_string(snapshotIndex) + ".png";
                 ExportImage(shot, path.c_str());
@@ -3945,7 +4091,10 @@ void PS2Runtime::run()
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
 #else
+        hostFrameFlipY = shownFlipY;
+        hostFrameOpaque = shownFlipY;
         drawHostFrame(shownTex, presentWidth, presentHeight);
+        hostFrameFlipY = hostFrameOpaque = false;
 #endif
         hostmenu::update();
 

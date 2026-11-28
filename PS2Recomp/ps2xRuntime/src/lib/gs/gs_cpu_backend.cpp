@@ -3611,6 +3611,10 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
         // and convert the whole display buffer for nothing (round 19).
         return {};
 #endif
+        // The same with a present hook elsewhere (Linux, SOTC_LINUX_PRESENT=shared): without this it went on to
+        // snapshot and convert local memory every refresh (about half a core on the Steam Frame).
+        if (native_renderer::hasPresentHook())
+            return {};
         const GSPmodeState pmode = decodePmode(request.pmode);
         const bool first = pmode.enableCrt1;
         const uint64_t dispfb = first ? request.dispfb1 : request.dispfb2, display = first ? request.display1 : request.display2;
