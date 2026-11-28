@@ -1544,7 +1544,8 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
     namespace vrmv
     {
         bool alloc = false;      // makeTarget makes two-layer targets (the stereo slot is in)
-        bool mvPass = false;     // a multiview pass: bindTarget binds mvFbo, bindTexture binds arrays on units 1-4
+        bool mvPass = false;     // a multiview pass: bindTarget binds mvFbo, bindTexture binds the eye pictures' arrays
+        bool fx = false;         // the whole stereo render() multiview, the effects' full-screen passes too (SOTC_VR_MV_FX, default on)
         GLuint bound2D[8] = {};  // what bindTexture last put on each unit
         uint64_t arrayMisses = 0;
         std::unordered_map<GLuint, GLuint> arrayOf, twinOf; // a layer's view: its array; the other layer's view
@@ -2598,9 +2599,13 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
 #if defined(PS2X_VR)
 #define VR_CLIP(d) vrClip(d) // the VR title's eye passes: the draw's clip taken to the eye
 #define VR_CLIP_N (vrmv::mvPass ? 8 : 4) // (a multiview pass sends both eyes')
+// VR round 3: the picture's full-screen quads that test neither depth nor stencil (the shadows' darkening, the glow's
+// composite, the screen blur) drawn on its colour alone: that pass doesn't load and store the eye's depth / stencil.
+#define VR_PLAIN(c) (vr.on ? colorPlain : (c))
 #else
 #define VR_CLIP(d) (d).clip
 #define VR_CLIP_N 4
+#define VR_PLAIN(c) (c)
 #endif
         // This frame's dynamic vertices (and the indices of the indexed ones).
         // Grown without clearing what is added (frameMesh hands out room
@@ -3929,14 +3934,22 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
 #if defined(PS2X_VR)
             if (unit >= 0 && unit < 8)
                 vrmv::bound2D[unit] = texture;
-            if (vrmv::mvPass && unit >= 1 && unit <= 4)
+            if (vrmv::mvPass)
             {
-                // The multiview programs read the eye pictures on units 1-4 as arrays, at the view's layer.
+                // The multiview programs read the eye pictures as arrays, at the view's layer (units 1-4 of the world
+                // programs, 0-2 of the full-screen one); the game's textures (unit 0 of the world) stay 2D.
                 const auto it = vrmv::arrayOf.find(texture);
-                if (it == vrmv::arrayOf.end() && texture)
-                    ++vrmv::arrayMisses;
-                glBindTexture(GL_TEXTURE_2D_ARRAY, it == vrmv::arrayOf.end() ? 0u : it->second);
-                return;
+                if (it != vrmv::arrayOf.end())
+                {
+                    glBindTexture(GL_TEXTURE_2D_ARRAY, it->second);
+                    return;
+                }
+                if (unit >= 1 && unit <= 4)
+                {
+                    vrmv::arrayMisses += texture ? 1u : 0u;
+                    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+                    return;
+                }
             }
 #endif
             glBindTexture(GL_TEXTURE_2D, texture);
@@ -4135,6 +4148,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         int vrCur = 0;             // the stereo pass's eye in use (its targets' texture / fbo / depth)
         std::function<void()> vrLocalFlip; // render()'s own references to eye pictures, to the other eye's (vrEye)
         GLuint vrMvMain = 0, vrMvSkin = 0;  // the multiview main and skinning programs (mainsStore[1] holds the rest)
+        GLuint vrMvQuad = 0;                // the multiview full-screen program (vrmv::fx)
         int vrMvState = 0;                  // 0 not built, 1 built, -1 failed
         uint64_t vrArenaUploaded = ~0ull; // the frame whose arena is in the GPU's buffer (the replays don't send it again)
         native_vr::FrameCamera vrCam;     // the frame's camera (handed over with its draws)
@@ -4351,7 +4365,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         template <class F, class Save, class Load>
         void vrBoth(F &&fn, Save &&save, Load &&load)
         {
-            if (!vr.stereo)
+            if (!vr.stereo || vrmv::fx)
             {
                 fn();
                 return;
@@ -4396,6 +4410,13 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         }
         void vrMvEnd()
         {
+            if (vrmv::fx)
+            {
+                static const bool flushFx = !std::getenv("SOTC_VR_MV_FLUSH") || std::atoi(std::getenv("SOTC_VR_MV_FLUSH")) != 0;
+                if (flushFx && vr.stereo)
+                    glFlush(); // each world pass handed to the GPU as soon as it's recorded
+                return;
+            }
             if (!vrmv::mvPass)
                 return;
             vrmv::mvPass = false;
@@ -4403,6 +4424,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             std::swap(mainProgram, vrMvMain);
             std::swap(skinProgram, vrMvSkin);
             boundProgram = boundFbo = ~0u;
+            // SOTC_VR_MV_FLUSH=1: each world pass handed to the GPU as soon as it's recorded (the GPU starts on the
+            // frame while the driver records the rest).
+            static const bool flush = std::getenv("SOTC_VR_MV_FLUSH") && std::atoi(std::getenv("SOTC_VR_MV_FLUSH")) != 0;
+            if (flush)
+                glFlush();
             static const bool check = std::getenv("SOTC_VR_MV_CHECK") != nullptr;
             if (check)
             {
@@ -4501,6 +4527,35 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 return false;
             vrMvMain = m[0].program;
             vrMvSkin = m[1].program;
+            {
+                // The full-screen passes' program: its pictures read as arrays at the view's layer.
+                std::string qv = kQuadVertex, qf = kQuadFragment;
+                qv.insert(qv.find('\n') + 1, "#extension GL_OVR_multiview2 : require\nlayout(num_views = 2) in;\n");
+                qf.insert(qf.find('\n') + 1, "#extension GL_OVR_multiview2 : require\n#define VRTEX(s, uv) texture(s, vec3((uv), float(gl_ViewID_OVR)))\n"
+                                              "#define VRFETCH(s, p, l) texelFetch(s, ivec3((p), int(gl_ViewID_OVR)), l)\n");
+                auto all = [&](const std::string &from, const std::string &to)
+                {
+                    for (size_t at = qf.find(from); at != std::string::npos; at = qf.find(from, at + to.size()))
+                        qf.replace(at, from.size(), to);
+                };
+                all("uniform sampler2D uSrc, uSrc2, uDepth;", "uniform sampler2DArray uSrc, uSrc2, uDepth;");
+                for (const char *n : {"uSrc2", "uSrc", "uDepth"})
+                {
+                    all(std::string("texture(") + n + ",", std::string("VRTEX(") + n + ",");
+                    all(std::string("texelFetch(") + n + ",", std::string("VRFETCH(") + n + ",");
+                    all(std::string("textureSize(") + n + ", 0)", std::string("textureSize(") + n + ", 0).xy");
+                }
+                vrMvQuad = program(qv.c_str(), qf.c_str(), {"aPos"});
+                if (vrMvQuad)
+                {
+                    glUseProgram(vrMvQuad);
+                    glUniform1i(glGetUniformLocation(vrMvQuad, "uSrc"), 0);
+                    glUniform1i(glGetUniformLocation(vrMvQuad, "uSrc2"), 1);
+                    glUniform1i(glGetUniformLocation(vrMvQuad, "uDepth"), 2);
+                    glUseProgram(0);
+                }
+                std::fprintf(stderr, "[vr-mv] multiview full-screen program: %s\n", vrMvQuad ? "built" : "didn't build (the effects run per eye)");
+            }
             vrMvState = 1;
             return true;
         }
@@ -4521,7 +4576,21 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             std::memcpy(vr.G, G0, sizeof(vr.G));
             vr.in = in;
             vrmv::alloc = true;
+            static const bool fxWanted = !std::getenv("SOTC_VR_MV_FX") || std::atoi(std::getenv("SOTC_VR_MV_FX")) != 0;
+            if (fxWanted && vrMvQuad)
+            {
+                // Everything multiview: the world programs and the full-screen one in for the whole render().
+                vrMvBegin();
+                std::swap(quadProgram, vrMvQuad);
+                vrmv::fx = true;
+            }
             render(w, h);
+            if (vrmv::fx)
+            {
+                vrmv::fx = false;
+                std::swap(quadProgram, vrMvQuad);
+                vrMvEnd();
+            }
             vrmv::alloc = false;
             vrLocalFlip = nullptr; // (render()'s locals are gone)
             vrEye(0);
@@ -6909,7 +6978,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 Renderer *r;
                 ~MvEnd() { r->vrMvEnd(); }
             } mvEnd{this};
-            if (vr.stereo)
+            if (vr.stereo && !vrmv::fx)
             {
                 for (int e = 0; e < 2; ++e)
                 {
@@ -8044,7 +8113,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 const float params[4] = {(b.scale - 1.0f) * f + 1.0f, std::fabs(b.angle) >= 0.01570796f ? -b.angle * f : 0.0f,
                                          b.dx * f / 256.0f, -b.dy * f / 224.0f}; // PS2 pixels
                 const float alpha[4] = {1.0f / static_cast<float>(i + 1), 0, 0, 0};
-                quad(color, 3, QuadBlend::Over, alpha, nullptr, params, true);
+                quad(VR_PLAIN(color), 3, QuadBlend::Over, alpha, nullptr, params, true);
             }
         };
 #if defined(PS2X_NATIVE_VITA)
@@ -8462,7 +8531,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 quad(color, 14, QuadBlend::Over, black);
                 return;
             }
-            glowComposite(color);
+            glowComposite(VR_PLAIN(color));
         };
 #if defined(PS2X_NATIVE_VITA)
         // Round 65c: the soft shadows' mask on the Vita. The counted pixels
@@ -8673,7 +8742,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             blur(rounds);
             const float amount[4] = {softAmount, 0, 0, 0};
             bindTexture(0, bloomTex[0].texture);
-            quad(color, 9, QuadBlend::Darken, amount);
+            quad(VR_PLAIN(color), 9, QuadBlend::Darken, amount);
         };
         bool haveRefraction = false;
         uint32_t screenCopyOrder = 0;
