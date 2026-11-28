@@ -66,7 +66,7 @@ ours() {
 guard() {
     # Exit non-zero if any other title or VR app is running.
     local busy
-    busy=$(remote "ps -eo args | grep -E '[S]teamLaunch|[t]respasser-frame|[l]epton-steamlaunch|[d]evkit-game/|[S]M3DL|[G]HR|[G]odHand|[S]otC' | grep -v 'devkit-game/$title/' || true")
+    busy=$(remote "ps -eo args | grep -E '[S]teamLaunch|[t]respasser-frame|[l]epton-steamlaunch|[d]evkit-game/|[S]M3DL|[G]HR|[G]odHand|[S]otC' | grep -v 'devkit-game/$title/' | grep -v '^/usr/bin/pacman' || true")
     if [[ -n "$busy" ]]; then
         echo "Something else is running on the Frame:" >&2
         printf '%s\n' "$busy" >&2

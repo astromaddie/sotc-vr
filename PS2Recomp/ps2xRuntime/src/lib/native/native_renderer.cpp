@@ -1318,6 +1318,7 @@ namespace native_renderer
 #endif
     }
     void setPresentHook(std::function<void(uint32_t, uint32_t, uint32_t)> hook) { g_presentHook = std::move(hook); }
+    bool hasPresentHook() { return static_cast<bool>(g_presentHook); }
 
     bool available()
     {
@@ -3121,6 +3122,8 @@ namespace native_renderer
         // SOTC_SCALE_CYCLE=N (testing a live resolution change, round 25):
         // every N frames the next render scale of 0.5, 1, 1.5, 2 (up to
         // kMaxRenderScale), as the menu's Resolution item sets it.
+        // SOTC_SCALE_CYCLE_LIST=1,2,3 (the Steam Frame's measurements): those
+        // scales instead, in that order, round and round.
         static const int scaleCycle = ps2_diag::env("SOTC_SCALE_CYCLE") ? std::atoi(ps2_diag::env("SOTC_SCALE_CYCLE")) : 0;
         if (scaleCycle > 0)
         {
@@ -3128,9 +3131,25 @@ namespace native_renderer
             static int next = 0;
             if (++frames % static_cast<uint64_t>(scaleCycle) == 0u)
             {
-                static const float scales[] = {0.5f, 1.0f, 1.5f, 2.0f, 1.5f, 1.0f};
+                static const std::vector<float> scales = []
+                {
+                    std::vector<float> v;
+                    if (const char *list = ps2_diag::env("SOTC_SCALE_CYCLE_LIST"))
+                        for (const char *p = list; *p;)
+                        {
+                            char *end = nullptr;
+                            const float f = std::strtof(p, &end);
+                            if (end == p)
+                                break;
+                            v.push_back(f);
+                            p = *end == ',' ? end + 1 : end;
+                        }
+                    if (v.empty())
+                        v = {0.5f, 1.0f, 1.5f, 2.0f, 1.5f, 1.0f};
+                    return v;
+                }();
                 Tuning &t = tuning();
-                t.renderScale = std::clamp(scales[next++ % 6], kMinRenderScale, kMaxRenderScale);
+                t.renderScale = std::clamp(scales[next++ % scales.size()], kMinRenderScale, kMaxRenderScale);
                 t.preset = static_cast<float>(matchingPreset(t));
                 std::fprintf(stderr, "[scale-cycle] frame %llu: render scale %g\n", static_cast<unsigned long long>(frames), t.renderScale);
             }

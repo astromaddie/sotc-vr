@@ -464,16 +464,17 @@ static void waitDirectFrame(uint64_t fence)
 }
 
 #if defined(__linux__) && !defined(__ANDROID__)
-// Linux (the Steam Frame build), SOTC_LINUX_PRESENT=shared: the native renderer's context shares objects with the
-// window's, and its render thread hands each finished picture over as a texture and a fence (its present hook) instead
-// of a copy read back into memory and uploaded again. The host loop waits on the fence on its own context (on the GPU,
-// not the CPU) and draws the texture. Unset or "readback": the Mac's SOTC_NATIVE_GL path (latestFrame, a copy).
+// Linux (the Steam Frame build), SOTC_LINUX_PRESENT=shared (the default): the native renderer's context shares objects
+// with the window's, and its render thread hands each finished picture over as a texture and a fence (its present hook)
+// instead of a copy read back into memory and uploaded again. The host loop waits on the fence on its own context (on
+// the GPU, not the CPU) and draws the texture. "readback": the Mac's SOTC_NATIVE_GL path (latestFrame, a copy); on the
+// Frame it held 60 too, with the render thread at 8 to 11 ms a frame instead of under 1 (docs/STEAM_FRAME.md).
 static bool linuxSharedPresent()
 {
     static const bool on = []
     {
         const char *e = std::getenv("SOTC_LINUX_PRESENT");
-        return e && std::string(e) == "shared";
+        return !(e && std::string(e) == "readback");
     }();
     return on;
 }
