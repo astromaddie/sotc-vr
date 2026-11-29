@@ -2333,6 +2333,14 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // against ~88 once copied (calibrated Vita3K, 240 MHz).
         static constexpr uint32_t kRunFrames = 1;
         static constexpr uint64_t kRunBudget0 = 0x30000; // ~7 MB (round 118: runBudget, SOTC_RUNBUDGET118_KB)
+#if defined(PS2X_VR)
+        // The VR title (round 6): the field's far landscape needs more room than ~7 MB, or its runs are copied and let go
+        // again every frame and mostly drawn one by one (2 000 to 3 000 draws in the ride instead of ~800).
+        static constexpr uint64_t kRunBudgetVr = 0x1C0000; // ~64 MB
+        static uint64_t runBudgetDefault() { return native_vr::enabled() ? kRunBudgetVr : kRunBudget0; }
+#else
+        static uint64_t runBudgetDefault() { return kRunBudget0; }
+#endif
         IdMap<RunCopy> runs;
         uint64_t runVertices = 0;
         uint64_t runScanFrame = 0; // round 36: the frame of the last scan for room that found none
@@ -2827,6 +2835,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         void poolCopy(uint8_t *dst, const uint8_t *src, size_t bytes);
         void poolCopyRaw(uint8_t *dst, const uint8_t *src, size_t bytes);
         uint64_t frameCopyBytes = 0; // round 112: run copies made this frame (SOTC_RUNCOPY112_KB)
+        uint64_t frameCopyFrame = ~0ull; // the VR title: the frame frameCopyBytes counts
         // The frame's [hitch112] line (render thread, after its draws).
         void hitch112Frame(uint64_t uploadUs, uint64_t drawUs)
         {
@@ -3154,6 +3163,65 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                     glUniform1i(uniform(false, "uSrc2"), 1);
             }
             quadProgram = quadPrograms[0];
+#elif defined(PS2X_VR)
+            {
+                // The VR title (round 5): the zFog quad finds its slice directly instead of testing every one. The fog's
+                // thresholds rise with i, so the slice is the last i with w >= start + width i / steps: worked out from
+                // the division, then that i and its neighbours tested with the same sum as the loop (the same answer,
+                // pixel for pixel; the loop ran up to 128 times a pixel, at the eye size twice a frame).
+                std::string qf = kQuadFragment;
+                const std::string loop = "        for (int i = 0; i <= steps; ++i)\n"
+                                         "            if (w >= uA.x + uA.y * float(i) / float(steps))\n"
+                                         "                a = float((i * 128) / steps) / 128.0;\n";
+                const std::string fast = "        if (uA.y > 0.0 && steps > 0)\n"
+                                         "        {\n"
+                                         "            float c = clamp(floor((min(w, 1e20) - uA.x) * float(steps) / uA.y), -1.0, float(steps));\n"
+                                         "            int lo = max(int(c) - 1, 0), hi = min(int(c) + 1, steps);\n"
+                                         "            for (int i = lo; i <= hi; ++i)\n"
+                                         "                if (w >= uA.x + uA.y * float(i) / float(steps))\n"
+                                         "                    a = float((i * 128) / steps) / 128.0;\n"
+                                         "        }\n"
+                                         "        else\n" + loop;
+                // SOTC_VR_FOG_FAST=2 (a test): both ways, and a pixel where they differ drawn magenta, opaque
+                const std::string check = "        float a2 = 0.0;\n"
+                                          "        for (int i = 0; i <= steps; ++i)\n"
+                                          "            if (w >= uA.x + uA.y * float(i) / float(steps))\n"
+                                          "                a2 = float((i * 128) / steps) / 128.0;\n"
+                                          "        if (a2 != a)\n"
+                                          "        {\n"
+                                          "            oColor = vec4(1.0, 0.0, 1.0, 1.0);\n"
+                                          "            return;\n"
+                                          "        }\n";
+                const size_t at = qf.find(loop);
+                static const int fogFast = std::getenv("SOTC_VR_FOG_FAST") ? std::atoi(std::getenv("SOTC_VR_FOG_FAST")) : 1;
+                if (native_vr::enabled() && fogFast && at != std::string::npos)
+                    qf.replace(at, loop.size(), fogFast == 2 ? fast + check : fast);
+                if (native_vr::enabled())
+                    std::fprintf(stderr, "[vr] the zFog quad: %s\n", at == std::string::npos ? "its loop not found, as it was" : fogFast == 2 ? "the slice found directly, checked against the loop" : fogFast ? "the slice found directly" : "the loop");
+                // The full-size blends that leave a pixel as it is (the fog's Over at alpha 0, the soft shadow's Darken
+                // at alpha 0, the GS bloom's Add of black; each keeps the picture's alpha) skip it instead: the same
+                // picture with fewer writes. SOTC_VR_FX_DISCARD=0: as before.
+                static const bool fxDiscard = !std::getenv("SOTC_VR_FX_DISCARD") || std::atoi(std::getenv("SOTC_VR_FX_DISCARD")) != 0;
+                if (native_vr::enabled() && fxDiscard)
+                {
+                    int done = 0;
+                    const auto swap = [&](const std::string &from, const std::string &to)
+                    {
+                        const size_t k = qf.find(from);
+                        if (k != std::string::npos && qf.find(from, k + 1) == std::string::npos)
+                            qf.replace(k, from.size(), to), ++done;
+                    };
+                    swap("        oColor = vec4(texture(uSrc, vUV).rgb, a);\n", "        if (a == 0.0)\n            discard;\n        oColor = vec4(texture(uSrc, vUV).rgb, a);\n");
+                    swap("        oColor = vec4(0.0, 0.0, 0.0, clamp(texture(uSrc, vUV).r * uA.x, 0.0, 1.0));\n",
+                         "    {\n        float m9 = clamp(texture(uSrc, vUV).r * uA.x, 0.0, 1.0);\n        if (m9 == 0.0)\n            discard;\n"
+                         "        oColor = vec4(0.0, 0.0, 0.0, m9);\n    }\n");
+                    swap("        oColor = vec4(texture(uSrc, vec2(uv.x, 1.0 - uv.y)).rgb * uB.rgb * uB.a, 1.0);\n",
+                         "        vec3 g18 = texture(uSrc, vec2(uv.x, 1.0 - uv.y)).rgb * uB.rgb * uB.a;\n        if (g18 == vec3(0.0))\n            discard;\n"
+                         "        oColor = vec4(g18, 1.0);\n");
+                    std::fprintf(stderr, "[vr] full-size blends that change nothing skip the pixel: %d of 3 found\n", done);
+                }
+                quadProgram = program(kQuadVertex, qf.c_str(), {"aPos"});
+            }
 #else
             quadProgram = program(kQuadVertex, kQuadFragment, {"aPos"});
 #endif
@@ -6765,6 +6833,21 @@ void main()
             k = end;
         }
         mergeStats();
+#if defined(PS2X_VR)
+        // The VR title: the run copies' room every 600 frames ([gl:runs])
+        if (native_vr::enabled() && arenaFrame % 600u == 0u)
+        {
+            uint32_t live = 0;
+            runs.forEach([&](uint64_t, const RunCopy &r) { live += r.pool >= 0 ? 1u : 0u; });
+            uint32_t merged = 0, leaders = 0;
+            for (const Planned &q : plan)
+                merged += q.run > 1 ? q.run : 0u, leaders += q.run ? 1u : 0u;
+            std::fprintf(stderr, "[gl:runs] frame %llu: %zu draws planned as %u (%u in merged runs); run copies %u of %u known, %.1f of %.1f MB, %u pools\n",
+                         static_cast<unsigned long long>(arenaFrame), plan.size(), leaders, merged, live, static_cast<unsigned>(runs.size()),
+                         runVertices * sizeof(native_renderer::Vertex) / 1048576.0, runBudget * sizeof(native_renderer::Vertex) / 1048576.0,
+                         static_cast<unsigned>(pools.size()));
+        }
+#endif
     }
 
     // Round 74 (SOTC_GL_MERGE_STATS=1, analysis): why two draws next to each
@@ -7050,6 +7133,16 @@ void main()
         // the copying instead of stalling one frame.
         static const uint64_t frameLimit = static_cast<uint64_t>(std::getenv("SOTC_RUNCOPY112_KB") ? std::max(0, std::atoi(std::getenv("SOTC_RUNCOPY112_KB"))) : 1024) * 1024u;
         const uint64_t bytes = static_cast<uint64_t>(total) * sizeof(native_renderer::Vertex);
+#if defined(PS2X_VR)
+        // The VR title (round 6): its eye loop renders the game's frames itself, so hitch112Frame (which starts each
+        // frame's count) never runs; without this the first 1 MB of copies was the last, and from then on every new run
+        // was drawn one by one (the field's far landscape: 2 000 to 3 000 draws in the ride instead of ~800).
+        if (native_vr::enabled() && frameCopyFrame != arenaFrame)
+        {
+            frameCopyFrame = arenaFrame;
+            frameCopyBytes = 0;
+        }
+#endif
         if (frameLimit && frameCopyBytes && frameCopyBytes + bytes > frameLimit)
         {
             ++h112.deferred;
@@ -7060,7 +7153,7 @@ void main()
         // 0x30000 vertices, ~6.75 MB of GPU memory).
         static const uint64_t envBudget = std::getenv("SOTC_RUNBUDGET118_KB")
                                               ? static_cast<uint64_t>(std::max(256, std::atoi(std::getenv("SOTC_RUNBUDGET118_KB")))) * 1024u / sizeof(native_renderer::Vertex)
-                                              : kRunBudget0;
+                                              : runBudgetDefault();
         runBudget = envBudget;
         const uint64_t kRunBudget = runBudget;
         if (runVertices + total > kRunBudget)
@@ -12002,8 +12095,17 @@ void main()
             for (int e = 0; e < 2; ++e)
                 two[e] = r->vrRender(e, Renderer::kVrEye, Gs[e], in, w, h);
             const uint64_t c1 = r->drawStats.calls;
+            // SOTC_VR_STEREO_AB=merge (round 6): the second two-pass picture drawn without the merged draws and runs, so
+            // its comparison with the first is what the merges change (on the same frame, from the same history)
+            static const bool noMerge = std::getenv("SOTC_VR_STEREO_AB") && std::strcmp(std::getenv("SOTC_VR_STEREO_AB"), "merge") == 0;
+            const bool mergeWas = native_renderer::tuning().glMergeDraws;
+            if (noMerge)
+                native_renderer::tuning().glMergeDraws = false;
+            const uint64_t c2 = r->drawStats.calls;
             for (int e = 0; e < 2; ++e)
                 again[e] = r->vrRender(7 + e, Renderer::kVrEye, Gs[e], in, w, h);
+            const uint64_t c3 = r->drawStats.calls;
+            native_renderer::tuning().glMergeDraws = mergeWas;
             if (!dump)
                 return;
             std::vector<uint8_t> a(static_cast<size_t>(w) * h * 4u), b(a.size()), c(a.size());
@@ -12056,14 +12158,20 @@ void main()
                         std::fclose(fp);
                     }
                 }
-                std::fprintf(stderr, "[vr-ab] eye frame %llu game frame %llu eye %d: multiview vs two-pass %llu of %u pixels differ (most %d, %llu over 2); two-pass vs two-pass %llu (most %d, %llu over 2); draw calls multiview %llu, two-pass %llu\n",
+                std::fprintf(stderr, "[vr-ab] eye frame %llu game frame %llu eye %d: multiview vs two-pass %llu of %u pixels differ (most %d, %llu over 2); two-pass vs two-pass%s %llu (most %d, %llu over 2); draw calls multiview %llu, two-pass %llu%s %llu\n",
                              static_cast<unsigned long long>(index), static_cast<unsigned long long>(r->vrCam.gameFrame), e, static_cast<unsigned long long>(n1), w * h, m1,
-                             static_cast<unsigned long long>(o1), static_cast<unsigned long long>(n2), m2, static_cast<unsigned long long>(o2),
-                             static_cast<unsigned long long>(m_mvCalls), static_cast<unsigned long long>(c1 - c0));
+                             static_cast<unsigned long long>(o1), noMerge ? " unmerged" : "", static_cast<unsigned long long>(n2), m2, static_cast<unsigned long long>(o2),
+                             static_cast<unsigned long long>(m_mvCalls), static_cast<unsigned long long>(c1 - c0), noMerge ? ", unmerged" : ", again",
+                             static_cast<unsigned long long>(c3 - c2));
                 vrBindImage(mv[e], w, h);
                 vrDump(e ? "ab-mv-eye1" : "ab-mv-eye0", index, w, h, "(multiview)");
                 vrBindImage(two[e], w, h);
                 vrDump(e ? "ab-two-eye1" : "ab-two-eye0", index, w, h, "(two-pass)");
+                if (noMerge)
+                {
+                    vrBindImage(again[e], w, h);
+                    vrDump(e ? "ab-unmerged-eye1" : "ab-unmerged-eye0", index, w, h, "(two-pass, no merged draws)");
+                }
             }
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             r->boundFbo = r->boundProgram = ~0u;
@@ -12260,6 +12368,25 @@ void main()
                         if (ab && dumpNow && m_abReady)
                             for (int k : {0, 1, 7, 8})
                                 r->vrSyncSlot(k, k == 0 || k == 7 ? 0 : 1);
+#if defined(PS2X_VK)
+                        if (s.foveation > 0)
+                        {
+                            // the density maps for this frame's world passes: each eye's tangents and full region
+                            vkgl::Foveation fv;
+                            fv.level = f.fovea.level;
+                            for (int e = 0; e < 2; ++e)
+                            {
+                                for (int k = 0; k < 4; ++k)
+                                    fv.tan[e][k] = std::tan(f.eye[e].fov[k]);
+                                fv.c[e][0] = f.fovea.c[e][0], fv.c[e][1] = f.fovea.c[e][1];
+                            }
+                            fv.inner = f.fovea.inner, fv.ramp = f.fovea.ramp, fv.gmax = f.fovea.gmax;
+                            fv.state = f.fovea.state;
+                            fv.eyes = s.foveationEyes;
+                            fv.width = ew, fv.height = eh;
+                            vkgl::setFoveation(fv);
+                        }
+#endif
                         const uint64_t calls0 = r->drawStats.calls;
                         bool mv = !twoPass && r->vrRenderStereo(Gs[0], Gs[1], in, ew, eh, pics);
                         m_mvCalls = r->drawStats.calls - calls0;

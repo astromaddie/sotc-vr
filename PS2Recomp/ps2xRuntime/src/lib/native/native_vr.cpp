@@ -193,6 +193,11 @@ namespace native_vr
             if (const char *c = env("SOTC_VR_CULL"))
                 v.cullHead = std::strcmp(c, "game") != 0;
             v.cullMarginDeg = std::clamp(envF("SOTC_VR_CULL_MARGIN", 15.0f), 0.0f, 40.0f);
+            v.foveation = std::clamp(std::atoi(env("SOTC_VR_FOVEATION") ? env("SOTC_VR_FOVEATION") : "0"), 0, 3);
+            v.gazeFoveation = envB("SOTC_VR_GAZE_FOVEATION", true);
+            if (const char *e = env("SOTC_VR_FOVEATION_EYES"))
+                v.foveationEyes = std::strcmp(e, "left") == 0 ? 1 : std::strcmp(e, "right") == 0 ? 2 : 3;
+            v.sameEyes = v.forceRender && envB("SOTC_VR_SAME_EYES", false);
             return v;
         }();
         return s;
@@ -582,7 +587,8 @@ namespace native_vr
     X(xrBeginFrame) X(xrEndFrame) X(xrLocateViews) X(xrLocateSpace) X(xrResultToString) X(xrStringToPath) X(xrPathToString)   \
     X(xrCreateActionSet) X(xrDestroyActionSet) X(xrCreateAction) X(xrSuggestInteractionProfileBindings)                     \
     X(xrAttachSessionActionSets) X(xrSyncActions) X(xrGetActionStateBoolean) X(xrGetActionStateFloat)                       \
-    X(xrGetActionStateVector2f) X(xrApplyHapticFeedback) X(xrGetCurrentInteractionProfile)
+    X(xrGetActionStateVector2f) X(xrApplyHapticFeedback) X(xrGetCurrentInteractionProfile) X(xrGetActionStatePose)            \
+    X(xrCreateActionSpace)
 
         // XR_KHR_opengl_enable's GLX binding and image, laid out as openxr_platform.h has them (without the X11 / GLX
         // headers: the handles are pointers and an XID).
@@ -675,6 +681,7 @@ namespace native_vr
             PfnVkPhys vkPhys = nullptr;
             PfnEnumRates enumRates = nullptr;
             PfnGetRate getRate = nullptr;
+            XrResult(XRAPI_PTR *convertTimespec)(XrInstance, const struct timespec *, XrTime *) = nullptr; // XR_KHR_convert_timespec_time
         } a;
 
         struct Chain
@@ -697,6 +704,21 @@ namespace native_vr
             bool profilesLogged = false;
         } g_act;
 
+        // XR_EXT_eye_gaze_interaction: its own action set with the gaze pose, attached with the controllers', a space
+        // for the pose, and the eye thread's sample state.
+        struct GazeActions
+        {
+            XrActionSet set = XR_NULL_HANDLE;
+            XrAction pose = XR_NULL_HANDLE;
+            XrSpace space = XR_NULL_HANDLE;
+            bool attached = false;
+            bool filtered = false, lastValid = false;
+            float ftx[2] = {}, fty[2] = {};
+            int logged = 0;
+            uint64_t frames = 0, valid = 0, aged = 0, timedNow = 0, active = 0;
+            double ageMs = 0, ageMax = 0, logAt = 0, aheadMs = 0, behindMs = 0;
+        } g_gz;
+
         struct Host
         {
             XrInstance instance = XR_NULL_HANDLE;
@@ -706,6 +728,7 @@ namespace native_vr
             std::atomic<int> state{XR_SESSION_STATE_UNKNOWN};
             std::atomic<bool> running{false}, quit{false}, exists{false};
             bool hasRefresh = false, hasFrameProfile = false;
+            bool hasGaze = false, hasTimespec = false; // XR_EXT_eye_gaze_interaction, XR_KHR_convert_timespec_time
             bool vulkan = false; // SOTC_VK=1: XR_KHR_vulkan_enable2 on the Vulkan renderer's device
             Chain eyes[2];
             uint32_t w = 0, h = 0;
@@ -783,6 +806,8 @@ namespace native_vr
         all &= XR_SUCCEEDED(a.gipa(x.instance, #name, reinterpret_cast<PFN_xrVoidFunction *>(&a.name))) && a.name != nullptr;
             SVR_XR_FUNCS(X)
 #undef X
+            if (x.hasTimespec)
+                a.gipa(x.instance, "xrConvertTimespecTimeToTimeKHR", reinterpret_cast<PFN_xrVoidFunction *>(&a.convertTimespec));
             if (x.vulkan)
             {
                 a.gipa(x.instance, "xrGetVulkanGraphicsRequirements2KHR", reinterpret_cast<PFN_xrVoidFunction *>(&a.vkReq));
@@ -946,10 +971,10 @@ namespace native_vr
             float axes[4] = {};
             if (g_act.attached)
             {
-                XrActiveActionSet as{g_act.set, XR_NULL_PATH};
+                XrActiveActionSet as[2] = {{g_act.set, XR_NULL_PATH}, {g_gz.set, XR_NULL_PATH}};
                 XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
-                si.countActiveActionSets = 1;
-                si.activeActionSets = &as;
+                si.countActiveActionSets = g_gz.attached ? 2u : 1u; // the gaze synced with the controllers, in one call
+                si.activeActionSets = as;
                 a.xrSyncActions(x.session, &si);
                 XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
                 const auto boolean = [&](XrAction act, int hand)
@@ -1308,6 +1333,365 @@ namespace native_vr
         }
     }
 
+    namespace
+    {
+        // ---- eye gaze and the foveation's full region (render thread) ----
+        // SOTC_VR_GAZE_TEST (a test, forced runs: nobody wearing means no gaze): a made-up gaze in place of the
+        // tracker's. "<x>,<y>": fixed, degrees right and up of the head's forward. "wander[:<ax>,<ay>[:<dwell>]]":
+        // fixations at pseudo-random points within +-ax, +-ay degrees (default 35, 30), dwell seconds each (0.5),
+        // jumping between them like saccades, with 0.3 degrees of jitter. "sweep[:<ax>,<ay>[:<period>]]": a smooth path
+        // across +-ax, +-ay over period seconds (4) across and 1.618 times that up and down. "off": no valid gaze.
+        // SOTC_VR_GAZE_TEST_DROP="<at>:<for>[,...]": invalid for those windows (seconds since the first eye frame).
+        struct GazeTest
+        {
+            int mode = 0; // 0 none, 1 fixed, 2 wander, 3 sweep, 4 lost
+            float x = 0, y = 0, ax = 35, ay = 30, t = 0.5f;
+            std::vector<std::pair<double, double>> drops;
+            double t0 = -1;
+        };
+        GazeTest &gazeTest()
+        {
+            static GazeTest g = []
+            {
+                GazeTest t;
+                const char *e = std::getenv("SOTC_VR_GAZE_TEST");
+                if (!e || !*e || !settings().forceRender)
+                    return t;
+                const std::string v = e;
+                const auto args = [&](size_t from, float defT)
+                {
+                    t.t = defT;
+                    if (from < v.size())
+                        std::sscanf(v.c_str() + from, ":%f,%f:%f", &t.ax, &t.ay, &t.t);
+                };
+                if (v.rfind("wander", 0) == 0)
+                    t.mode = 2, args(6, 0.5f);
+                else if (v.rfind("sweep", 0) == 0)
+                    t.mode = 3, args(5, 4.0f);
+                else if (v.rfind("off", 0) == 0)
+                    t.mode = 4;
+                else if (std::sscanf(v.c_str(), "%f,%f", &t.x, &t.y) == 2)
+                    t.mode = 1;
+                if (const char *d = std::getenv("SOTC_VR_GAZE_TEST_DROP"))
+                    for (const char *p = d; *p;)
+                    {
+                        double at = 0, len = 0;
+                        if (std::sscanf(p, "%lf:%lf", &at, &len) == 2)
+                            t.drops.push_back({at, len});
+                        const char *c = std::strchr(p, ',');
+                        p = c ? c + 1 : p + std::strlen(p);
+                    }
+                std::fprintf(stderr, "[vr-gaze] injected gaze (a test): %s, %zu dropout window(s)\n", e, t.drops.size());
+                return t;
+            }();
+            return g;
+        }
+        bool injectedGaze(double now, double &dx, double &dy)
+        {
+            GazeTest &g = gazeTest();
+            if (g.t0 < 0)
+                g.t0 = now;
+            const double s = now - g.t0;
+            if (g.mode == 4)
+                return false;
+            for (const auto &[at, len] : g.drops)
+                if (s >= at && s < at + len)
+                    return false;
+            const auto hash = [](uint64_t k)
+            {
+                k ^= k >> 33;
+                k *= 0xff51afd7ed558ccdull;
+                k ^= k >> 33;
+                k *= 0xc4ceb9fe1a85ec53ull;
+                k ^= k >> 33;
+                return static_cast<double>(k & 0xFFFFFF) / static_cast<double>(0xFFFFFF);
+            };
+            if (g.mode == 1)
+                dx = g.x, dy = g.y;
+            else if (g.mode == 2)
+            {
+                const uint64_t k = static_cast<uint64_t>(std::max(0.0, s) / std::max(0.05f, g.t));
+                dx = (2 * hash(k * 2 + 1) - 1) * g.ax;
+                dy = (2 * hash(k * 2 + 2) - 1) * g.ay;
+                const uint64_t j = static_cast<uint64_t>(s * 90.0);
+                dx += (hash(j * 2 + 77) - 0.5) * 0.6;
+                dy += (hash(j * 2 + 78) - 0.5) * 0.6;
+            }
+            else
+            {
+                const double w = 2 * kPi * s / std::max(0.2f, g.t);
+                dx = g.ax * std::sin(w);
+                dy = g.ay * std::sin(w / 1.618);
+            }
+            return true;
+        }
+        void rotateD(const XrQuaternionf &q, const double v[3], double out[3], bool inverse)
+        {
+            const double qx = inverse ? -q.x : q.x, qy = inverse ? -q.y : q.y, qz = inverse ? -q.z : q.z, qw = q.w;
+            const double tx = 2 * (qy * v[2] - qz * v[1]), ty = 2 * (qz * v[0] - qx * v[2]), tz = 2 * (qx * v[1] - qy * v[0]);
+            out[0] = v[0] + qw * tx + (qy * tz - qz * ty);
+            out[1] = v[1] + qw * ty + (qz * tx - qx * tz);
+            out[2] = v[2] + qw * tz + (qx * ty - qy * tx);
+        }
+        struct Gaze
+        {
+            bool valid = false, injected = false;
+            float tx[2] = {}, ty[2] = {}; // per eye: tangents of the eye's picture (x right, y up)
+        };
+        // Where the eyes look at display time t (0: nothing to locate at; an injected gaze still works), as each eye's
+        // picture tangents. The tracker's pose is located in the views' space; its direction goes into each eye's own
+        // frame (vergence ignored). Light noise filtering: 0.6 of the way to each new sample, jumps over 4 degrees
+        // (saccades) taken at once.
+        Gaze readGaze(const XrView views[2], XrTime t)
+        {
+            Gaze g;
+            GazeActions &z = g_gz;
+            double dir[3] = {0, 0, -1};
+            bool valid = false;
+            double age = -1;
+            const double now = nowS();
+            if (gazeTest().mode)
+            {
+                double dx = 0, dy = 0;
+                valid = injectedGaze(now, dx, dy);
+                const double h[3] = {std::tan(dx * kPi / 180.0), std::tan(dy * kPi / 180.0), -1.0};
+                rotateD(views[0].pose.orientation, h, dir, false);
+                g.injected = true;
+            }
+            else if (z.attached && t)
+            {
+                XrActionStatePose ps{XR_TYPE_ACTION_STATE_POSE};
+                XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+                gi.action = z.pose;
+                XrEyeGazeSampleTimeEXT st{XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT};
+                XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+                loc.next = &st;
+                const bool active = XR_SUCCEEDED(a.xrGetActionStatePose(x.session, &gi, &ps)) && ps.isActive;
+                z.active += active;
+                if (active && XR_SUCCEEDED(a.xrLocateSpace(z.space, x.local, t, &loc)) && (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+                    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT))
+                {
+                    const double fw[3] = {0, 0, -1};
+                    rotateD(loc.pose.orientation, fw, dir, false);
+                    valid = true;
+                    if (st.time > 0)
+                    {
+                        age = static_cast<double>(t - st.time) * 1e-6;
+                        timespec ts{};
+                        XrTime nowXr = 0;
+                        if (a.convertTimespec && clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && XR_SUCCEEDED(a.convertTimespec(x.instance, &ts, &nowXr)) && nowXr > 0)
+                        {
+                            ++z.timedNow;
+                            z.aheadMs += static_cast<double>(t - nowXr) * 1e-6;
+                            z.behindMs += static_cast<double>(nowXr - st.time) * 1e-6;
+                        }
+                    }
+                }
+            }
+            if (valid)
+                for (int e = 0; e < 2; ++e)
+                {
+                    double d[3];
+                    rotateD(views[e].pose.orientation, dir, d, true);
+                    if (!(-d[2] > 0.2))
+                    {
+                        valid = false;
+                        break;
+                    }
+                    g.tx[e] = static_cast<float>(d[0] / -d[2]);
+                    g.ty[e] = static_cast<float>(d[1] / -d[2]);
+                }
+            g.valid = valid;
+            if (valid)
+            {
+                const double jump = z.filtered ? std::hypot(std::atan(g.tx[0]) - std::atan(z.ftx[0]), std::atan(g.ty[0]) - std::atan(z.fty[0])) : 1.0;
+                for (int e = 0; e < 2; ++e)
+                {
+                    if (z.filtered && jump < 4.0 / 57.29578)
+                        z.ftx[e] += 0.6f * (g.tx[e] - z.ftx[e]), z.fty[e] += 0.6f * (g.ty[e] - z.fty[e]);
+                    else
+                        z.ftx[e] = g.tx[e], z.fty[e] = g.ty[e];
+                    g.tx[e] = z.ftx[e], g.ty[e] = z.fty[e];
+                }
+            }
+            z.filtered = valid;
+            ++z.frames;
+            z.valid += valid;
+            if (age >= 0)
+                ++z.aged, z.ageMs += age, z.ageMax = std::max(z.ageMax, age);
+            if (valid != z.lastValid && z.logged < 40)
+            {
+                ++z.logged;
+                std::fprintf(stderr, "[vr-gaze] gaze %s%s (left eye %.1f, %.1f degrees)\n", valid ? "valid" : "lost", g.injected ? " (injected)" : "",
+                             std::atan(g.tx[0]) * 57.29578, std::atan(g.ty[0]) * 57.29578);
+            }
+            z.lastValid = valid;
+            if (now - z.logAt > 10.0)
+            {
+                if (z.logAt > 0 && (z.attached || gazeTest().mode))
+                    std::fprintf(stderr, "[vr-gaze] last %.0f s: gaze valid in %llu of %llu eye frames%s (action active in %llu); sample age %.1f ms average, %.1f max "
+                                         "(%llu timed): the display time %.1f ms ahead of now, the sample %.1f ms old now (%llu)\n",
+                                 now - z.logAt, static_cast<unsigned long long>(z.valid), static_cast<unsigned long long>(z.frames), gazeTest().mode ? " (injected)" : "",
+                                 static_cast<unsigned long long>(z.active), z.aged ? z.ageMs / z.aged : 0.0, z.ageMax, static_cast<unsigned long long>(z.aged),
+                                 z.timedNow ? z.aheadMs / z.timedNow : 0.0, z.timedNow ? z.behindMs / z.timedNow : 0.0, static_cast<unsigned long long>(z.timedNow));
+                z.logAt = now;
+                z.frames = z.valid = z.aged = z.timedNow = z.active = 0;
+                z.ageMs = z.ageMax = z.aheadMs = z.behindMs = 0;
+            }
+            return g;
+        }
+
+        // The full region's shape: with the gaze, full within SOTC_VR_GAZE_INNER degrees (8), then down to the level's
+        // coarsest over SOTC_VR_GAZE_RAMP (16); the fixed map on the eye's axis, wider (30 and 20; 25 and 25 at level 3).
+        void foveaShape(bool gaze, float out[3])
+        {
+            const Settings &s = settings();
+            static const float gInner = std::clamp(envF("SOTC_VR_GAZE_INNER", 8.0f), 0.0f, 60.0f);
+            static const float gRamp = std::clamp(envF("SOTC_VR_GAZE_RAMP", 16.0f), 1.0f, 60.0f);
+            static const float fInner = envF("SOTC_VR_FIXED_INNER", s.foveation >= 3 ? 25.0f : 30.0f);
+            static const float fRamp = envF("SOTC_VR_FIXED_RAMP", s.foveation >= 3 ? 25.0f : 20.0f);
+            out[2] = s.foveation >= 3 ? 4.0f : s.foveation == 2 ? 2.0f : 1.0f;
+            out[0] = gaze ? gInner : fInner;
+            out[1] = gaze ? gRamp : fRamp;
+        }
+        double angleBetween(float ax, float ay, float bx, float by)
+        {
+            const double na = std::sqrt(1.0 + double(ax) * ax + double(ay) * ay), nb = std::sqrt(1.0 + double(bx) * bx + double(by) * by);
+            return std::acos(std::clamp((double(ax) * bx + double(ay) * by + 1.0) / (na * nb), -1.0, 1.0)) * 57.29577951308232;
+        }
+        // Once an eye frame: the centre trails the gaze on a leash (SOTC_VR_GAZE_LEASH degrees, 2): it stays put while
+        // the gaze is within the leash and moves only as far as it must when the gaze leaves it. A lost gaze (a blink,
+        // a dropout) holds the centre for SOTC_VR_GAZE_HOLD s (0.3), then eases back to the fixed map over
+        // SOTC_VR_GAZE_EASE s (0.5). A gaze coming back puts the centre on it at once.
+        struct Steer
+        {
+            int state = 0;
+            float cx[2] = {}, cy[2] = {}, fromX[2] = {}, fromY[2] = {};
+            double lostAt = 0, easeAt = 0, logAt = 0;
+            uint64_t frames[4] = {}, moves = 0;
+            int logged = 0;
+        } g_steer;
+        void steerFovea(const Gaze &gaze, Frame &f)
+        {
+            const Settings &st = settings();
+            static const float leash = std::clamp(envF("SOTC_VR_GAZE_LEASH", 2.0f), 0.0f, 20.0f);
+            static const double hold = std::clamp(envF("SOTC_VR_GAZE_HOLD", 0.3f), 0.0f, 10.0f);
+            static const double ease = std::clamp(envF("SOTC_VR_GAZE_EASE", 0.5f), 0.01f, 10.0f);
+            Steer &s = g_steer;
+            const double now = nowS();
+            const int before = s.state;
+            const bool valid = st.gazeFoveation && gaze.valid && std::isfinite(gaze.tx[0] + gaze.ty[0] + gaze.tx[1] + gaze.ty[1]);
+            if (valid)
+            {
+                if (s.state == 0 || s.state == 3)
+                    for (int e = 0; e < 2; ++e)
+                        s.cx[e] = gaze.tx[e], s.cy[e] = gaze.ty[e];
+                else
+                {
+                    bool moved = false;
+                    for (int e = 0; e < 2; ++e)
+                    {
+                        const double d = angleBetween(gaze.tx[e], gaze.ty[e], s.cx[e], s.cy[e]);
+                        if (d > leash && d > 1e-6)
+                        {
+                            // along the arc from the centre toward the gaze, to the leash's length from the gaze
+                            const double na = std::sqrt(1.0 + double(s.cx[e]) * s.cx[e] + double(s.cy[e]) * s.cy[e]);
+                            const double nb = std::sqrt(1.0 + double(gaze.tx[e]) * gaze.tx[e] + double(gaze.ty[e]) * gaze.ty[e]);
+                            const double A[3] = {s.cx[e] / na, s.cy[e] / na, 1 / na}, B[3] = {gaze.tx[e] / nb, gaze.ty[e] / nb, 1 / nb};
+                            const double t = 1.0 - leash / d;
+                            double v[3];
+                            for (int k = 0; k < 3; ++k)
+                                v[k] = A[k] + (B[k] - A[k]) * t;
+                            if (v[2] > 1e-3)
+                                s.cx[e] = static_cast<float>(v[0] / v[2]), s.cy[e] = static_cast<float>(v[1] / v[2]);
+                            else
+                                s.cx[e] = gaze.tx[e], s.cy[e] = gaze.ty[e];
+                            moved = true;
+                        }
+                    }
+                    s.moves += moved;
+                }
+                s.state = 1;
+            }
+            else if (s.state == 1)
+                s.state = 2, s.lostAt = now;
+            else if (s.state == 2 && now - s.lostAt > hold)
+            {
+                s.state = 3;
+                s.easeAt = now;
+                for (int e = 0; e < 2; ++e)
+                    s.fromX[e] = s.cx[e], s.fromY[e] = s.cy[e];
+            }
+            float fixed[3], follow[3];
+            foveaShape(false, fixed);
+            foveaShape(true, follow);
+            Frame::Fovea &fv = f.fovea;
+            fv.level = st.foveation;
+            if (s.state == 3)
+            {
+                double b = std::clamp((now - s.easeAt) / ease, 0.0, 1.0);
+                b = b * b * (3 - 2 * b);
+                for (int e = 0; e < 2; ++e)
+                    fv.c[e][0] = static_cast<float>(s.fromX[e] * (1 - b)), fv.c[e][1] = static_cast<float>(s.fromY[e] * (1 - b));
+                fv.inner = static_cast<float>(follow[0] + (fixed[0] - follow[0]) * b);
+                fv.ramp = static_cast<float>(follow[1] + (fixed[1] - follow[1]) * b);
+                fv.gmax = fixed[2];
+                if (now - s.easeAt >= ease)
+                    s.state = 0;
+            }
+            if (s.state == 0)
+            {
+                for (int e = 0; e < 2; ++e)
+                    fv.c[e][0] = fv.c[e][1] = 0.0f;
+                fv.inner = fixed[0], fv.ramp = fixed[1], fv.gmax = fixed[2];
+            }
+            else if (s.state == 1 || s.state == 2)
+            {
+                for (int e = 0; e < 2; ++e)
+                    fv.c[e][0] = s.cx[e], fv.c[e][1] = s.cy[e];
+                fv.inner = follow[0], fv.ramp = follow[1], fv.gmax = follow[2];
+            }
+            fv.state = s.state;
+            ++s.frames[s.state];
+            static const char *names[4] = {"the fixed map", "following the gaze", "holding through a lost gaze", "easing back to the fixed map"};
+            if (s.state != before && s.logged < 60)
+            {
+                ++s.logged;
+                std::fprintf(stderr, "[vr-gaze] eye frame %llu: %s%s (left eye centre %.1f, %.1f degrees)\n", static_cast<unsigned long long>(x.index), names[s.state],
+                             gaze.injected ? ", injected gaze" : "", std::atan(fv.c[0][0]) * 57.29578, std::atan(fv.c[0][1]) * 57.29578);
+            }
+            if (now - s.logAt > 20.0)
+            {
+                s.logAt = now;
+                std::fprintf(stderr, "[vr-gaze] eye frames: following %llu (leash moved %llu), holding %llu, easing %llu, fixed %llu; now %s, left eye centre %.1f, %.1f degrees\n",
+                             static_cast<unsigned long long>(s.frames[1]), static_cast<unsigned long long>(s.moves), static_cast<unsigned long long>(s.frames[2]),
+                             static_cast<unsigned long long>(s.frames[3]), static_cast<unsigned long long>(s.frames[0]), names[s.state], std::atan(fv.c[0][0]) * 57.29578,
+                             std::atan(fv.c[0][1]) * 57.29578);
+            }
+        }
+
+        bool makeGazeActions()
+        {
+            XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+            std::snprintf(si.actionSetName, sizeof(si.actionSetName), "gaze");
+            std::snprintf(si.localizedActionSetName, sizeof(si.localizedActionSetName), "Eye Gaze");
+            if (!ok(a.xrCreateActionSet(x.instance, &si, &g_gz.set), "xrCreateActionSet (eye gaze)"))
+                return false;
+            XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
+            ci.actionType = XR_ACTION_TYPE_POSE_INPUT;
+            std::snprintf(ci.actionName, sizeof(ci.actionName), "gaze");
+            std::snprintf(ci.localizedActionName, sizeof(ci.localizedActionName), "Eye Gaze");
+            if (!ok(a.xrCreateAction(g_gz.set, &ci, &g_gz.pose), "xrCreateAction (eye gaze)"))
+                return false;
+            XrActionSuggestedBinding b{g_gz.pose, toPath("/user/eyes_ext/input/gaze_ext/pose")};
+            XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            sb.interactionProfile = toPath("/interaction_profiles/ext/eye_gaze_interaction");
+            sb.suggestedBindings = &b;
+            sb.countSuggestedBindings = 1;
+            return ok(a.xrSuggestInteractionProfileBindings(x.instance, &sb), "suggest /interaction_profiles/ext/eye_gaze_interaction");
+        }
+    }
+
     bool start(uint32_t &eyeW, uint32_t &eyeH)
     {
         if (!enabled() || !loadLoader())
@@ -1348,6 +1732,18 @@ namespace native_vr
             on.push_back("XR_VALVE_frame_controller_interaction");
         else
             std::fprintf(stderr, "[openxr] the runtime has no XR_VALVE_frame_controller_interaction: no controller actions\n");
+        // Eye gaze for the foveation's full region (foveation and gaze_foveation on).
+        {
+            const bool offeredGaze = offered(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+            x.hasGaze = offeredGaze && settings().foveation > 0 && settings().gazeFoveation;
+            if (x.hasGaze)
+                on.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+            x.hasTimespec = x.hasGaze && offered("XR_KHR_convert_timespec_time");
+            if (x.hasTimespec)
+                on.push_back("XR_KHR_convert_timespec_time");
+            std::fprintf(stderr, "[openxr] %s %s%s\n", XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME, offeredGaze ? "offered" : "not offered",
+                         x.hasGaze ? (x.hasTimespec ? ", enabled (with XR_KHR_convert_timespec_time)" : ", enabled") : offeredGaze ? ", not enabled (foveation or gaze_foveation off)" : "");
+        }
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
         std::snprintf(ci.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "SotC Frame VR");
         std::snprintf(ci.applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "celosia");
@@ -1369,6 +1765,16 @@ namespace native_vr
         si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         if (!ok(a.xrGetSystem(x.instance, &si, &x.system), "xrGetSystem"))
             return false;
+        if (x.hasGaze)
+        {
+            XrSystemEyeGazeInteractionPropertiesEXT gp{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+            XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+            sp.next = &gp;
+            const bool got = XR_SUCCEEDED(a.xrGetSystemProperties(x.instance, x.system, &sp));
+            std::fprintf(stderr, "[openxr] system %s: eye gaze interaction %s\n", sp.systemName, !got ? "unknown" : gp.supportsEyeGazeInteraction ? "supported" : "not supported");
+            if (got && !gp.supportsEyeGazeInteraction)
+                x.hasGaze = false;
+        }
 #if defined(PS2X_VK)
         if (x.vulkan)
         {
@@ -1496,17 +1902,38 @@ namespace native_vr
                 x.eyes[e].images.push_back(im.image);
         }
         std::fprintf(stderr, "[openxr] two eye swapchains, %zu images each\n", x.eyes[0].images.size());
-        if (x.hasFrameProfile && makeActions())
         {
-            XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
-            ai.countActionSets = 1;
-            ai.actionSets = &g_act.set;
-            if (ok(a.xrAttachSessionActionSets(x.session, &ai), "xrAttachSessionActionSets"))
+            // the controllers' actions and the eye gaze's, attached together (attach works once a session)
+            const bool pad = x.hasFrameProfile && makeActions();
+            const bool gaze = x.hasGaze && makeGazeActions();
+            XrActionSet sets[2];
+            uint32_t n = 0;
+            if (pad)
+                sets[n++] = g_act.set;
+            if (gaze)
+                sets[n++] = g_gz.set;
+            if (n)
             {
-                g_act.attached = true;
-                g_act.attachedAt = nowS();
-                std::fprintf(stderr, "[openxr] controller actions attached\n");
+                XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+                ai.countActionSets = n;
+                ai.actionSets = sets;
+                if (ok(a.xrAttachSessionActionSets(x.session, &ai), "xrAttachSessionActionSets"))
+                {
+                    g_act.attached = pad;
+                    g_act.attachedAt = nowS();
+                    if (pad)
+                        std::fprintf(stderr, "[openxr] controller actions attached\n");
+                    if (gaze)
+                    {
+                        XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+                        sci.action = g_gz.pose;
+                        sci.poseInActionSpace.orientation.w = 1.0f;
+                        g_gz.attached = ok(a.xrCreateActionSpace(x.session, &sci, &g_gz.space), "xrCreateActionSpace (eye gaze)");
+                    }
+                }
             }
+            if (x.hasGaze)
+                std::fprintf(stderr, "[openxr] eye gaze action %s\n", g_gz.attached ? "attached: the full region follows the gaze while it's valid" : "unavailable: the fixed map");
         }
         if (x.hasRefresh && a.getRate)
         {
@@ -1713,6 +2140,49 @@ namespace native_vr
                 for (int i = 0; i < 3; ++i)
                     f.eye[e].pos[i] = f.head.pos[i] * s.headTranslation + (f.eye[e].pos[i] - f.head.pos[i]);
         readPad(x.focused && !s.forceRender, now);
+        if (!g_act.attached && g_gz.attached)
+        {
+            // no controllers: the gaze alone
+            XrActiveActionSet as{g_gz.set, XR_NULL_PATH};
+            XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
+            si.countActiveActionSets = 1;
+            si.activeActionSets = &as;
+            a.xrSyncActions(x.session, &si);
+        }
+        if (s.sameEyes)
+            f.eye[1] = f.eye[0]; // (a test: both eyes the left eye's view, for an exact one-eye A/B)
+        if (s.foveation > 0)
+        {
+            // The gaze at the same display time as the views the frame is drawn with (located in the same space).
+            Gaze gz = readGaze(views, located && f.submit && !s.forceRender ? f.displayTime + (aheadOn() ? f.period : 0) : 0);
+            // SOTC_VR_FOVEATION_CYCLE=<s> (the wear bench, diag.env): foveation off, the fixed map, then following the
+            // gaze, each for that many seconds in turn, with each segment's eye frames and missed display frames.
+            static const double cycle = std::max(0.0, static_cast<double>(envF("SOTC_VR_FOVEATION_CYCLE", 0.0f)));
+            int seg = -1;
+            if (cycle > 0)
+            {
+                static double t0 = now;
+                static int lastSeg = -1;
+                static uint64_t segFrames = 0, segMissed = 0;
+                static double segAt = now;
+                const long n = static_cast<long>((now - t0) / cycle);
+                seg = static_cast<int>(n % 3);
+                if (seg != lastSeg)
+                {
+                    static const char *names[3] = {"off", "fixed", "gaze"};
+                    if (lastSeg >= 0)
+                        std::fprintf(stderr, "[vr-bench] segment %ld (%s): %llu eye frames in %.1f s (%.1f a second), %llu display frames missed\n", n - 1, names[lastSeg],
+                                     static_cast<unsigned long long>(x.index - segFrames), now - segAt, (x.index - segFrames) / std::max(0.001, now - segAt),
+                                     static_cast<unsigned long long>(x.missed - segMissed));
+                    lastSeg = seg, segFrames = x.index, segMissed = x.missed, segAt = now;
+                }
+                if (seg != 2)
+                    gz = Gaze{};
+            }
+            steerFovea(gz, f);
+            if (seg == 0)
+                f.fovea.level = 0;
+        }
         f.index = x.index++;
         return true;
     }

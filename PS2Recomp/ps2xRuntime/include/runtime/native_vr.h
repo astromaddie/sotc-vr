@@ -76,6 +76,16 @@ namespace native_vr
         double now = 0;          // seconds (steady clock)
         uint64_t index = 0;      // eye frames so far
         bool recentred = false;  // this frame applied a recentre (the HUD and the cinema are placed again)
+        // Foveation (foveation above 0): where each eye's full-density region sits for this frame, as tangents of the
+        // eye's picture (x right, y up), and its shape. state: 0 the fixed map (on the eye's axis), 1 following the
+        // gaze, 2 holding through a lost gaze, 3 easing back to the fixed map.
+        struct Fovea
+        {
+            int level = 0;
+            int state = 0;
+            float c[2][2] = {};
+            float inner = 0, ramp = 1, gmax = 1; // degrees, degrees, the coarsest (1 / density)
+        } fovea;
     };
     // Instance, session, swapchains and actions on the current GL context; eye size out. False: no runtime, the game
     // runs flat (the caller keeps its flat loop).
@@ -162,6 +172,10 @@ namespace native_vr
         float runSeconds = 0;        // the run's length (forced runs), for the log
         bool cullHead = true;        // cull: head (the game culls for where the head looks) / game (its own camera)
         float cullMarginDeg = 15.0f; // cull_margin: degrees past the eyes' fov on every side
+        int foveation = 0;           // foveation: 0 off, 1 never below the middle's density, 2 down to half, 3 to a quarter
+        bool gazeFoveation = true;   // gaze_foveation: the full region follows the eyes (XR_EXT_eye_gaze_interaction)
+        int foveationEyes = 3;       // foveation_eyes (a test): left / right foveates that eye only
+        bool sameEyes = false;       // same_eyes (a test): both eyes the left eye's view (an exact A/B with foveation_eyes)
     };
     const Settings &settings();
     // A forced run's head path is on and this is a test run: the [vr] SAFETY rule (a run that sees the session go

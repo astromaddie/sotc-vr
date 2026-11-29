@@ -45,6 +45,24 @@ namespace vkgl
     // [vk] lines every so often.
     void report();
 
+    // Foveation (SOTC_VR_FOVEATION, presenting only): a fragment density map on the draw-heavy multiview world passes
+    // at the eye size, one layer per eye, rewritten on the CPU when the centre or shape changes. Set before each
+    // stereo render; passes of other renders (the HUD, the cinema) never get it.
+    struct Foveation
+    {
+        int level = 0;          // 0 off, 1 never below the middle's angular density, 2 down to half, 3 down to a quarter
+        float tan[2][4] = {};   // per eye: the picture's tangents left, right, up, down (as it's drawn)
+        float c[2][2] = {};     // per eye: the full region's centre (tangents right, up)
+        float inner = 0, ramp = 1; // degrees: full within inner of the centre, then down to 1 / gmax over ramp
+        float gmax = 1;
+        int state = 0;          // 0 the fixed map, 1 following the gaze, 2 holding through a lost gaze, 3 easing back
+        int eyes = 3;           // a test: the eyes foveated (1 left only, 2 right only): the other is the reference
+        uint32_t width = 0, height = 0; // the eye pictures' size (only passes of that size take the map)
+    };
+    void setFoveation(const Foveation &f);
+    // The device has the density map extension and its features (presenting).
+    bool foveationAvailable();
+
     // The wrapped entry points.
     void GenTextures(GLsizei n, GLuint *t);
     void DeleteTextures(GLsizei n, const GLuint *t);

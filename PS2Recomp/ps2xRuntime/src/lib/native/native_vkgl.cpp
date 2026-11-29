@@ -46,7 +46,7 @@ namespace
 #define VKGL_FNS(X)                                                                                                                       \
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties)     \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkGetPhysicalDeviceFeatures2)                     \
-    X(vkEnumerateDeviceExtensionProperties)
+    X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceImageFormatProperties)
 #define VKGL_DFNS(X)                                                                                                                      \
     X(vkGetDeviceQueue) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                \
     X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkResetCommandBuffer) X(vkCreateBuffer) X(vkDestroyBuffer)  \
@@ -60,7 +60,7 @@ namespace
     X(vkCmdSetStencilReference) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp)                        \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdClearAttachments)                 \
     X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkDeviceWaitIdle)          \
-    X(vkCreatePipelineCache) X(vkGetPipelineCacheData)
+    X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkGetImageSubresourceLayout) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage)
 #define VKGL_DECL(f) PFN_##f f = nullptr;
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
     PFN_vkCreateInstance vkCreateInstance = nullptr;
@@ -180,6 +180,12 @@ namespace
     {
         VkPipeline p = VK_NULL_HANDLE;
     };
+    struct PassRec
+    {
+        uint32_t ord, w, h, draws, q;
+        uint8_t mv, depth, fdm, stereo;
+        uint32_t label; // its first draw's program and uMode (program x 100 + mode)
+    };
     struct Slot // a command buffer in flight
     {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -190,6 +196,9 @@ namespace
         uint64_t serial = 0;
         VkQueryPool queries = VK_NULL_HANDLE;
         bool timed = false;
+        VkQueryPool passQ = VK_NULL_HANDLE; // SOTC_VK_PASS_TIMES
+        std::vector<PassRec> passRecs;
+        uint32_t passQUsed = 0;
         // the uniform ring
         VkBuffer ring = VK_NULL_HANDLE;
         VkDeviceMemory ringMem = VK_NULL_HANDLE;
@@ -264,6 +273,65 @@ namespace
     GLint g_packRowLength = 0;
     Vk g;
 
+    // ---- foveation (SOTC_VR_FOVEATION) ----
+    int fovLevelEnv()
+    {
+        static const int v = std::getenv("SOTC_VR_FOVEATION") ? std::atoi(std::getenv("SOTC_VR_FOVEATION")) : 0;
+        return v;
+    }
+    struct FovMap
+    {
+        uint32_t fbW = 0, fbH = 0, mw = 0, mh = 0;
+        struct Img
+        {
+            VkImage image = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            VkImageView view = VK_NULL_HANDLE;
+            uint8_t *data = nullptr;
+            VkDeviceSize pitch = 0, layerPitch = 0;
+        } img[2];
+        int cur = 0;
+        bool made = false, failed = false, built = false;
+        std::vector<uint8_t> frag; // per eye, per texel, x and y fragment sizes (1, 2, 4) as last written
+        Foveation was;             // what it was built for
+        double shaded[2] = {100, 100}; // the share of the picture's pixels shaded, per eye
+        std::vector<int8_t> dir;      // per eye, texel and axis: the last change (-1 coarser, 1 finer)
+        std::vector<double> dirAt;    // and when
+    };
+    struct Fov
+    {
+        bool wanted = false, available = false;
+        uint32_t layers = 0;
+        Foveation want;
+        FovMap map;
+        // stats since the last line
+        uint64_t passes = 0, full = 0, builds = 0, changed = 0, frames = 0;
+        uint64_t finer = 0, coarser = 0, flips = 0; // texel changes, and changes that undid one within 0.2 s (flicker)
+        double buildMs = 0, buildMax = 0, shadedSum = 0;
+        uint64_t shadedN = 0;
+        int logged = 0;
+        double logAt = 0;
+    } g_fov;
+    // the renderings of the stereo frame in order: their draw counts the frame before (which get the map)
+    uint32_t g_rendOrd = 0;
+    uint32_t g_lastDraws[256] = {};
+    // SOTC_VK_PASS_TIMES: every rendering's GPU time by its place in the stereo frame
+    bool passTimes()
+    {
+        static const bool on = std::getenv("SOTC_VK_PASS_TIMES") && std::atoi(std::getenv("SOTC_VK_PASS_TIMES")) != 0;
+        return on;
+    }
+    struct PassAgg
+    {
+        double ms = 0;
+        uint64_t n = 0, draws = 0, fdm = 0;
+        uint32_t w = 0, h = 0;
+        uint8_t mv = 0, depth = 0;
+        uint32_t label = 0;
+    };
+    std::map<uint32_t, PassAgg> g_passAgg; // by ordinal (stereo frames); 1000 + n: the HUD and cinema renders together
+    uint64_t g_passFrames = 0;
+
     // GL's own entry points behind the wrapped proc'd ones
     void (*g_glTexStorage3D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei) = nullptr;
     void (*g_glTextureView)(GLuint, GLenum, GLuint, GLenum, GLuint, GLuint, GLuint, GLuint) = nullptr;
@@ -300,6 +368,10 @@ namespace
         VkCompareOp scmp[2] = {};
         uint32_t extentW = 0, extentH = 0;
         bool flipY = false;
+        bool fdm = false;       // this rendering has the density map (its pipelines are made for it)
+        uint32_t ord = ~0u;     // its place in the stereo frame
+        uint32_t draws = 0;
+        int passRec = -1;       // SOTC_VK_PASS_TIMES: its record in the slot
     } g_rec;
     // stats
     struct Stats
@@ -376,6 +448,24 @@ namespace
             }
             s.timed = false;
         }
+        if (!s.passRecs.empty())
+        {
+            std::vector<uint64_t> t(s.passQUsed);
+            if (vkGetQueryPoolResults(g.dev, s.passQ, 0, s.passQUsed, t.size() * 8u, t.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                for (const PassRec &r : s.passRecs)
+                {
+                    if (t[r.q + 1u] < t[r.q])
+                        continue;
+                    PassAgg &a = g_passAgg[r.stereo ? r.ord : 1000u + std::min<uint32_t>(r.ord, 999u)];
+                    a.ms += (t[r.q + 1u] - t[r.q]) * g.props.limits.timestampPeriod * 1e-6;
+                    ++a.n;
+                    a.draws += r.draws;
+                    a.fdm += r.fdm;
+                    a.w = r.w, a.h = r.h, a.mv = r.mv, a.depth = r.depth, a.label = r.label;
+                }
+            s.passRecs.clear();
+        }
+        s.passQUsed = 0;
         while (!g_later.empty() && g_later.front().first <= g.completed)
         {
             auto f = std::move(g_later.front().second);
@@ -402,6 +492,8 @@ namespace
             g.recording = true;
             s.serial = ++g.serial;
             g_rec = Rec{};
+            if (s.passQ)
+                vkCmdResetQueryPool(s.cmd, s.passQ, 0, 512);
         }
         return s.cmd;
     }
@@ -420,6 +512,18 @@ namespace
         }
         return s.pre;
     }
+    // SOTC_VK_PASS_LOG=N: every N-th stereo frame, each rendering in order with what it draws into, how it opens, its
+    // programs and the textures it reads ([vk-plog])
+    bool g_plog = false;
+    std::string g_plogLine, g_plogBetween;
+    uint32_t g_plogLabel = ~0u;
+    std::vector<GLuint> g_plogReads;
+    std::string plogName(GLuint name);
+    void plogNote(GLuint name, const char *what)
+    {
+        if (g_plog)
+            g_plogBetween += std::string(" [") + what + " " + plogName(name) + "]";
+    }
     std::map<std::string, uint64_t> g_ends; // renderings ended, by why ([vk] lines)
     void endRendering(const char *why = "the pass changes")
     {
@@ -428,8 +532,41 @@ namespace
             ++g_ends[why];
             vkCmdEndRendering(slot().cmd);
             g_rec.rendering = false;
+            if (g_plog && !g_plogLine.empty())
+            {
+                std::fprintf(stderr, "[vk-plog] %s; %u draws (%s)\n", g_plogLine.c_str(), g_rec.draws, why);
+                g_plogLine.clear();
+            }
+            if (g_rec.ord < 256u)
+                g_lastDraws[g_rec.ord] = g_rec.draws;
+            if (g_rec.passRec >= 0)
+            {
+                Slot &s = slot();
+                vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.passQ, s.passRecs[static_cast<size_t>(g_rec.passRec)].q + 1u);
+                s.passRecs[static_cast<size_t>(g_rec.passRec)].draws = g_rec.draws;
+                g_rec.passRec = -1;
+            }
         }
     }
+    // A clear of one layer of a two-layer eye target that drew nothing, held back (SOTC_VK_FOLD): the multiview rendering
+    // that follows on both layers takes the pair as its load ops, so the eye targets aren't cleared by renderings of their
+    // own per layer and then loaded. Anything else that comes first gets the clears as commands of their own (flushClears).
+    struct HeldClear
+    {
+        Tex *o = nullptr;
+        uint32_t layer = 0;
+        bool depth = false; // depth and stencil (both, as GL cleared them), else colour
+        VkClearValue v{};
+    };
+    std::vector<HeldClear> g_held;
+    uint64_t g_heldFolded = 0, g_heldFlushed = 0; // ([vk] lines)
+    bool foldOn()
+    {
+        static const bool on = !std::getenv("SOTC_VK_FOLD") || std::atoi(std::getenv("SOTC_VK_FOLD")) != 0;
+        return on;
+    }
+    void barrier();
+    void flushClears();
     void barrier()
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -443,6 +580,7 @@ namespace
             return;
         Slot &s = slot();
         endRendering("a submission");
+        flushClears();
         vkEndCommandBuffer(s.cmd);
         VkCommandBuffer both[2] = {s.pre, s.cmd};
         if (s.preRecording)
@@ -507,6 +645,29 @@ namespace
         }
     }
     bool isDepth(VkFormat f) { return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT; }
+    void flushClears()
+    {
+        if (g_held.empty())
+            return;
+        barrier();
+        for (const HeldClear &h : g_held)
+        {
+            if (!h.o || !h.o->image)
+                continue;
+            if (h.depth)
+            {
+                const VkImageSubresourceRange r{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, h.layer, 1};
+                vkCmdClearDepthStencilImage(cmd(), h.o->image, VK_IMAGE_LAYOUT_GENERAL, &h.v.depthStencil, 1, &r);
+            }
+            else
+            {
+                const VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, h.layer, 1};
+                vkCmdClearColorImage(cmd(), h.o->image, VK_IMAGE_LAYOUT_GENERAL, &h.v.color, 1, &r);
+            }
+            ++g_heldFlushed;
+        }
+        g_held.clear();
+    }
 
     uint64_t g_imageEpoch = 1; // bumped whenever an image or slot goes (every texture's last slot then looked up again)
     void releaseSlots(Tex &t);
@@ -585,6 +746,13 @@ namespace
     {
         auto it = g_tex.find(name);
         return it == g_tex.end() ? nullptr : &it->second;
+    }
+    std::string plogName(GLuint name)
+    {
+        const Tex *t = texOf(name);
+        if (t && t->view)
+            return std::to_string(name) + "=" + std::to_string(t->orig) + "L" + std::to_string(t->layer);
+        return std::to_string(name);
     }
     // The texture that owns the image (a view's original).
     Tex *imageOf(GLuint name, uint32_t &layer)
@@ -839,9 +1007,27 @@ namespace
         vkEnumerateDeviceExtensionProperties(g.phys, nullptr, &en, nullptr);
         std::vector<VkExtensionProperties> exts(en);
         vkEnumerateDeviceExtensionProperties(g.phys, nullptr, &en, exts.data());
-        bool clipControl = false;
+        bool clipControl = false, fdmExt = false;
         for (const auto &e : exts)
+        {
             clipControl |= std::strcmp(e.extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) == 0;
+            fdmExt |= std::strcmp(e.extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME) == 0;
+        }
+        {
+            // What a merged world pass could read its own depth with (logged once; none of them used yet)
+            std::string have;
+            for (const char *want : {"VK_EXT_attachment_feedback_loop_layout", "VK_EXT_attachment_feedback_loop_dynamic_state", "VK_KHR_dynamic_rendering_local_read",
+                                     "VK_EXT_rasterization_order_attachment_access", "VK_ARM_rasterization_order_attachment_access", "VK_EXT_shader_tile_image",
+                                     "VK_QCOM_tile_properties", "VK_EXT_multisampled_render_to_single_sampled"})
+            {
+                bool found = false;
+                for (const auto &e : exts)
+                    found |= std::strcmp(e.extensionName, want) == 0;
+                have += std::string(" ") + want + (found ? " yes;" : " no;");
+            }
+            std::fprintf(stderr, "[vk] device %s, driver %u.%u.%u (TU_DEBUG %s):%s\n", g.props.deviceName, VK_VERSION_MAJOR(g.props.driverVersion), VK_VERSION_MINOR(g.props.driverVersion),
+                         VK_VERSION_PATCH(g.props.driverVersion), std::getenv("TU_DEBUG") ? std::getenv("TU_DEBUG") : "unset", have.c_str());
+        }
         if (!clipControl)
         {
             std::fprintf(stderr, "[vk] no VK_EXT_depth_clip_control: off\n");
@@ -849,6 +1035,45 @@ namespace
         }
         VkPhysicalDeviceDepthClipControlFeaturesEXT clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
         clip.depthClipControl = VK_TRUE;
+        // Foveation (SOTC_VR_FOVEATION above 0, presenting): fragment density maps on non-subsampled targets (the
+        // renderer samples its targets afterwards), a map layer per view of the multiview passes.
+        VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdmf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+        g_fov.wanted = viaXr && fovLevelEnv() > 0;
+        if (g_fov.wanted && fdmExt)
+        {
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            q.pNext = &fdmf;
+            vkGetPhysicalDeviceFeatures2(g.phys, &q);
+            fdmf.pNext = nullptr;
+            fdmf.fragmentDensityMapDynamic = VK_FALSE;
+            VkPhysicalDeviceFragmentDensityMapPropertiesEXT fp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &fp;
+            vkGetPhysicalDeviceProperties2(g.phys, &p2);
+            // a linear R8G8 map with a layer per eye (Turnip reads it on the CPU; it doesn't set the format bit)
+            VkImageFormatProperties ifp{};
+            const VkResult lr = vkGetPhysicalDeviceImageFormatProperties(g.phys, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                                                                         VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT, 0, &ifp);
+            g_fov.layers = lr == VK_SUCCESS ? std::min<uint32_t>(2u, ifp.maxArrayLayers) : 0u;
+            const bool texels = fp.minFragmentDensityTexelSize.width <= 32 && fp.minFragmentDensityTexelSize.height <= 32 &&
+                                fp.maxFragmentDensityTexelSize.width >= 32 && fp.maxFragmentDensityTexelSize.height >= 32;
+            g_fov.available = fdmf.fragmentDensityMap && fdmf.fragmentDensityMapNonSubsampledImages && texels && g_fov.layers >= 1;
+            bool layeredExt = false, offsetExt = false;
+            for (const auto &e : exts)
+            {
+                layeredExt |= std::strcmp(e.extensionName, "VK_VALVE_fragment_density_map_layered") == 0;
+                offsetExt |= std::strcmp(e.extensionName, "VK_EXT_fragment_density_map_offset") == 0 || std::strcmp(e.extensionName, "VK_QCOM_fragment_density_map_offset") == 0;
+            }
+            std::fprintf(stderr, "[vk-fov] density maps: feature %d, non-subsampled %d, texels %ux%u to %ux%u, linear R8G8 %s (layers up to %u), "
+                                 "invocations %d; VALVE layered %s, offset %s: foveation %s\n",
+                         fdmf.fragmentDensityMap, fdmf.fragmentDensityMapNonSubsampledImages, fp.minFragmentDensityTexelSize.width, fp.minFragmentDensityTexelSize.height,
+                         fp.maxFragmentDensityTexelSize.width, fp.maxFragmentDensityTexelSize.height, lr == VK_SUCCESS ? "yes" : "no", lr == VK_SUCCESS ? ifp.maxArrayLayers : 0u,
+                         fp.fragmentDensityInvocations, layeredExt ? "offered" : "not offered", offsetExt ? "offered" : "not offered", g_fov.available ? "on" : "off");
+        }
+        else if (g_fov.wanted)
+            std::fprintf(stderr, "[vk-fov] no VK_EXT_fragment_density_map: foveation off\n");
+        if (g_fov.available)
+            clip.pNext = &fdmf;
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         f13.pNext = &clip;
         f13.dynamicRendering = VK_TRUE;
@@ -871,12 +1096,12 @@ namespace
         qi.queueFamilyIndex = g.family;
         qi.queueCount = 1;
         qi.pQueuePriorities = &prio;
-        const char *dext[] = {VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME};
+        const char *dext[] = {VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME};
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.pNext = &f2;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qi;
-        dci.enabledExtensionCount = 1;
+        dci.enabledExtensionCount = g_fov.available ? 2u : 1u;
         dci.ppEnabledExtensionNames = dext;
         const VkResult dr = viaXr ? (g_xr.createDevice(reinterpret_cast<void *>(g.phys), &dci, reinterpret_cast<void *>(vkGetInstanceProcAddr), reinterpret_cast<void **>(&g.dev))
                                          ? VK_SUCCESS
@@ -975,6 +1200,11 @@ namespace
             qp.queryType = VK_QUERY_TYPE_TIMESTAMP;
             qp.queryCount = 2;
             vkCreateQueryPool(g.dev, &qp, nullptr, &s.queries);
+            if (passTimes())
+            {
+                qp.queryCount = 512;
+                vkCreateQueryPool(g.dev, &qp, nullptr, &s.passQ);
+            }
             if (!makeBuffer(Vk::kRingBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, s.ring, s.ringMem, &s.ringMap))
                 return false;
             VkDescriptorBufferInfo bi{s.ring, 0, std::min<VkDeviceSize>(65536u, g.props.limits.maxUniformBufferRange)};
@@ -1695,6 +1925,7 @@ namespace
         uint32_t topology, depthClamp;
         uint32_t blend, bsrc, bdst, bsrcA, bdstA, beq, beqA, cmask;
         uint32_t vfmt[8], vstride[8], vrate[8];
+        uint32_t fdm;
     };
     VkPipeline pipeFor(const PipeKey &k, Program &p)
     {
@@ -1771,6 +2002,8 @@ namespace
         ri.stencilAttachmentFormat = static_cast<VkFormat>(k.depthFmt);
         VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pi.pNext = &ri;
+        if (k.fdm)
+            pi.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_BIT_EXT;
         pi.stageCount = 2;
         pi.pStages = st;
         pi.pVertexInputState = &vi;
@@ -2005,6 +2238,274 @@ namespace
         g_scope.open = false;
     }
 
+    // ---- foveation: the density maps ----
+    // Each eye's picture is a planar projection over its fov tangents, so along x at tangents (tx, ty) it holds
+    // (1 + tx^2 + ty^2) / sqrt(1 + ty^2) times the pixels per radian its middle has (y likewise). A fragment that many
+    // pixels wide (1, 2 or 4) never has less angular density than the middle. On top of that the density may fall
+    // below the middle's away from the full region's centre: full within `inner` degrees, then linearly down to
+    // 1 / gmax over `ramp` degrees. Turnip reads the map on the CPU when it records each pass that has it, one value per
+    // bin at the bin's middle, so each texel holds the finest value within half a bin of it (SOTC_VR_FOVEATION_REACH,
+    // target pixels), and a texel turns coarser only once the full region plus SOTC_VR_FOVEATION_HYST degrees no
+    // longer reaches it (a gaze resting near a bin's edge doesn't flip the bin from frame to frame).
+    // Rows: framebuffer row 0 is the picture's bottom (tan down), as GL's.
+    uint32_t fovMinDraws()
+    {
+        static const uint32_t v = std::getenv("SOTC_VR_FOVEATION_MIN_DRAWS") ? static_cast<uint32_t>(std::atoi(std::getenv("SOTC_VR_FOVEATION_MIN_DRAWS"))) : 16u;
+        return v;
+    }
+    bool fovMakeMap(FovMap &m, uint32_t w, uint32_t h)
+    {
+        m.fbW = w, m.fbH = h;
+        m.mw = (w + 31u) / 32u, m.mh = (h + 31u) / 32u;
+        const uint32_t layers = g_fov.layers >= 2 ? 2u : 1u;
+        for (FovMap::Img &im : m.img)
+        {
+            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = VK_FORMAT_R8G8_UNORM;
+            ci.extent = {m.mw, m.mh, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = layers;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_LINEAR;
+            ci.usage = VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT;
+            ci.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+            if (vkCreateImage(g.dev, &ci, nullptr, &im.image) != VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(g.dev, im.image, &req);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = memType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (vkAllocateMemory(g.dev, &ai, nullptr, &im.mem) != VK_SUCCESS)
+                return false;
+            vkBindImageMemory(g.dev, im.image, im.mem, 0);
+            void *p = nullptr;
+            if (vkMapMemory(g.dev, im.mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)
+                return false;
+            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+            VkSubresourceLayout lay{};
+            vkGetImageSubresourceLayout(g.dev, im.image, &sub, &lay);
+            im.data = static_cast<uint8_t *>(p) + lay.offset;
+            im.pitch = lay.rowPitch;
+            im.layerPitch = lay.arrayPitch;
+            for (uint32_t l = 0; l < layers; ++l)
+                for (uint32_t j = 0; j < m.mh; ++j)
+                    std::memset(im.data + l * im.layerPitch + j * im.pitch, 255, 2u * m.mw); // full density until built
+            im.view = makeView(im.image, VK_FORMAT_R8G8_UNORM, layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, layers, VK_IMAGE_ASPECT_COLOR_BIT);
+            if (!im.view)
+                return false;
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
+            b.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+            b.newLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = im.image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+            vkCmdPipelineBarrier(preCmd(), VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_FRAGMENT_DENSITY_PROCESS_BIT_EXT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        }
+        std::fprintf(stderr, "[vk-fov] maps %ux%u (%u layer%s, 32-pixel texels) for the %ux%u world passes, two images each\n", m.mw, m.mh, layers, layers > 1 ? "s" : "", w, h);
+        m.made = true;
+        return true;
+    }
+    double angleDeg(double ax, double ay, double bx, double by)
+    {
+        const double na = std::sqrt(1 + ax * ax + ay * ay), nb = std::sqrt(1 + bx * bx + by * by);
+        return std::acos(std::clamp((ax * bx + ay * by + 1) / (na * nb), -1.0, 1.0)) * 57.29577951308232;
+    }
+    // The fragment sizes the shape asks for, per eye: frag[(e * N + k) * 2 + axis]; true if they changed.
+    bool fovBuild(FovMap &m, const Foveation &f, std::vector<uint8_t> &frag, double shaded[2])
+    {
+        static const double hyst = std::getenv("SOTC_VR_FOVEATION_HYST") ? std::clamp(std::atof(std::getenv("SOTC_VR_FOVEATION_HYST")), 0.0, 30.0) : 3.0;
+        static double rx = -1, ry = -1;
+        if (rx < 0)
+        {
+            const char *v = std::getenv("SOTC_VR_FOVEATION_REACH");
+            rx = ry = 192.0; // half the 384 x 384 bins Turnip picks for the foveated world passes at 1024 and 1440 (traces)
+            if (v && *v && std::sscanf(v, "%lf,%lf", &rx, &ry) < 2)
+                ry = rx;
+        }
+        const uint32_t W = m.mw, H = m.mh, N = W * H;
+        const double gmax = std::max(1.0f, f.gmax), ramp = std::max(0.01f, f.ramp);
+        const auto size = [](double c) -> uint8_t { return c >= 4.0 ? 4 : c >= 2.0 ? 2 : 1; };
+        frag.assign(4u * N, 1);
+        const bool prev = m.frag.size() == frag.size();
+        const int wx = static_cast<int>(rx / 32.0 + 0.5), wy = static_cast<int>(ry / 32.0 + 0.5);
+        std::vector<uint8_t> want(4u * N), tmp(N);
+        for (int e = 0; e < 2; ++e)
+        {
+            if (!(f.eyes & (1 << e)))
+            {
+                std::fill(frag.begin() + 2u * e * N, frag.begin() + 2u * (e + 1) * N, 1);
+                shaded[e] = 100.0;
+                continue;
+            }
+            const double tl = f.tan[e][0], tr = f.tan[e][1], tu = f.tan[e][2], td = f.tan[e][3];
+            for (uint32_t j = 0; j < H; ++j)
+            {
+                const double Y = std::min((j + 0.5) * 32.0, static_cast<double>(m.fbH));
+                const double ty = td + (tu - td) * Y / m.fbH;
+                for (uint32_t i = 0; i < W; ++i)
+                {
+                    const double X = std::min((i + 0.5) * 32.0, static_cast<double>(m.fbW));
+                    const double tx = tl + (tr - tl) * X / m.fbW;
+                    const double q = 1.0 + tx * tx + ty * ty;
+                    const double deg = angleDeg(tx, ty, f.c[e][0], f.c[e][1]);
+                    const double gs = 1.0 + (gmax - 1.0) * std::clamp((deg - f.inner) / ramp, 0.0, 1.0);
+                    const double gl = 1.0 + (gmax - 1.0) * std::clamp((deg - f.inner - hyst) / ramp, 0.0, 1.0);
+                    const double ax = q / std::sqrt(1.0 + ty * ty), ay = q / std::sqrt(1.0 + tx * tx);
+                    const uint32_t k = j * W + i;
+                    want[k] = size(gs * ax);
+                    want[N + k] = size(gs * ay);
+                    want[2 * N + k] = size(gl * ax);
+                    want[3 * N + k] = size(gl * ay);
+                }
+            }
+            // the finest within the reach: a separable minimum
+            for (int c = 0; c < 4; ++c)
+            {
+                uint8_t *pl = want.data() + c * N;
+                for (uint32_t j = 0; j < H; ++j)
+                    for (int i = 0; i < static_cast<int>(W); ++i)
+                    {
+                        uint8_t v = 4;
+                        for (int ii = std::max(0, i - wx); ii <= std::min(static_cast<int>(W) - 1, i + wx) && v > 1; ++ii)
+                            v = std::min(v, pl[j * W + ii]);
+                        tmp[j * W + i] = v;
+                    }
+                for (int j = 0; j < static_cast<int>(H); ++j)
+                    for (uint32_t i = 0; i < W; ++i)
+                    {
+                        uint8_t v = 4;
+                        for (int jj = std::max(0, j - wy); jj <= std::min(static_cast<int>(H) - 1, j + wy) && v > 1; ++jj)
+                            v = std::min(v, tmp[jj * W + i]);
+                        pl[j * W + i] = v;
+                    }
+            }
+            double area = 0, sh = 0;
+            for (uint32_t k = 0; k < N; ++k)
+            {
+                for (int a = 0; a < 2; ++a)
+                {
+                    const uint8_t strict = want[a * N + k], loose = want[(2 + a) * N + k];
+                    uint8_t v = strict;
+                    if (prev)
+                    {
+                        const uint8_t was = m.frag[(e * N + k) * 2 + a];
+                        v = strict < was ? strict : loose > was ? loose : was;
+                    }
+                    frag[(e * N + k) * 2 + a] = v;
+                }
+                const uint32_t i = k % W, j = k / W;
+                const double ox = std::min(32.0, m.fbW - i * 32.0), oy = std::min(32.0, m.fbH - j * 32.0);
+                area += ox * oy;
+                sh += ox * oy / (frag[(e * N + k) * 2] * frag[(e * N + k) * 2 + 1]);
+            }
+            shaded[e] = area > 0 ? 100.0 * sh / area : 100.0;
+        }
+        return !prev || frag != m.frag;
+    }
+    VkImageView fovMapView(uint32_t w, uint32_t h)
+    {
+        FovMap &m = g_fov.map;
+        if (m.failed)
+            return VK_NULL_HANDLE;
+        if (m.made && (m.fbW != w || m.fbH != h))
+        {
+            ++g_fov.full;
+            return VK_NULL_HANDLE; // (one eye size per run)
+        }
+        if (!m.made && !fovMakeMap(m, w, h))
+        {
+            std::fprintf(stderr, "[vk-fov] the density maps weren't made: foveation off\n");
+            m.failed = true;
+            return VK_NULL_HANDLE;
+        }
+        const Foveation &f = g_fov.want;
+        const auto same = [](const Foveation &a, const Foveation &b)
+        {
+            return a.level == b.level && a.eyes == b.eyes && a.inner == b.inner && a.ramp == b.ramp && a.gmax == b.gmax && std::memcmp(a.c, b.c, sizeof a.c) == 0 &&
+                   std::memcmp(a.tan, b.tan, sizeof a.tan) == 0;
+        };
+        if (!m.built || !same(m.was, f))
+        {
+            // No rendering is open here (beginRendering ended the last), and Turnip reads a map when it ends a pass
+            // that has it: a changed map still goes into the other image.
+            const double t0 = nowS();
+            std::vector<uint8_t> frag;
+            double shaded[2];
+            const bool changed = fovBuild(m, f, frag, shaded);
+            m.was = f;
+            m.built = true;
+            ++g_fov.builds;
+            if (changed)
+            {
+                const int next = m.cur ^ 1;
+                FovMap::Img &im = m.img[next];
+                const uint32_t N = m.mw * m.mh;
+                const auto value = [](uint8_t s) { return static_cast<uint8_t>(s == 4 ? 63 : s == 2 ? 127 : 255); }; // Turnip: 1 / density, floored
+                const bool layered = g_fov.layers >= 2;
+                uint32_t count[2][3][3] = {};
+                for (uint32_t l = 0; l < (layered ? 2u : 1u); ++l)
+                    for (uint32_t j = 0; j < m.mh; ++j)
+                        for (uint32_t i = 0; i < m.mw; ++i)
+                        {
+                            const uint32_t k = j * m.mw + i;
+                            uint8_t sx = frag[(l * N + k) * 2], sy = frag[(l * N + k) * 2 + 1];
+                            if (!layered)
+                                sx = std::min(sx, frag[(N + k) * 2]), sy = std::min(sy, frag[(N + k) * 2 + 1]); // one map for both eyes: the finer
+                            uint8_t *px = im.data + l * im.layerPitch + j * im.pitch + 2u * i;
+                            px[0] = value(sx);
+                            px[1] = value(sy);
+                            count[l][sx == 4 ? 2 : sx - 1][sy == 4 ? 2 : sy - 1]++;
+                        }
+                m.cur = next;
+                if (m.frag.size() == frag.size())
+                {
+                    // flicker: a texel that goes back the other way within 0.2 s of its last change (quicker than a gaze moves the region past a bin)
+                    const double tnow = nowS();
+                    if (m.dir.size() != frag.size())
+                        m.dir.assign(frag.size(), 0), m.dirAt.assign(frag.size(), -10.0);
+                    for (size_t k = 0; k < frag.size(); ++k)
+                        if (frag[k] != m.frag[k])
+                        {
+                            const int8_t d = frag[k] < m.frag[k] ? 1 : -1;
+                            (d > 0 ? g_fov.finer : g_fov.coarser)++;
+                            if (m.dir[k] == -d && tnow - m.dirAt[k] < 0.2)
+                                ++g_fov.flips;
+                            m.dir[k] = d;
+                            m.dirAt[k] = tnow;
+                        }
+                }
+                m.frag.swap(frag);
+                m.shaded[0] = shaded[0], m.shaded[1] = shaded[1];
+                ++g_fov.changed;
+                const double now = nowS();
+                if (g_fov.logged < 16 || now - g_fov.logAt > 10.0)
+                {
+                    ++g_fov.logged;
+                    g_fov.logAt = now;
+                    static const char *states[4] = {"fixed", "gaze", "held", "easing"};
+                    for (int e = 0; e < 2; ++e)
+                    {
+                        const uint32_t(&c)[3][3] = count[layered ? e : 0];
+                        std::fprintf(stderr, "[vk-fov] %s eye map, level %d, %s: centre %.1f, %.1f degrees, full within %.1f, 1/%.1f past %.1f; texels 1x1 %u, 2x1 %u, 1x2 %u, "
+                                             "2x2 %u, 4x2 %u, 2x4 %u, 4x4 %u; fragments %.1f%% of the pixels\n",
+                                     e ? "right" : "left", f.level, states[f.state & 3], std::atan(f.c[e][0]) * 57.29578, std::atan(f.c[e][1]) * 57.29578, f.inner, f.gmax,
+                                     f.inner + f.ramp, c[0][0], c[1][0], c[0][1], c[1][1], c[2][1], c[1][2], c[2][2], shaded[e]);
+                    }
+                }
+            }
+            const double ms = (nowS() - t0) * 1e3;
+            g_fov.buildMs += ms;
+            g_fov.buildMax = std::max(g_fov.buildMax, ms);
+        }
+        g_fov.shadedSum += 0.5 * (m.shaded[0] + m.shaded[1]);
+        ++g_fov.shadedN;
+        return m.img[m.cur].view;
+    }
+
     // ---- recording ----
     VkImageView attachOf(GLuint name, int views, uint32_t &w, uint32_t &h, VkFormat &fmt)
     {
@@ -2067,7 +2568,62 @@ namespace
             return false;
         if (!cv)
             w = w2, h = h2;
+        // held clears of what this rendering draws into: its load ops (multiview: both layers alike)
+        if (!g_held.empty())
+        {
+            auto take = [&](GLuint name, int views, bool depth, VkClearValue &v) -> bool
+            {
+                uint32_t layer = 0;
+                Tex *t = texOf(name);
+                Tex *o = name ? imageOf(name, layer) : nullptr;
+                if (!o)
+                    return false;
+                const bool both = views >= 2 && o->layers == 2;
+                if (!both && !(t && t->view))
+                    return false;
+                int at[2] = {-1, -1};
+                for (size_t i = 0; i < g_held.size(); ++i)
+                    if (g_held[i].o == o && g_held[i].depth == depth && g_held[i].layer < 2u)
+                        at[g_held[i].layer] = static_cast<int>(i);
+                const int first = both ? 0 : static_cast<int>(layer);
+                if (at[first] < 0 || (both && (at[1] < 0 || std::memcmp(&g_held[at[0]].v, &g_held[at[1]].v, sizeof(VkClearValue)) != 0)))
+                    return false;
+                v = g_held[at[first]].v;
+                const int a = both ? std::max(at[0], at[1]) : at[first], b = both ? std::min(at[0], at[1]) : -1;
+                g_held.erase(g_held.begin() + a);
+                if (b >= 0)
+                    g_held.erase(g_held.begin() + b);
+                return true;
+            };
+            VkClearValue v{};
+            if (cv && !g_beginClear.color && take(fb.color, fb.colorViews, false, v))
+                g_beginClear.color = true, g_beginClear.c = v, ++g_heldFolded;
+            if (dv && !g_beginClear.depth && take(fb.depth, fb.depthViews, true, v))
+                g_beginClear.depth = g_beginClear.stencil = true, g_beginClear.ds = v, ++g_heldFolded;
+            flushClears(); // (the rest)
+        }
         barrier();
+        const uint32_t ord = g_rendOrd++;
+        // Foveation: the draw-heavy multiview world passes at the eye size, with depth (their draw count the frame before).
+        // A map forces a pass tiled: every one of these goes on from pictures cleared or drawn before it, so tiled it
+        // loads and stores both layers of both attachments, where untiled (Turnip's choice for most of them) it draws
+        // straight into them. Measured in docs/VR_ARCHITECTURE.md (round 5): only the first world pass gained.
+        VkImageView fdmView = VK_NULL_HANDLE;
+        if (g_fov.available && g_fov.want.level > 0 && g_inPass && std::strcmp(g_frameWhat, "stereo") == 0 && viewMask == 3u && cv && dv &&
+            w == g_fov.want.width && h == g_fov.want.height && ord < 256u && g_lastDraws[ord] >= fovMinDraws())
+            fdmView = fovMapView(w, h);
+        {
+            Slot &s = slot();
+            if (s.passQ && s.passQUsed + 2u <= 512u)
+            {
+                PassRec r{ord, w, h, 0, s.passQUsed, static_cast<uint8_t>(viewMask ? 1 : 0), static_cast<uint8_t>(dv ? 1 : 0), static_cast<uint8_t>(fdmView ? 1 : 0),
+                          static_cast<uint8_t>(std::strcmp(g_frameWhat, "stereo") == 0 ? 1 : 0), 0u};
+                vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.passQ, r.q);
+                s.passQUsed += 2u;
+                s.passRecs.push_back(r);
+                g_rec.passRec = static_cast<int>(s.passRecs.size()) - 1;
+            }
+        }
         VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         ca.imageView = cv;
         ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2091,8 +2647,32 @@ namespace
         ri.pColorAttachments = &ca;
         ri.pDepthAttachment = dv ? &da : nullptr;
         ri.pStencilAttachment = dv ? &sa : nullptr;
+        VkRenderingFragmentDensityMapAttachmentInfoEXT fi{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT};
+        if (fdmView)
+        {
+            fi.imageView = fdmView;
+            fi.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+            ri.pNext = &fi;
+            ++g_fov.passes;
+        }
         vkCmdBeginRendering(cmd(), &ri);
+        if (g_plog)
+        {
+            char b[256];
+            std::snprintf(b, sizeof b, "#%u %ux%u%s colour %s (%s) depth %s (%s%s)", ord, w, h, viewMask ? " mv" : "", fb.color ? plogName(fb.color).c_str() : "-",
+                          !cv ? "-" : ca.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "clear" : "load", fb.depth ? plogName(fb.depth).c_str() : "-",
+                          !dv ? "-" : da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "clear" : "load", dv && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "+s" : "");
+            g_plogLine = g_plogBetween + (g_plogBetween.empty() ? "" : " ") + b + ":";
+            g_plogBetween.clear();
+            g_plogLabel = ~0u;
+            g_plogReads.clear();
+        }
+        const int keepRec = g_rec.passRec;
         g_rec.rendering = true;
+        g_rec.fdm = fdmView != VK_NULL_HANDLE;
+        g_rec.ord = ord;
+        g_rec.draws = 0;
+        g_rec.passRec = keepRec;
         g_rec.fbo = g_curFbo;
         g_rec.extentW = w, g_rec.extentH = h;
         {
@@ -2114,6 +2694,50 @@ namespace
         return true;
     }
     void scopeFor(GLuint fbo);
+    // A clear that covers all of a single-layer framebuffer over one layer of a two-layer image (colour, depth and
+    // stencil as far as it has them): held back for the multiview rendering of both layers that usually follows.
+    bool holdClear(GLbitfield mask, bool fullColour)
+    {
+        if (!foldOn() || !g_inFrame || g_checkFrame)
+            return false;
+        const Fbo &fb = g_fbo[g_curFbo];
+        if (fb.colorViews >= 2 || fb.depthViews >= 2 || (!fb.color && !fb.depth))
+            return false;
+        Tex *ct = fb.color ? texOf(fb.color) : nullptr, *dt = fb.depth ? texOf(fb.depth) : nullptr;
+        uint32_t cl = 0, dl = 0;
+        Tex *co = fb.color ? imageOf(fb.color, cl) : nullptr, *dO = fb.depth ? imageOf(fb.depth, dl) : nullptr;
+        if ((fb.color && (!ct || !ct->view || !co || co->layers != 2 || !(mask & GL_COLOR_BUFFER_BIT) || !fullColour)) ||
+            (fb.depth && (!dt || !dt->view || !dO || dO->layers != 2 || !(mask & GL_DEPTH_BUFFER_BIT) || !g_st.depthMask || !(mask & GL_STENCIL_BUFFER_BIT) ||
+                          (g_st.swrite[0] & 0xFFu) != 0xFFu)) ||
+            (!fb.color && (mask & GL_COLOR_BUFFER_BIT)) || (!fb.depth && (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))))
+            return false;
+        endRendering();
+        // (a held clear of the same layer before it is simply replaced)
+        auto put = [&](Tex *o, uint32_t layer, bool depth, const VkClearValue &v)
+        {
+            for (HeldClear &h : g_held)
+                if (h.o == o && h.layer == layer && h.depth == depth)
+                {
+                    h.v = v;
+                    return;
+                }
+            g_held.push_back({o, layer, depth, v});
+        };
+        if (co)
+        {
+            VkClearValue v{};
+            std::memcpy(v.color.float32, g_st.clearColor, sizeof(float) * 4);
+            put(co, cl, false, v);
+        }
+        if (dO)
+        {
+            VkClearValue v{};
+            v.depthStencil = {static_cast<float>(g_st.clearDepth), static_cast<uint32_t>(g_st.clearStencil)};
+            put(dO, dl, true, v);
+        }
+        plogNote(fb.color ? fb.color : fb.depth, "held");
+        return true;
+    }
     void clearNow(GLbitfield mask)
     {
         scopeFor(g_curFbo);
@@ -2123,6 +2747,8 @@ namespace
         {
             // opening the rendering: the clear as its load ops
             const bool cm = g_st.cmask[0] && g_st.cmask[1] && g_st.cmask[2] && g_st.cmask[3];
+            if (holdClear(mask, cm))
+                return;
             g_beginClear = BeginClear{};
             g_beginClear.color = (mask & GL_COLOR_BUFFER_BIT) && cm;
             g_beginClear.depth = (mask & GL_DEPTH_BUFFER_BIT) && g_st.depthMask;
@@ -2243,10 +2869,38 @@ namespace
         }
         uint32_t viewMask = 0;
         VkFormat cf, df;
-        if (!beginRendering(viewMask, cf, df))
+        const bool began = beginRendering(viewMask, cf, df);
+        g_beginClear = BeginClear{}; // (held clears it took are done)
+        if (!began)
         {
             skip("no target");
             return;
+        }
+        if (g_plog)
+        {
+            auto mode = p->vals.find("uMode");
+            const uint32_t label = p->id * 100u + (mode != p->vals.end() && !mode->second.empty() ? mode->second[0] % 100u : 99u);
+            if (label != g_plogLabel)
+            {
+                g_plogLine += " p" + std::to_string(label / 100u) + "/" + std::to_string(label % 100u);
+                g_plogLabel = label;
+            }
+            for (size_t k = 0; k < p->samplers.size() && k < 8; ++k)
+            {
+                auto it = p->vals.find(p->samplers[k].name);
+                const int unit = it != p->vals.end() && !it->second.empty() ? static_cast<int>(it->second[0]) : 0;
+                const int tgt = p->samplers[k].kind == 1 ? 1 : p->samplers[k].kind == 2 ? 2 : 0;
+                const GLuint name = unit >= 0 && unit < 16 ? g_bound[unit][tgt] : 0;
+                const Tex *t = texOf(name);
+                if (!name || !t || p->samplers[k].kind == 2 || std::find(g_plogReads.begin(), g_plogReads.end(), name) != g_plogReads.end())
+                    continue;
+                uint32_t l = 0;
+                const Tex *o = imageOf(name, l);
+                if (!o || !o->rt)
+                    continue; // (only the pictures drawn into are of interest)
+                g_plogReads.push_back(name);
+                g_plogLine += " <" + p->samplers[k].name + " " + plogName(name) + (p->samplers[k].kind == 3 ? " stencil" : "") + ">";
+            }
         }
         VkCommandBuffer c = cmd();
         // vertex input
@@ -2255,6 +2909,7 @@ namespace
         k.colorFmt = static_cast<uint32_t>(cf);
         k.depthFmt = static_cast<uint32_t>(df);
         k.viewMask = viewMask;
+        k.fdm = g_rec.fdm ? 1u : 0u;
         k.topology = mode == GL_TRIANGLES ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
         k.depthClamp = g_st.depthClamp ? 1u : 0u;
         k.blend = g_st.blend ? 1u : 0u;
@@ -2410,9 +3065,15 @@ namespace
         }
         else
             vkCmdDraw(c, count, instances, first, baseInstance);
+        if (g_rec.passRec >= 0 && g_rec.draws == 0)
+        {
+            auto mode = p->vals.find("uMode");
+            slot().passRecs[static_cast<size_t>(g_rec.passRec)].label = p->id * 100u + (mode != p->vals.end() && !mode->second.empty() ? mode->second[0] % 100u : 99u);
+        }
         ++g_passDraws;
         ++g_scope.draws;
         ++g_stats.draws;
+        ++g_rec.draws;
     }
     bool frameScope()
     {
@@ -2482,6 +3143,16 @@ void frameBegin(uint64_t index, const char *what)
     // (the HUD's and the cinema's renders checked every so often too, counted apart)
     g_checkFrame = mode() == Mode::Check && every && (stereo ? g_stereoFrames % every == 0u : others % (every / 4u + 1u) == 0u);
     g_framePasses = g_frameDraws = g_passInFrame = 0;
+    g_rendOrd = stereo ? 0u : 300u; // (the other renders' ordinals aren't kept: 300 on is past g_lastDraws)
+    {
+        static const uint64_t plogEvery = std::getenv("SOTC_VK_PASS_LOG") ? std::strtoull(std::getenv("SOTC_VK_PASS_LOG"), nullptr, 10) : 0u;
+        g_plog = stereo && plogEvery && g_stereoFrames % plogEvery == 0u;
+        if (g_plog)
+            std::fprintf(stderr, "[vk-plog] stereo frame %llu\n", static_cast<unsigned long long>(g_stereoFrames));
+        g_plogBetween.clear();
+    }
+    if (stereo)
+        ++g_passFrames, ++g_fov.frames;
     g_stats.frameCpu = 0;
     Timed t;
     VkCommandBuffer c = cmd();
@@ -2500,6 +3171,9 @@ void frameEnd()
     {
         Timed t;
         endRendering("the frame ends");
+        if (g_plog && !g_plogBetween.empty())
+            std::fprintf(stderr, "[vk-plog]%s (the frame ends)\n", g_plogBetween.c_str());
+        g_plog = false;
         Slot &s = slot();
         if (g.recording && s.timed)
             vkCmdWriteTimestamp(cmd(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, 1);
@@ -2510,6 +3184,13 @@ void frameEnd()
     ++g_stats.frames;
     report();
 }
+void setFoveation(const Foveation &f)
+{
+    g_fov.want = f;
+    if (!g_fov.available)
+        g_fov.want.level = 0;
+}
+bool foveationAvailable() { return g_fov.available; }
 void passBegin(const char *what)
 {
     if (!g_inFrame || !g.ready)
@@ -2571,11 +3252,59 @@ void report()
         std::string e;
         for (auto &[k, v] : g_ends)
             e += " " + k + ": " + std::to_string(v) + ";";
-        std::fprintf(stderr, "[vk] renderings ended over %llu stereo frames:%s; buffers made %llu, reused %llu, %zu MB kept\n",
+        std::fprintf(stderr, "[vk] renderings ended over %llu stereo frames:%s; buffers made %llu, reused %llu, %zu MB kept; layer clears folded into load ops %llu, as commands %llu\n",
                      static_cast<unsigned long long>(g_stats.frames), e.c_str(), static_cast<unsigned long long>(g_bufAllocs),
-                     static_cast<unsigned long long>(g_bufReused), g_recycledBytes >> 20);
+                     static_cast<unsigned long long>(g_bufReused), g_recycledBytes >> 20, static_cast<unsigned long long>(g_heldFolded),
+                     static_cast<unsigned long long>(g_heldFlushed));
         g_bufAllocs = g_bufReused = 0;
+        g_heldFolded = g_heldFlushed = 0;
         g_ends.clear();
+    }
+    if (!g_passAgg.empty() && g_passFrames)
+    {
+        // SOTC_VK_PASS_TIMES: per stereo frame, each rendering in order (size, multiview, depth, the map, draws, GPU ms)
+        const double pf = static_cast<double>(g_passFrames);
+        double total = 0, mapped = 0, world = 0, fx = 0, small = 0, others = 0;
+        std::string line;
+        for (auto &[ord, a] : g_passAgg)
+        {
+            const double ms = a.ms / pf;
+            if (ord >= 1000u)
+            {
+                others += ms;
+                continue;
+            }
+            total += ms;
+            if (a.fdm)
+                mapped += ms;
+            if (a.mv && a.depth && a.w >= 512u)
+                world += ms;
+            else if (a.w >= 512u)
+                fx += ms;
+            else
+                small += ms;
+            char b[128];
+            std::snprintf(b, sizeof b, " #%u %ux%u%s%s%s p%u/%u %.0f %.3f;", ord, a.w, a.h, a.mv ? " mv" : "", a.depth ? " d" : "", a.fdm ? " map" : "", a.label / 100u,
+                          a.label % 100u, a.n ? static_cast<double>(a.draws) / a.n : 0.0, a.n ? a.ms / a.n : 0.0);
+            line += b;
+        }
+        std::fprintf(stderr, "[vk-pass] %llu stereo frames, GPU ms a frame: renderings %.2f (eye-sized multiview with depth %.2f, with the map %.2f; other eye-sized %.2f; "
+                             "smaller %.2f), the HUD and cinema renders %.2f; each (draws, ms a rendering):%s\n",
+                     static_cast<unsigned long long>(g_passFrames), total, world, mapped, fx, small, others, line.c_str());
+        g_passAgg.clear();
+        g_passFrames = 0;
+    }
+    if (g_fov.available && g_fov.frames)
+    {
+        std::fprintf(stderr, "[vk-fov] %llu stereo frames: %llu passes with the map (%.2f a frame), %llu at another size; maps built %llu (%.3f ms on average, %.3f max), "
+                             "changed %llu (texel changes %llu finer, %llu coarser, %llu undone within 0.2 s); fragments %.1f%% of the pixels on average in the mapped passes\n",
+                     static_cast<unsigned long long>(g_fov.frames), static_cast<unsigned long long>(g_fov.passes), g_fov.passes / static_cast<double>(g_fov.frames),
+                     static_cast<unsigned long long>(g_fov.full), static_cast<unsigned long long>(g_fov.builds), g_fov.builds ? g_fov.buildMs / g_fov.builds : 0.0,
+                     g_fov.buildMax, static_cast<unsigned long long>(g_fov.changed), static_cast<unsigned long long>(g_fov.finer),
+                     static_cast<unsigned long long>(g_fov.coarser), static_cast<unsigned long long>(g_fov.flips), g_fov.shadedN ? g_fov.shadedSum / g_fov.shadedN : 0.0);
+        g_fov.frames = g_fov.passes = g_fov.full = g_fov.builds = g_fov.changed = g_fov.shadedN = 0;
+        g_fov.finer = g_fov.coarser = g_fov.flips = 0;
+        g_fov.buildMs = g_fov.buildMax = g_fov.shadedSum = 0;
     }
     if (g_stats.pipesMade)
         savePipelineCache(); // (a run can end at any time: what was made so far is kept)
@@ -2655,7 +3384,10 @@ static void uploadLevel(Tex &t, GLint level, GLint x, GLint y, GLsizei w, GLsize
     // an image nothing recorded so far uses: its upload ahead of the frame's passes, which go on uncut
     const bool ahead = t.useSerial != slot().serial;
     if (!ahead)
+    {
         endRendering("an upload to a texture already drawn with");
+        flushClears();
+    }
     const size_t bytes = static_cast<size_t>(w) * h * 4u;
     VkBuffer sb = VK_NULL_HANDLE;
     VkDeviceSize off = 0;
@@ -3286,6 +4018,7 @@ void swapchainUse(GLuint name, bool acquired)
     if (!t || !t->foreign || !g.ready)
         return;
     endRendering("a swapchain image");
+    flushClears();
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.oldLayout = acquired ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     b.newLayout = acquired ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -3449,6 +4182,7 @@ static void readImage(GLuint name, GLint x, GLint y, GLsizei w, GLsizei h, void 
     if (!t || !o || isDepth(o->fmt) || w <= 0 || h <= 0)
         return;
     endRendering("a read-back");
+    flushClears();
     barrier();
     const size_t row = static_cast<size_t>(w) * 4u;
     VkBuffer sb = VK_NULL_HANDLE;
