@@ -254,3 +254,42 @@ while the game thread and the hook worker were writing into it. It's been in the
 when a trim is due, which on the route lands at 105 to 110 s. The trim now runs at the hand-over on the game thread.
 `SOTC_TRIM_STRESS=1` (a trim at every hand-over, test only) crashed the old build at 85 s and ran clean for 305 s on
 the fixed one; five 300 s runs of the route with the defaults didn't crash (docs/VR_ARCHITECTURE.md).
+## VR round 4: a Vulkan path (2026-11-29)
+
+The VR title now has the start of a Vulkan renderer, behind `SOTC_VK` (docs/VR_ARCHITECTURE.md, Vulkan). It sits
+under the renderer's GL calls: every GL call is shadowed, and the stereo world passes, where the 2 000 draws are, are
+replayed on a Vulkan device of their own with the same shaders through glslang. GL still draws the eyes and presents;
+the Vulkan path only runs in test modes so far, so nothing changes for the installed title.
+
+- build.sh builds glslang 15.1.0 (pinned) with the Frame toolchain into `~/build/sotc-frame/glslang` and links it
+  statically; libvulkan is opened with dlopen at run time, so the ELF check's library list is unchanged. The package
+  gets `licenses/glslang.txt`.
+- `PS2X_VK` is set only when build.sh passes `PS2X_GLSLANG_DIR`, so the flat x86-64 host build, the Mac and the Vita
+  don't see any of it. It's a public define on the runtime, so turning it on rebuilds the whole recompiled game once
+  (about 25 minutes here).
+
+What it showed in forced runs: with the world passes' draws on Vulkan instead of Zink, the ride's heaviest windows
+hold the stand-in's 68.5 eye frames a second, and Zink's threads drop to about a tenth of a core each. But the
+picture check still finds the far scenery's passes different from GL's (the near geometry matches), so this is a
+bug hunt before anything ships. `SotCFrameVR` keeps fffabfad.
+
+Second pass the same day: the far scenery's difference was the renderer's run copies (`glCopyBufferSubData`, which
+the shadow didn't see). With that mirrored, the check covers the whole stereo render, the HUD and the cinema, and
+every gameplay pass reads 0 or 1 LSB against GL; one cinema pass (the bloom's mask from depth) still differs along
+depth contours. `SOTC_VK=1` now draws and presents everything on Vulkan (`XR_KHR_vulkan_enable2`, the runtime's one
+device, GL not called on the frame path), with a SPIR-V disk cache and a pipeline cache in
+`~/.local/share/SotCFrameVR/vk-cache`. Forced runs hold 66.6 to 68.7 eye frames a second through the route, the
+heaviest windows a little under the ceiling.
+
+Third pass: the cinema's bloom mask matches GL too (its texel row at 896 rows rounds differently on GL; worked out
+from GL's own pictures and corrected, docs/VR_ARCHITECTURE.md), so every pass of the stereo eyes, the HUD and the
+cinema reads 0 or 1 LSB against GL. The launcher now sets `SOTC_VK=1` for the VR title; `SOTC_VK=0` in diag.env or the
+environment keeps GL, and a runtime without vulkan_enable2 falls back to GL by itself. That package (celosia md5
+ad98043a4b42f9a2fc9ca623cb17532d, built from 8d6e270) averaged 66.9 eye frames a second through the route against
+GL's 64.7, but had one 10 s window at 31.0 that GL doesn't, so it wasn't installed.
+
+Fourth pass: the dip. Traced on both renderers, the layouts weren't it (UBWC on, LRZ off for both alike). The shadow
+cut passes for uploads and allocated new device memory for the frame's vertex buffers every frame, where Zink uploads
+ahead of the frame and reuses its memory; both now do the same here. Five full-route runs as the default since, none
+under 60 eye frames a second (docs/VR_ARCHITECTURE.md). The final package is `~/build/sotc-frame/package-vk1-final`, celosia md5
+208d13035bc487688a37e485176e39a9, built clean from c7e4bac.

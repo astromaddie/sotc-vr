@@ -11,6 +11,11 @@
 #define XR_NO_PROTOTYPES 1
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform_defines.h>
+#if defined(PS2X_VK)
+#include <GL/glcorearb.h>
+#define VKGL_NO_MACROS
+#include "native_vkgl.h" // SOTC_VK=1: the session on the Vulkan renderer's device (XR_KHR_vulkan_enable2)
+#endif
 
 #include <dlfcn.h>
 #include <time.h>
@@ -607,6 +612,52 @@ namespace native_vr
             XrVersion minApiVersionSupported, maxApiVersionSupported;
         };
         typedef XrResult(XRAPI_PTR *PfnGlReq)(XrInstance, XrSystemId, ReqGl *);
+        // XR_KHR_vulkan_enable2, laid out as openxr_platform.h has them (the Vulkan handles as pointers)
+        struct BindingVk
+        {
+            XrStructureType type;
+            const void *next;
+            void *instance, *physicalDevice, *device;
+            uint32_t queueFamilyIndex, queueIndex;
+        };
+        struct ImageVk
+        {
+            XrStructureType type;
+            void *next;
+            uint64_t image;
+        };
+        struct VkInstanceCi
+        {
+            XrStructureType type;
+            const void *next;
+            XrSystemId systemId;
+            uint64_t createFlags;
+            void *pfnGetInstanceProcAddr;
+            const void *vulkanCreateInfo;
+            const void *vulkanAllocator;
+        };
+        struct VkDeviceCi
+        {
+            XrStructureType type;
+            const void *next;
+            XrSystemId systemId;
+            uint64_t createFlags;
+            void *pfnGetInstanceProcAddr;
+            void *vulkanPhysicalDevice;
+            const void *vulkanCreateInfo;
+            const void *vulkanAllocator;
+        };
+        struct VkDeviceGet
+        {
+            XrStructureType type;
+            const void *next;
+            XrSystemId systemId;
+            void *vulkanInstance;
+        };
+        typedef XrResult(XRAPI_PTR *PfnVkReq)(XrInstance, XrSystemId, ReqGl *);
+        typedef XrResult(XRAPI_PTR *PfnVkInstance)(XrInstance, const VkInstanceCi *, void **, int32_t *);
+        typedef XrResult(XRAPI_PTR *PfnVkDevice)(XrInstance, const VkDeviceCi *, void **, int32_t *);
+        typedef XrResult(XRAPI_PTR *PfnVkPhys)(XrInstance, const VkDeviceGet *, void **);
         typedef XrResult(XRAPI_PTR *PfnEnumRates)(XrSession, uint32_t, uint32_t *, float *);
         typedef XrResult(XRAPI_PTR *PfnGetRate)(XrSession, float *);
 
@@ -618,6 +669,10 @@ namespace native_vr
             SVR_XR_FUNCS(X)
 #undef X
             PfnGlReq glReq = nullptr;
+            PfnVkReq vkReq = nullptr;
+            PfnVkInstance vkInstance = nullptr;
+            PfnVkDevice vkDevice = nullptr;
+            PfnVkPhys vkPhys = nullptr;
             PfnEnumRates enumRates = nullptr;
             PfnGetRate getRate = nullptr;
         } a;
@@ -651,6 +706,7 @@ namespace native_vr
             std::atomic<int> state{XR_SESSION_STATE_UNKNOWN};
             std::atomic<bool> running{false}, quit{false}, exists{false};
             bool hasRefresh = false, hasFrameProfile = false;
+            bool vulkan = false; // SOTC_VK=1: XR_KHR_vulkan_enable2 on the Vulkan renderer's device
             Chain eyes[2];
             uint32_t w = 0, h = 0;
             int64_t format = 0;
@@ -727,6 +783,14 @@ namespace native_vr
         all &= XR_SUCCEEDED(a.gipa(x.instance, #name, reinterpret_cast<PFN_xrVoidFunction *>(&a.name))) && a.name != nullptr;
             SVR_XR_FUNCS(X)
 #undef X
+            if (x.vulkan)
+            {
+                a.gipa(x.instance, "xrGetVulkanGraphicsRequirements2KHR", reinterpret_cast<PFN_xrVoidFunction *>(&a.vkReq));
+                a.gipa(x.instance, "xrCreateVulkanInstanceKHR", reinterpret_cast<PFN_xrVoidFunction *>(&a.vkInstance));
+                a.gipa(x.instance, "xrCreateVulkanDeviceKHR", reinterpret_cast<PFN_xrVoidFunction *>(&a.vkDevice));
+                a.gipa(x.instance, "xrGetVulkanGraphicsDevice2KHR", reinterpret_cast<PFN_xrVoidFunction *>(&a.vkPhys));
+                return all && a.vkReq && a.vkInstance && a.vkDevice && a.vkPhys;
+            }
             a.gipa(x.instance, "xrGetOpenGLGraphicsRequirementsKHR", reinterpret_cast<PFN_xrVoidFunction *>(&a.glReq));
             if (x.hasRefresh)
             {
@@ -1260,12 +1324,22 @@ namespace native_vr
                     return true;
             return false;
         };
-        if (!offered("XR_KHR_opengl_enable"))
+#if defined(PS2X_VK)
+        // (SOTC_VR_NO_XR_VULKAN=1, a test: as if the runtime didn't offer it, to check the fall back to GL)
+        const bool hideVk = std::getenv("SOTC_VR_NO_XR_VULKAN") && std::atoi(std::getenv("SOTC_VR_NO_XR_VULKAN")) != 0;
+        x.vulkan = vkgl::mode() == vkgl::Mode::Present && !hideVk && offered("XR_KHR_vulkan_enable2");
+        if (vkgl::mode() == vkgl::Mode::Present && !x.vulkan)
+        {
+            std::fprintf(stderr, "[openxr] SOTC_VK=1 but %s: the eyes on GL\n", hideVk ? "SOTC_VR_NO_XR_VULKAN=1" : "the runtime has no XR_KHR_vulkan_enable2");
+            vkgl::disable();
+        }
+#endif
+        if (!x.vulkan && !offered("XR_KHR_opengl_enable"))
         {
             std::fprintf(stderr, "[openxr] the runtime has no XR_KHR_opengl_enable: the game runs flat\n");
             return false;
         }
-        std::vector<const char *> on{"XR_KHR_opengl_enable"};
+        std::vector<const char *> on{x.vulkan ? "XR_KHR_vulkan_enable2" : "XR_KHR_opengl_enable"};
         x.hasRefresh = offered("XR_FB_display_refresh_rate");
         if (x.hasRefresh)
             on.push_back("XR_FB_display_refresh_rate");
@@ -1295,6 +1369,53 @@ namespace native_vr
         si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         if (!ok(a.xrGetSystem(x.instance, &si, &x.system), "xrGetSystem"))
             return false;
+#if defined(PS2X_VK)
+        if (x.vulkan)
+        {
+            ReqGl vreq{static_cast<XrStructureType>(1000025002), nullptr, 0, 0};
+            if (!ok(a.vkReq(x.instance, x.system, &vreq), "xrGetVulkanGraphicsRequirements2KHR"))
+                return false;
+            std::fprintf(stderr, "[openxr] Vulkan %u.%u to %u.%u\n", static_cast<unsigned>(XR_VERSION_MAJOR(vreq.minApiVersionSupported)),
+                         static_cast<unsigned>(XR_VERSION_MINOR(vreq.minApiVersionSupported)), static_cast<unsigned>(XR_VERSION_MAJOR(vreq.maxApiVersionSupported)),
+                         static_cast<unsigned>(XR_VERSION_MINOR(vreq.maxApiVersionSupported)));
+            vkgl::XrVk hooks;
+            hooks.createInstance = [](const void *ci, void *gipa, void **instance) -> bool
+            {
+                VkInstanceCi c{static_cast<XrStructureType>(1000090000), nullptr, x.system, 0, gipa, ci, nullptr};
+                int32_t vr = 0;
+                const bool good = ok(a.vkInstance(x.instance, &c, instance, &vr), "xrCreateVulkanInstanceKHR") && vr == 0;
+                if (!good)
+                    std::fprintf(stderr, "[openxr] xrCreateVulkanInstanceKHR: VkResult %d\n", vr);
+                return good;
+            };
+            hooks.physicalDevice = [](void *instance, void **phys) -> bool
+            {
+                VkDeviceGet c{static_cast<XrStructureType>(1000090003), nullptr, x.system, instance};
+                return ok(a.vkPhys(x.instance, &c, phys), "xrGetVulkanGraphicsDevice2KHR");
+            };
+            hooks.createDevice = [](void *phys, const void *ci, void *gipa, void **device) -> bool
+            {
+                VkDeviceCi c{static_cast<XrStructureType>(1000090001), nullptr, x.system, 0, gipa, phys, ci, nullptr};
+                int32_t vr = 0;
+                const bool good = ok(a.vkDevice(x.instance, &c, device, &vr), "xrCreateVulkanDeviceKHR") && vr == 0;
+                if (!good)
+                    std::fprintf(stderr, "[openxr] xrCreateVulkanDeviceKHR: VkResult %d\n", vr);
+                return good;
+            };
+            BindingVk vb{static_cast<XrStructureType>(1000025000), nullptr, nullptr, nullptr, nullptr, 0, 0};
+            if (!vkgl::initForXr(hooks, &vb.instance, &vb.physicalDevice, &vb.device, &vb.queueFamilyIndex))
+                return false;
+            XrSessionCreateInfo vsci{XR_TYPE_SESSION_CREATE_INFO};
+            vsci.next = &vb;
+            vsci.systemId = x.system;
+            if (!ok(a.xrCreateSession(x.instance, &vsci, &x.session), "xrCreateSession"))
+                return false;
+            x.exists = true;
+            std::fprintf(stderr, "[openxr] session on the Vulkan renderer's device (XR_KHR_vulkan_enable2)\n");
+        }
+        else
+#endif
+        {
         ReqGl req{kReqGl, nullptr, 0, 0};
         if (!ok(a.glReq(x.instance, x.system, &req), "xrGetOpenGLGraphicsRequirementsKHR"))
             return false;
@@ -1311,6 +1432,7 @@ namespace native_vr
             return false;
         x.exists = true;
         std::fprintf(stderr, "[openxr] session on the native renderer's GL context\n");
+        }
         XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
         rs.poseInReferenceSpace.orientation.w = 1.0f;
         rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
@@ -1337,14 +1459,15 @@ namespace native_vr
         std::string list;
         for (int64_t f : formats)
             list += " 0x" + [&] { char b[16]; std::snprintf(b, sizeof b, "%llx", static_cast<long long>(f)); return std::string(b); }();
-        const int64_t srgb = 0x8C43, rgba8 = 0x8058;
+        const int64_t srgb = x.vulkan ? 43 : 0x8C43, rgba8 = x.vulkan ? 37 : 0x8058; // (VK_FORMAT_R8G8B8A8_SRGB / _UNORM)
         x.format = std::find(formats.begin(), formats.end(), srgb) != formats.end() ? srgb : std::find(formats.begin(), formats.end(), rgba8) != formats.end() ? rgba8 : (fc ? formats[0] : 0);
         std::fprintf(stderr, "[openxr] swapchain formats:%s; using 0x%llx (the pictures are gamma-encoded: copied raw, framebuffer sRGB off)\n", list.c_str(),
                      static_cast<long long>(x.format));
         for (int e = 0; e < 2; ++e)
         {
             XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-            sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+            sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+                            (x.vulkan ? XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT : 0); // (drawn through an RGBA8 view)
             sc.format = x.format;
             sc.sampleCount = 1;
             sc.width = x.w;
@@ -1356,6 +1479,17 @@ namespace native_vr
                 return false;
             uint32_t ic = 0;
             a.xrEnumerateSwapchainImages(x.eyes[e].chain, 0, &ic, nullptr);
+#if defined(PS2X_VK)
+            if (x.vulkan)
+            {
+                // each image a GL name of the Vulkan renderer's, so the eye loop draws into it as before
+                std::vector<ImageVk> vimgs(ic, ImageVk{static_cast<XrStructureType>(1000025001), nullptr, 0});
+                a.xrEnumerateSwapchainImages(x.eyes[e].chain, ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader *>(vimgs.data()));
+                for (const ImageVk &im : vimgs)
+                    x.eyes[e].images.push_back(vkgl::swapchainImage(im.image, x.w, x.h));
+                continue;
+            }
+#endif
             std::vector<ImageGl> imgs(ic, ImageGl{kImageGl, nullptr, 0});
             a.xrEnumerateSwapchainImages(x.eyes[e].chain, ic, &ic, reinterpret_cast<XrSwapchainImageBaseHeader *>(imgs.data()));
             for (const ImageGl &im : imgs)
@@ -1594,6 +1728,10 @@ namespace native_vr
         if (!ok(a.xrWaitSwapchainImage(c.chain, &wi), "xrWaitSwapchainImage"))
             return 0;
         c.acquired = true;
+#if defined(PS2X_VK)
+        if (x.vulkan && c.index < c.images.size())
+            vkgl::swapchainUse(c.images[c.index], true);
+#endif
         return c.index < c.images.size() ? c.images[c.index] : 0;
     }
 
@@ -1602,6 +1740,10 @@ namespace native_vr
         Chain &c = x.eyes[eye];
         if (!c.acquired)
             return;
+#if defined(PS2X_VK)
+        if (x.vulkan && c.index < c.images.size())
+            vkgl::swapchainUse(c.images[c.index], false);
+#endif
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         a.xrReleaseSwapchainImage(c.chain, &ri);
         c.acquired = false;

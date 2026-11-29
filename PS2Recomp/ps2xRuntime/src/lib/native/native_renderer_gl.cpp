@@ -38,6 +38,9 @@
 #include <GL/glcorearb.h>
 #include <malloc.h>
 #define PS2X_NATIVE_LINUX 1
+#if defined(PS2X_VK)
+#include "native_vkgl.h" // SOTC_VK: every GL call below also shadowed for the Vulkan replay
+#endif
 #else
 #include <mutex>
 #include <malloc.h>
@@ -1590,6 +1593,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 texStorage3D = reinterpret_cast<TexStorage3D>(get(reinterpret_cast<const unsigned char *>("glTexStorage3D")));
                 textureView = reinterpret_cast<TextureView>(get(reinterpret_cast<const unsigned char *>("glTextureView")));
                 fbMultiview = reinterpret_cast<FramebufferTextureMultiview>(get(reinterpret_cast<const unsigned char *>("glFramebufferTextureMultiviewOVR")));
+#if defined(PS2X_VK)
+                texStorage3D = reinterpret_cast<TexStorage3D>(vkgl::proc("glTexStorage3D", reinterpret_cast<void *>(texStorage3D)));
+                textureView = reinterpret_cast<TextureView>(vkgl::proc("glTextureView", reinterpret_cast<void *>(textureView)));
+                fbMultiview = reinterpret_cast<FramebufferTextureMultiview>(vkgl::proc("glFramebufferTextureMultiviewOVR", reinterpret_cast<void *>(fbMultiview)));
+#endif
             }
             std::fprintf(stderr, "[vr-mv] GL_OVR_multiview %d, GL_OVR_multiview2 %d, GL_ARB_texture_view %d, entry points %d %d %d (GL %s)\n", mv, mv2, view,
                          texStorage3D != nullptr, textureView != nullptr, fbMultiview != nullptr, reinterpret_cast<const char *>(glGetString(GL_VERSION)));
@@ -1676,7 +1684,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                     gl = dlopen("libGL.so.1", RTLD_NOW);
                 return gl ? reinterpret_cast<GetProc>(dlsym(gl, "glXGetProcAddressARB")) : nullptr;
             }();
+#if defined(PS2X_VK)
+            return vkgl::proc(name, get ? reinterpret_cast<void *>(get(reinterpret_cast<const unsigned char *>(name))) : nullptr);
+#else
             return get ? reinterpret_cast<void *>(get(reinterpret_cast<const unsigned char *>(name))) : nullptr;
+#endif
         }
         bool complete(const char *what, uint32_t w, uint32_t h)
         {
@@ -4364,6 +4376,9 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             }
             const GLuint at = vrRecRegion * kRecCap + vrRecN++;
             std::memcpy(vrRecMap + static_cast<size_t>(at) * 96u, mains[mainSlot].rec, sizeof(float) * 96u);
+#if defined(PS2X_VK)
+            vkgl::bufferWrite(vrRecBuf, static_cast<size_t>(at) * 96u * sizeof(float), mains[mainSlot].rec, sizeof(float) * 96u);
+#endif
             ++vrRecDraws;
             return at;
         }
@@ -4583,7 +4598,14 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 bloom.enabled = glow.enabled = dof.enabled = false;
                 savedBlurs.swap(blurs);
             }
+#if defined(PS2X_VK)
+            static uint64_t vkOthers = 0;
+            vkgl::frameBegin(++vkOthers, mode == kVrHud ? "hud" : mode == kVrCinema ? "cinema" : "eye");
+#endif
             render(w, h);
+#if defined(PS2X_VK)
+            vkgl::frameEnd();
+#endif
             const GLuint picture = colorPlain.texture;
             if (mode == kVrHud)
             {
@@ -4885,6 +4907,10 @@ void main()
         // A multiview pass: the multiview programs in, the eye pictures on units 1-3 as arrays, bindTarget on mvFbo.
         void vrMvBegin()
         {
+#if defined(PS2X_VK)
+            if (vr.stereo && !vrmv::fx)
+                vkgl::passBegin("world");
+#endif
             vrmv::mvPass = true;
             mains = mainsStore[1];
             if (vrRecReady && vr.stereo)
@@ -4928,6 +4954,9 @@ void main()
             }
             if (!vrmv::mvPass)
                 return;
+#if defined(PS2X_VK)
+            vkgl::passEnd();
+#endif
             vrmv::mvPass = false;
             mains = mainsStore[0];
             if (vrBatchOn)
@@ -5128,6 +5157,10 @@ void main()
             }
             if (vrRecReady)
                 vrRecFrameStart();
+#if defined(PS2X_VK)
+            static uint64_t vkFrames = 0;
+            vkgl::frameBegin(++vkFrames);
+#endif
             if (vrRecDraws >= 200000u)
             {
                 std::fprintf(stderr, "[vr-rec] %llu draws from the draw data, %llu per-draw values written there instead of sent as uniforms (%.1f a draw), %llu overflows\n",
@@ -5149,6 +5182,9 @@ void main()
                 vrmv::fx = true;
             }
             render(w, h);
+#if defined(PS2X_VK)
+            vkgl::frameEnd();
+#endif
             if (vrRecReady)
                 vrRecFrameEnd();
             if (vrmv::fx)
@@ -6209,6 +6245,9 @@ void main()
         }
 #endif
         t.swizzled = swizzledDone;
+#if defined(PS2X_VK)
+        vkgl::textureLevels(t.name, levels);
+#endif
         if (!swizzledDone)
             for (uint32_t level = 0, w = width, h = height; level < levels; ++level)
             {
@@ -7500,6 +7539,58 @@ void main()
         std::function<void()> pendingResolve;
 #if defined(PS2X_VR)
         // VR round 3 (vrBatch): inside the world passes, any GL state change first issues the draws batched so far.
+#if defined(PS2X_VK)
+#undef glActiveTexture
+#define glActiveTexture(...) (vrBatchFlush(), vkgl::ActiveTexture(__VA_ARGS__))
+#undef glBindBuffer
+#define glBindBuffer(...) (vrBatchFlush(), vkgl::BindBuffer(__VA_ARGS__))
+#undef glBlendEquation
+#define glBlendEquation(...) (vrBatchFlush(), vkgl::BlendEquation(__VA_ARGS__))
+#undef glBlendFunc
+#define glBlendFunc(...) (vrBatchFlush(), vkgl::BlendFunc(__VA_ARGS__))
+#undef glClear
+#define glClear(...) (vrBatchFlush(), vkgl::Clear(__VA_ARGS__))
+#undef glClearColor
+#define glClearColor(...) (vrBatchFlush(), vkgl::ClearColor(__VA_ARGS__))
+#undef glClearDepth
+#define glClearDepth(...) (vrBatchFlush(), vkgl::ClearDepth(__VA_ARGS__))
+#undef glClearStencil
+#define glClearStencil(...) (vrBatchFlush(), vkgl::ClearStencil(__VA_ARGS__))
+#undef glColorMask
+#define glColorMask(...) (vrBatchFlush(), vkgl::ColorMask(__VA_ARGS__))
+#undef glDepthFunc
+#define glDepthFunc(...) (vrBatchFlush(), vkgl::DepthFunc(__VA_ARGS__))
+#undef glDepthMask
+#define glDepthMask(...) (vrBatchFlush(), vkgl::DepthMask(__VA_ARGS__))
+#undef glDisable
+#define glDisable(...) (vrBatchFlush(), vkgl::Disable(__VA_ARGS__))
+#undef glDisableVertexAttribArray
+#define glDisableVertexAttribArray(...) (vrBatchFlush(), vkgl::DisableVertexAttribArray(__VA_ARGS__))
+#undef glEnable
+#define glEnable(...) (vrBatchFlush(), vkgl::Enable(__VA_ARGS__))
+#undef glEnableVertexAttribArray
+#define glEnableVertexAttribArray(...) (vrBatchFlush(), vkgl::EnableVertexAttribArray(__VA_ARGS__))
+#undef glStencilFunc
+#define glStencilFunc(...) (vrBatchFlush(), vkgl::StencilFunc(__VA_ARGS__))
+#undef glStencilFuncSeparate
+#define glStencilFuncSeparate(...) (vrBatchFlush(), vkgl::StencilFuncSeparate(__VA_ARGS__))
+#undef glStencilMask
+#define glStencilMask(...) (vrBatchFlush(), vkgl::StencilMask(__VA_ARGS__))
+#undef glStencilOp
+#define glStencilOp(...) (vrBatchFlush(), vkgl::StencilOp(__VA_ARGS__))
+#undef glStencilOpSeparate
+#define glStencilOpSeparate(...) (vrBatchFlush(), vkgl::StencilOpSeparate(__VA_ARGS__))
+#undef glTexParameteri
+#define glTexParameteri(...) (vrBatchFlush(), vkgl::TexParameteri(__VA_ARGS__))
+#undef glUniform4fv
+#define glUniform4fv(...) (vrBatchFlush(), vkgl::Uniform4fv(__VA_ARGS__))
+#undef glVertexAttribPointer
+#define glVertexAttribPointer(...) (vrBatchFlush(), vkgl::VertexAttribPointer(__VA_ARGS__))
+#undef glReadPixels
+#define glReadPixels(...) (vrBatchFlush(), vkgl::ReadPixels(__VA_ARGS__))
+#undef glTexImage2D
+#define glTexImage2D(...) (vrBatchFlush(), vkgl::TexImage2D(__VA_ARGS__))
+#else
 #define glActiveTexture(...) (vrBatchFlush(), ::glActiveTexture(__VA_ARGS__))
 #define glBindBuffer(...) (vrBatchFlush(), ::glBindBuffer(__VA_ARGS__))
 #define glBlendEquation(...) (vrBatchFlush(), ::glBlendEquation(__VA_ARGS__))
@@ -7525,6 +7616,7 @@ void main()
 #define glVertexAttribPointer(...) (vrBatchFlush(), ::glVertexAttribPointer(__VA_ARGS__))
 #define glReadPixels(...) (vrBatchFlush(), ::glReadPixels(__VA_ARGS__))
 #define glTexImage2D(...) (vrBatchFlush(), ::glTexImage2D(__VA_ARGS__))
+#endif
 #endif
         auto pass = [&](Target &target, bool backgroundOnly, uint32_t fromOrder = 0, uint32_t toOrder = ~0u, bool load = false, bool mirror = false,
                         bool apart = false)
@@ -8597,6 +8689,33 @@ void main()
 #undef glVertexAttribPointer
 #undef glReadPixels
 #undef glTexImage2D
+#if defined(PS2X_VK)
+#define glActiveTexture vkgl::ActiveTexture
+#define glBindBuffer vkgl::BindBuffer
+#define glBlendEquation vkgl::BlendEquation
+#define glBlendFunc vkgl::BlendFunc
+#define glClear vkgl::Clear
+#define glClearColor vkgl::ClearColor
+#define glClearDepth vkgl::ClearDepth
+#define glClearStencil vkgl::ClearStencil
+#define glColorMask vkgl::ColorMask
+#define glDepthFunc vkgl::DepthFunc
+#define glDepthMask vkgl::DepthMask
+#define glDisable vkgl::Disable
+#define glDisableVertexAttribArray vkgl::DisableVertexAttribArray
+#define glEnable vkgl::Enable
+#define glEnableVertexAttribArray vkgl::EnableVertexAttribArray
+#define glStencilFunc vkgl::StencilFunc
+#define glStencilFuncSeparate vkgl::StencilFuncSeparate
+#define glStencilMask vkgl::StencilMask
+#define glStencilOp vkgl::StencilOp
+#define glStencilOpSeparate vkgl::StencilOpSeparate
+#define glTexParameteri vkgl::TexParameteri
+#define glUniform4fv vkgl::Uniform4fv
+#define glVertexAttribPointer vkgl::VertexAttribPointer
+#define glTexImage2D vkgl::TexImage2D
+#define glReadPixels vkgl::ReadPixels
+#endif
 #endif
 
         // Round 88 (Tuning glMirror88, a console A/B candidate): the mirror
@@ -11414,10 +11533,21 @@ void main()
 #endif
             if (makeCurrent)
                 makeCurrent();
+#if defined(PS2X_VK)
+            // SOTC_VK=1: the session first (its Vulkan device comes from the runtime), then the renderer's objects go there.
+            if (native_vr::enabled() && vkgl::mode() == vkgl::Mode::Present)
+            {
+                m_vr = native_vr::start(m_eyeW, m_eyeH);
+                std::fprintf(stderr, "[vr] %s\n", !m_vr ? "no OpenXR session: the game runs flat" : vkgl::present() ? "eye loop on the render thread, drawing on Vulkan" : "eye loop on the render thread, drawing on GL");
+            }
+            const bool vkStarted = m_vr;
+#else
+            const bool vkStarted = false;
+#endif
             const bool ok = !initThere || r->init();
 #if defined(PS2X_VR)
             // The VR title: the OpenXR session on this context (the eye loop below draws the eyes). No runtime: flat.
-            if (ok && native_vr::enabled())
+            if (ok && native_vr::enabled() && !vkStarted)
             {
                 m_vr = native_vr::start(m_eyeW, m_eyeH);
                 std::fprintf(stderr, "[vr] %s\n", m_vr ? "eye loop on the render thread" : "no OpenXR session: the game runs flat");

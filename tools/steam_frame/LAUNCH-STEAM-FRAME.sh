@@ -26,7 +26,11 @@ case "$(basename "$here")" in
     : "${SOTC_VR:=1}"
     # 1024 x 1024 eyes: 1440 cost 10 to 12 ms of GPU an eye pair in the ride (docs/VR_ARCHITECTURE.md, Measured)
     : "${SOTC_VR_EYE_SIZE:=1024}"
+    # the eyes drawn and presented on Vulkan (SOTC_VK=0: the GL renderer as before)
+    : "${SOTC_VK:=1}"
+    [ "$SOTC_VK" = 0 ] && unset SOTC_VK
     export SOTC_VR SOTC_VR_EYE_SIZE
+    [ -n "${SOTC_VK:-}" ] && export SOTC_VK
     [ -f "$disc/SCUS_974.72" ] || disc="$XDG_DATA_HOME/$(basename "$here" VR)/disc"
     ;;
 esac
