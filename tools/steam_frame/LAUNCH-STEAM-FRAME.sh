@@ -24,8 +24,9 @@ disc="$state/disc"
 case "$(basename "$here")" in
 *VR)
     : "${SOTC_VR:=1}"
-    # 1024 x 1024 eyes: 1440 cost 10 to 12 ms of GPU an eye pair in the ride (docs/VR_ARCHITECTURE.md, Measured)
-    : "${SOTC_VR_EYE_SIZE:=1024}"
+    # 1440 x 1440 eyes: the ride holds 68.4 or more with the passes in sysmem and the far landscape's runs merged
+    # (docs/VR_ARCHITECTURE.md, round 6)
+    : "${SOTC_VR_EYE_SIZE:=1440}"
     # the eyes drawn and presented on Vulkan (SOTC_VK=0: the GL renderer as before)
     : "${SOTC_VK:=1}"
     [ "$SOTC_VK" = 0 ] && unset SOTC_VK

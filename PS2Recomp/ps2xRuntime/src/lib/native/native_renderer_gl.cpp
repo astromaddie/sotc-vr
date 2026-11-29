@@ -2333,6 +2333,14 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // against ~88 once copied (calibrated Vita3K, 240 MHz).
         static constexpr uint32_t kRunFrames = 1;
         static constexpr uint64_t kRunBudget0 = 0x30000; // ~7 MB (round 118: runBudget, SOTC_RUNBUDGET118_KB)
+#if defined(PS2X_VR)
+        // The VR title (round 6): the field's far landscape needs more room than ~7 MB, or its runs are copied and let go
+        // again every frame and mostly drawn one by one (2 000 to 3 000 draws in the ride instead of ~800).
+        static constexpr uint64_t kRunBudgetVr = 0x1C0000; // ~64 MB
+        static uint64_t runBudgetDefault() { return native_vr::enabled() ? kRunBudgetVr : kRunBudget0; }
+#else
+        static uint64_t runBudgetDefault() { return kRunBudget0; }
+#endif
         IdMap<RunCopy> runs;
         uint64_t runVertices = 0;
         uint64_t runScanFrame = 0; // round 36: the frame of the last scan for room that found none
@@ -2827,6 +2835,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         void poolCopy(uint8_t *dst, const uint8_t *src, size_t bytes);
         void poolCopyRaw(uint8_t *dst, const uint8_t *src, size_t bytes);
         uint64_t frameCopyBytes = 0; // round 112: run copies made this frame (SOTC_RUNCOPY112_KB)
+        uint64_t frameCopyFrame = ~0ull; // the VR title: the frame frameCopyBytes counts
         // The frame's [hitch112] line (render thread, after its draws).
         void hitch112Frame(uint64_t uploadUs, uint64_t drawUs)
         {
@@ -6824,6 +6833,21 @@ void main()
             k = end;
         }
         mergeStats();
+#if defined(PS2X_VR)
+        // The VR title: the run copies' room every 600 frames ([gl:runs])
+        if (native_vr::enabled() && arenaFrame % 600u == 0u)
+        {
+            uint32_t live = 0;
+            runs.forEach([&](uint64_t, const RunCopy &r) { live += r.pool >= 0 ? 1u : 0u; });
+            uint32_t merged = 0, leaders = 0;
+            for (const Planned &q : plan)
+                merged += q.run > 1 ? q.run : 0u, leaders += q.run ? 1u : 0u;
+            std::fprintf(stderr, "[gl:runs] frame %llu: %zu draws planned as %u (%u in merged runs); run copies %u of %u known, %.1f of %.1f MB, %u pools\n",
+                         static_cast<unsigned long long>(arenaFrame), plan.size(), leaders, merged, live, static_cast<unsigned>(runs.size()),
+                         runVertices * sizeof(native_renderer::Vertex) / 1048576.0, runBudget * sizeof(native_renderer::Vertex) / 1048576.0,
+                         static_cast<unsigned>(pools.size()));
+        }
+#endif
     }
 
     // Round 74 (SOTC_GL_MERGE_STATS=1, analysis): why two draws next to each
@@ -7109,6 +7133,16 @@ void main()
         // the copying instead of stalling one frame.
         static const uint64_t frameLimit = static_cast<uint64_t>(std::getenv("SOTC_RUNCOPY112_KB") ? std::max(0, std::atoi(std::getenv("SOTC_RUNCOPY112_KB"))) : 1024) * 1024u;
         const uint64_t bytes = static_cast<uint64_t>(total) * sizeof(native_renderer::Vertex);
+#if defined(PS2X_VR)
+        // The VR title (round 6): its eye loop renders the game's frames itself, so hitch112Frame (which starts each
+        // frame's count) never runs; without this the first 1 MB of copies was the last, and from then on every new run
+        // was drawn one by one (the field's far landscape: 2 000 to 3 000 draws in the ride instead of ~800).
+        if (native_vr::enabled() && frameCopyFrame != arenaFrame)
+        {
+            frameCopyFrame = arenaFrame;
+            frameCopyBytes = 0;
+        }
+#endif
         if (frameLimit && frameCopyBytes && frameCopyBytes + bytes > frameLimit)
         {
             ++h112.deferred;
@@ -7119,7 +7153,7 @@ void main()
         // 0x30000 vertices, ~6.75 MB of GPU memory).
         static const uint64_t envBudget = std::getenv("SOTC_RUNBUDGET118_KB")
                                               ? static_cast<uint64_t>(std::max(256, std::atoi(std::getenv("SOTC_RUNBUDGET118_KB")))) * 1024u / sizeof(native_renderer::Vertex)
-                                              : kRunBudget0;
+                                              : runBudgetDefault();
         runBudget = envBudget;
         const uint64_t kRunBudget = runBudget;
         if (runVertices + total > kRunBudget)
