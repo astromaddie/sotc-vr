@@ -24,13 +24,14 @@ disc="$state/disc"
 case "$(basename "$here")" in
 *VR)
     : "${SOTC_VR:=1}"
-    # 1440 x 1440 eyes: the ride holds 68.4 or more with the passes in sysmem and the far landscape's runs merged
-    # (docs/VR_ARCHITECTURE.md, round 6)
-    : "${SOTC_VR_EYE_SIZE:=1440}"
+    # 1600 x 1600 eyes with the sky and far scenery from a 1024 x 1024 background (instead of its 256 x 256 copy):
+    # sharper near and far, and the ride holds (docs/VR_ARCHITECTURE.md, round 7). SOTC_VR_SKY=0: the 256 x 256 sky.
+    : "${SOTC_VR_EYE_SIZE:=1600}"
+    : "${SOTC_VR_SKY:=1024}"
     # the eyes drawn and presented on Vulkan (SOTC_VK=0: the GL renderer as before)
     : "${SOTC_VK:=1}"
     [ "$SOTC_VK" = 0 ] && unset SOTC_VK
-    export SOTC_VR SOTC_VR_EYE_SIZE
+    export SOTC_VR SOTC_VR_EYE_SIZE SOTC_VR_SKY
     [ -n "${SOTC_VK:-}" ] && export SOTC_VK
     # Turnip draws every pass straight into memory (sysmem), never binned: its autotune bins the draw-heavy two-layer
     # world passes, which costs them 1.6 to 2 times as much (docs/VR_ARCHITECTURE.md, round 6). SOTC_VK_SYSMEM=0: its choice.

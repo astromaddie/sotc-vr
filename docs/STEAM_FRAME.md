@@ -328,3 +328,17 @@ Two things paid for it, neither the merged tiled pass I set out to build:
 
 The numbers, the passes and the pictures are in docs/VR_ARCHITECTURE.md (round 6). The final package is
 `~/build/sotc-frame/package-tile1-final`, celosia md5 282353b76ce508e2dd0fee1cd8e752ac, built clean from 7cc7a18.
+
+## VR round 7: a sharper sky (2026-11-30)
+
+The eye is 1600 x 1600 now, with the sky from a 1024 x 1024 background (below). The changes that keep the picture freed a few tenths of a millisecond (the sky image's colour
+clear dropped, the soft shadow's darkening limited to the shadow volumes' square on the screen, an empty HUD not
+drawn), and 1600 still dipped to 66.8 and 67.7 in the ride. Half-size fog and the density map on the background pass
+were built and measured no better, so they're off.
+
+The sky and far scenery reached the eyes as a 256 x 256 copy stretched to the eye. `SOTC_VR_SKY` (off) reads the
+background pass's own picture instead: `eye` at no cost, or `1024`, which draws the background at 1024 x 1024 and is
+0.7 to 1.1 ms cheaper than today. With `SOTC_VR_SKY=1024` and `SOTC_VR_EYE_SIZE=1600` the ride held in both runs, and
+those are the launcher's defaults now (`SOTC_VR_SKY=0` and `SOTC_VR_EYE_SIZE=1440` in diag.env for the old look).
+The final package is `~/build/sotc-frame/package-sharp1-final`, celosia md5 71cf1185ac86277d75afaad357f05ece,
+built clean from dff2459. Pictures and numbers: docs/VR_ARCHITECTURE.md (round 7).

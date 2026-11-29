@@ -1930,6 +1930,44 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         static Region bloomA() { return Region{128, 0, 64, 64}; }
         GLuint bgSource = 0; // round 94 (glBgCopy94): the 256 x 256 background the passes read (backgroundLow / backgroundLow94, or backgroundSmall)
         Target backgroundLow94; // round 94 (glBgCopy94): backgroundLow's partner, drawn in turn (the background pass reads the other: last frame's)
+#if defined(PS2X_VR)
+        Target fogHalf; // the VR title: the zFog's alpha at half size (SOTC_VR_FOG_HALF), made at its first use
+        bool vrFogModes = false; // the full-screen program has the half-size fog's modes (27, 28)
+        // The sharper sky (the VR title, SOTC_VR_SKY, off by default): the eyes' sky and far scenery (the sky image laid
+        // under the picture, the fog's colour, the fogged draws' background) from the background pass's own picture
+        // instead of bgEnd's 256 x 256 reduction of it, which stays for everything else. "eye": the pass drawn at the eye
+        // size as now; N (512, 1024, ...): drawn at N x N (backgroundSky) when that's under the eye size.
+        Target backgroundSky;
+        const Target *vrSkyTarget = nullptr; // this render()'s sharp background (its texture the eye in use's layer), or none
+        // SOTC_VR_AB_EYE=1 (a test, with SOTC_VR_SAME_EYES=1 so both eyes show the left eye's view): the half-size fog,
+        // the sharper sky, the shadow's square and the skipped colour clear in eye 0 only, eye 1 as before, so the two
+        // eyes' dumps are an A/B of the same frame. (The fogged draws inside the multiview passes read the same
+        // background in both.)
+        static bool vrAbEye()
+        {
+            static const bool on = std::getenv("SOTC_VR_AB_EYE") && std::atoi(std::getenv("SOTC_VR_AB_EYE")) != 0;
+            return on;
+        }
+        GLuint vrSkySource(GLuint fallback) const
+        {
+            if (vrAbEye() && vr.stereo && vrCur == 1 && !vrmv::mvPass)
+                return fallback;
+            return vrSkyTarget && vrSkyTarget->texture ? vrSkyTarget->texture : fallback;
+        }
+        static uint32_t vrSkySize()
+        {
+            static const uint32_t size = []
+            {
+                const char *v = std::getenv("SOTC_VR_SKY");
+                if (!v || !*v || std::strcmp(v, "0") == 0)
+                    return 0u;
+                if (std::strcmp(v, "eye") == 0)
+                    return ~0u;
+                return static_cast<uint32_t>(std::max(0, std::atoi(v)));
+            }();
+            return size;
+        }
+#endif
         bool bgFlip94 = false;
         struct
         {
@@ -3220,6 +3258,55 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                          "        oColor = vec4(g18, 1.0);\n");
                     std::fprintf(stderr, "[vr] full-size blends that change nothing skip the pixel: %d of 3 found\n", done);
                 }
+                // 29: the soft shadow's darkening (mode 9) with the mask read at the pixel's own place (uSize.xy one
+                // over the picture's size), for a triangle over part of the picture (SOTC_VR_SHADOW_BOX).
+                // The half-size fog (SOTC_VR_FOG_HALF): 27 the zFog's alpha at half size, the mean of the alphas of its
+                // 2 x 2 depth texels (each the slice found directly, as the fast fog's); 28 the fog over the picture at
+                // full size, the background (uSrc) by the half-size alpha (uSrc2, bilinear), a pixel at alpha 0 skipped.
+                const std::string fogModes =
+                    "    else if (uMode == 27)\n"
+                    "    {\n"
+                    "        ivec2 sz = textureSize(uDepth, 0), b = ivec2(vUV * vec2(sz)) & ~1;\n"
+                    "        int steps = int(uA.z);\n"
+                    "        float sum = 0.0;\n"
+                    "        for (int k = 0; k < 4; ++k)\n"
+                    "        {\n"
+                    "            float d = texelFetch(uDepth, min(b + ivec2(k & 1, k >> 1), sz - 1), 0).r;\n"
+                    "            float w = d >= 1.0 ? 1e30 : 0.1 / (1.0 - d);\n"
+                    "            float a = 0.0;\n"
+                    "            if (uA.y > 0.0 && steps > 0)\n"
+                    "            {\n"
+                    "                float c = clamp(floor((min(w, 1e20) - uA.x) * float(steps) / uA.y), -1.0, float(steps));\n"
+                    "                int lo = max(int(c) - 1, 0), hi = min(int(c) + 1, steps);\n"
+                    "                for (int i = lo; i <= hi; ++i)\n"
+                    "                    if (w >= uA.x + uA.y * float(i) / float(steps))\n"
+                    "                        a = float((i * 128) / steps) / 128.0;\n"
+                    "            }\n"
+                    "            else\n"
+                    "                for (int i = 0; i <= steps; ++i)\n"
+                    "                    if (w >= uA.x + uA.y * float(i) / float(steps))\n"
+                    "                        a = float((i * 128) / steps) / 128.0;\n"
+                    "            sum += a;\n"
+                    "        }\n"
+                    "        oColor = vec4(sum * 0.25, 0.0, 0.0, 1.0);\n"
+                    "    }\n"
+                    "    else if (uMode == 29)\n"
+                    "    {\n"
+                    "        float m29 = clamp(texture(uSrc, gl_FragCoord.xy * uSize.xy).r * uA.x, 0.0, 1.0);\n"
+                    "        if (m29 == 0.0)\n"
+                    "            discard;\n"
+                    "        oColor = vec4(0.0, 0.0, 0.0, m29);\n"
+                    "    }\n"
+                    "    else if (uMode == 28)\n"
+                    "    {\n"
+                    "        float a = texture(uSrc2, vUV).r;\n"
+                    "        if (a == 0.0)\n"
+                    "            discard;\n"
+                    "        oColor = vec4(texture(uSrc, vUV).rgb, a);\n"
+                    "    }\n";
+                const size_t at12 = qf.find("    else if (uMode == 12)");
+                if (native_vr::enabled() && at12 != std::string::npos)
+                    qf.insert(at12, fogModes), vrFogModes = true;
                 quadProgram = program(kQuadVertex, qf.c_str(), {"aPos"});
             }
 #else
@@ -4519,6 +4606,131 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 x0 = std::min(x0, v[i].x), x1 = std::max(x1, v[i].x), y0 = std::min(y0, v[i].y), y1 = std::max(y1, v[i].y);
             return x0 <= -0.98f && x1 >= 0.98f && y0 <= -0.98f && y1 >= 0.98f;
         }
+        // Whether the HUD pass of the frame held would draw anything: its draws are vrSkip's in kVrHud (the flat 2D but
+        // the veils). With none its two pictures come out black and white, so the HUD is clear and needn't be drawn.
+        bool vrHudHasDraws()
+        {
+            for (const Draw &d : draws)
+            {
+                if (d.state.previousFrame || !d.state.screen || d.state.screenDepthTest || d.state.screenCopy)
+                    continue;
+                Planned p;
+                Mesh *m = meshes.find(d.mesh);
+                if (!m || !m->count)
+                    continue;
+                p.mesh = m;
+                if (!vrVeil(p))
+                    return true;
+            }
+            return false;
+        }
+        // SOTC_VR_SHADOW_BOX (on unless 0): where the soft shadow can darken the eye in use's picture. Its mask is the
+        // picture's stencil reduced and blurred, and only the shadow volumes leave the stencil other than 0, so the
+        // darkening reaches no further than the volumes' outline on the screen plus the blur's spread. The square (the
+        // full-screen triangle's scale and offset, NDC) over the volumes' vertices as the eye sees them and that margin
+        // (`margin` pixels): false when it wouldn't save anything or can't be known (a vertex at or behind the eye, a
+        // skinned or indexed volume), and the darkening covers the picture as before.
+        uint64_t vrBoxed = 0, vrBoxFull = 0, vrBoxNear = 0, vrBoxSkinned = 0, vrBoxOther = 0, vrBoxStatic = 0;
+        double vrBoxShare = 0.0;
+        bool vrShadowBox(float margin, float q[4])
+        {
+            if (!vr.on || vr.mode != kVrEye || !width || !height)
+                return false;
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, M[16];
+            bool any = false;
+            auto take = [&](const float *v)
+            {
+                const float cx = M[0] * v[0] + M[4] * v[1] + M[8] * v[2] + M[12], cy = M[1] * v[0] + M[5] * v[1] + M[9] * v[2] + M[13];
+                const float cw = M[3] * v[0] + M[7] * v[1] + M[11] * v[2] + M[15];
+                if (!(cw > 0.2f))
+                    return false;
+                x0 = std::min(x0, cx / cw), x1 = std::max(x1, cx / cw), y0 = std::min(y0, cy / cw), y1 = std::max(y1, cy / cw);
+                return true;
+            };
+            for (const Draw &d : draws)
+            {
+                if (!d.state.shadowVolume)
+                    continue;
+                const Mesh *m = meshes.find(d.mesh);
+                if (!m || !m->count)
+                    continue;
+                if (m->skinned)
+                {
+                    ++vrBoxSkinned;
+                    return false;
+                }
+                native_vr::eyeClip(vr.G, vr.in, d.clip, M);
+                if (!m->dynamic)
+                {
+                    if (!m->box)
+                    {
+                        ++vrBoxStatic;
+                        return false;
+                    }
+                    for (int c = 0; c < 8; ++c)
+                    {
+                        const float v[3] = {(c & 1) ? m->hi[0] : m->lo[0], (c & 2) ? m->hi[1] : m->lo[1], (c & 4) ? m->hi[2] : m->lo[2]};
+                        if (!take(v))
+                        {
+                            ++vrBoxNear;
+                            return false;
+                        }
+                    }
+                }
+                else
+                {
+                    // (indexed: the frame's indices, into the arena as a whole)
+                    if (m->indexed ? static_cast<size_t>(m->firstIndex) + m->count > indexArena.size() : static_cast<size_t>(m->first) + m->count > arena.size())
+                    {
+                        ++vrBoxOther;
+                        return false;
+                    }
+                    for (uint32_t i = 0; i < m->count; ++i)
+                    {
+                        const size_t at = m->indexed ? indexArena.data()[m->firstIndex + i] : static_cast<size_t>(m->first) + i;
+                        if (at >= arena.size())
+                        {
+                            ++vrBoxOther;
+                            return false;
+                        }
+                        const native_renderer::Vertex &vx = arena.data()[at];
+                        const float p[3] = {vx.x, vx.y, vx.z};
+                        if (!take(p))
+                        {
+                            ++vrBoxNear;
+                            return false;
+                        }
+                    }
+                }
+                any = true;
+            }
+            if (!any)
+            {
+                // no volumes: nothing to darken (the mask is all 0); a square of no size off the picture
+                q[0] = 1e-4f, q[1] = 0.0f, q[2] = -4.0f, q[3] = -4.0f;
+                ++vrBoxed;
+                return true;
+            }
+            const float mx = 2.0f * margin / static_cast<float>(width), my = 2.0f * margin / static_cast<float>(height);
+            x0 = std::max(x0 - mx, -1.0f), x1 = std::min(x1 + mx, 1.0f), y0 = std::max(y0 - my, -1.0f), y1 = std::min(y1 + my, 1.0f);
+            if (x0 >= x1 || y0 >= y1)
+            {
+                q[0] = 1e-4f, q[1] = 0.0f, q[2] = -4.0f, q[3] = -4.0f;
+                ++vrBoxed;
+                return true;
+            }
+            // the two triangles over -1..1 (quad's corners) scaled by k and moved by o cover [o - k, o + k]
+            const float k = 0.5f * std::max(x1 - x0, y1 - y0);
+            if (k >= 0.95f)
+            {
+                ++vrBoxFull;
+                return false;
+            }
+            q[0] = k, q[1] = 0.0f, q[2] = x0 + k, q[3] = y0 + k; // (the square of side 2k from the box's lower left corner)
+            ++vrBoxed;
+            vrBoxShare += std::min(1.0, static_cast<double>(k * k));
+            return true;
+        }
         // The edge cut (VR round 3, the user's call): in the stereo eye passes, a kept, unskinned mesh wholly outside the
         // game camera's own view (the part head culling adds) that is small (bounding radius under `small` m) and
         // farther than `dist` m isn't drawn. Inside the game's own view nothing changes. SOTC_VR_EDGE_SMALL /
@@ -4615,7 +4827,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             Target colorPlain, color, background, backgroundSmall, reflection, refraction, refractionHalf, snapshot, shadowMask;
             Target backgroundLow, reflectionLow, previous, prefix[3], hazeSmall, shownFrame[2], colorAlt, colorAltPlain, glowPrefix;
             Target blurOut, blurOutPlain, glowLayer, glowSmall[4], glowLayerAlt, bloomTex[3], gsBloom[7], fxAtlas[2], bloomAtlas;
-            Target backgroundLow94, bloomShow;
+            Target backgroundLow94, bloomShow, fogHalf, backgroundSky;
             GLuint previousTexture = 0;
             int shownIndex = 0;
             bool bloomHistory = false, bloomAtlasHistory = false, bgFlip94 = false, gsBloomHistory = false;
@@ -4639,7 +4851,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             for (int i = 0; i < 7; ++i)
                 std::swap(s.gsBloom[i], gsBloom[i]);
             std::swap(s.fxAtlas[0], fxAtlas[0]), std::swap(s.fxAtlas[1], fxAtlas[1]), std::swap(s.bloomAtlas, bloomAtlas);
-            std::swap(s.backgroundLow94, backgroundLow94), std::swap(s.bloomShow, bloomShow);
+            std::swap(s.backgroundLow94, backgroundLow94), std::swap(s.bloomShow, bloomShow), std::swap(s.fogHalf, fogHalf), std::swap(s.backgroundSky, backgroundSky);
             std::swap(s.previousTexture, previousTexture), std::swap(s.shownIndex, shownIndex);
             std::swap(s.bloomHistory, bloomHistory), std::swap(s.bloomAtlasHistory, bloomAtlasHistory), std::swap(s.bgFlip94, bgFlip94);
             std::swap(s.gsBloomHistory, gsBloomHistory), std::swap(s.width, width), std::swap(s.height, height);
@@ -4691,7 +4903,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             out.clear();
             for (Target *t : {&s.colorPlain, &s.color, &s.background, &s.backgroundSmall, &s.reflection, &s.refraction, &s.refractionHalf, &s.snapshot, &s.shadowMask,
                               &s.backgroundLow, &s.reflectionLow, &s.previous, &s.hazeSmall, &s.colorAlt, &s.colorAltPlain, &s.glowPrefix, &s.blurOut, &s.blurOutPlain,
-                              &s.glowLayer, &s.glowLayerAlt, &s.bloomAtlas, &s.backgroundLow94, &s.bloomShow, &s.shownFrame[0], &s.shownFrame[1], &s.fxAtlas[0], &s.fxAtlas[1]})
+                              &s.glowLayer, &s.glowLayerAlt, &s.bloomAtlas, &s.backgroundLow94, &s.bloomShow, &s.fogHalf, &s.backgroundSky, &s.shownFrame[0], &s.shownFrame[1], &s.fxAtlas[0], &s.fxAtlas[1]})
                 out.push_back(t);
             for (Target &t : s.prefix)
                 out.push_back(&t);
@@ -7359,6 +7571,14 @@ void main()
 
     void Renderer::render(uint32_t w, uint32_t h)
     {
+#if defined(PS2X_VR)
+        vrSkyTarget = nullptr; // (set by this render()'s background pass under SOTC_VR_SKY)
+        struct SkyEnd
+        {
+            Renderer *r;
+            ~SkyEnd() { r->vrSkyTarget = nullptr; }
+        } skyEnd{this};
+#endif
         static const bool phaseLog = ps2_diag::env("SOTC_GL_PHASE_LOG") && std::atoi(ps2_diag::env("SOTC_GL_PHASE_LOG")) != 0;
         phases.on = phaseLog;
         phases.start = phaseLog ? native_renderer::nowUs() : 0u;
@@ -7775,14 +7995,26 @@ void main()
                     glClearStencil(0);
                     glDepthMask(GL_TRUE);
                     glStencilMask(0xFF);
+#if defined(PS2X_VR)
+                    // The VR title: the sky image below covers every pixel (opaque, alpha 1 as the clear's), so the
+                    // colour clear before it is a write nobody sees. SOTC_VR_SKY_CLEAR=1: cleared anyway, as before.
+                    static const bool skyClear = std::getenv("SOTC_VR_SKY_CLEAR") && std::atoi(std::getenv("SOTC_VR_SKY_CLEAR")) != 0;
+                    const bool skyNext = vr.on && !skyClear && !(vrAbEye() && vr.stereo && vrCur == 1) && !mirror && !backgroundOnly && fogOn && native_renderer::tuning().skyImage;
+                    glClear((skyNext ? 0u : GL_COLOR_BUFFER_BIT) | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+#else
                     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+#endif
                 }
                 glDisable(GL_CULL_FACE);
                 if (!mirror && !backgroundOnly && !load && fogOn && native_renderer::tuning().skyImage)
                 {
                     // The background as the PS2 shows it: bgEnd's reduced copy, stretched back.
                     glDisable(GL_STENCIL_TEST);
+#if defined(PS2X_VR)
+                    bindTexture(0, vrSkySource(bgSource ? bgSource : backgroundSmall.texture));
+#else
                     bindTexture(0, bgSource ? bgSource : backgroundSmall.texture);
+#endif
                     quad(target, 0, QuadBlend::None);
                 }
             };
@@ -7809,7 +8041,11 @@ void main()
                 prelude();
             useProgram(mainProgram);
             if (!backgroundOnly)
+#if defined(PS2X_VR)
+                bindTexture(1, vrSkySource(bgSource ? bgSource : backgroundSmall.texture));
+#else
                 bindTexture(1, bgSource ? bgSource : backgroundSmall.texture);
+#endif
             if (!mirror)
             {
                 bindTexture(2, mirrorTarget->texture); // round 88: the 256 x 256 one under glMirror88
@@ -8893,6 +9129,29 @@ void main()
                 bgSource = backgroundSmall.texture;
                 ++bgSmallFrames;
             }
+#if defined(PS2X_VR)
+            else if (vrSkySize() && vr.on && vr.mode == kVrEye)
+            {
+                // The sharper sky: the background drawn at its size (the eye's, or N x N under it), reduced to
+                // 256 x 256 for the rest as before, and kept for the eyes' sky (vrSkySource).
+                Target *into = &background;
+                if (vrSkySize() < width)
+                {
+                    if (!backgroundSky.fbo || backgroundSky.width != vrSkySize())
+                        makeTarget(backgroundSky, vrSkySize(), vrSkySize(), true);
+                    into = &backgroundSky;
+                }
+                bindTexture(1, backgroundSmall.texture); // (last frame's)
+                pass(*into, true);
+                perEye([&] { copy(*into, backgroundSmall); });
+                bgSource = backgroundSmall.texture;
+                vrSkyTarget = into;
+                static bool said = false;
+                if (!said)
+                    said = true, std::fprintf(stderr, "[vr] the sharper sky: the eyes' sky and fog from the background at %u x %u (eye %u), the rest from its 256 x 256\n",
+                                              into->width, into->height, width);
+            }
+#endif
             else
             {
                 bindTexture(1, backgroundSmall.texture); // (round 94: last frame's; see below)
@@ -9593,7 +9852,31 @@ void main()
                     glowBuilt = true;
                 const float amount[4] = {softAmount, 0, 0, 0};
                 bindTexture(0, bloomTex[0].texture);
-                quad(VR_PLAIN(color), 9, QuadBlend::Darken, amount);
+                static const bool boxOn = !std::getenv("SOTC_VR_SHADOW_BOX") || std::atoi(std::getenv("SOTC_VR_SHADOW_BOX")) != 0;
+                float box[4];
+                // the blur's reach: 3 taps a side of the spread in PS2 pixels (k), twice over per round, plus the 4 x 4
+                // reduction and the bilinear reads
+                const float reach = (6.0f * static_cast<float>(width) / 512.0f + 4.0f) * 4.0f * static_cast<float>(std::max(rounds, 1)) + 16.0f;
+                if (boxOn && vrFogModes && !(vrAbEye() && vrCur == 1) && vrShadowBox(reach, box))
+                {
+                    useQuad(29);
+                    const float size[4] = {1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height), 0, 0};
+                    glUniform4fv(uniform(false, "uSize"), 1, size);
+                    quad(VR_PLAIN(color), 29, QuadBlend::Darken, amount, nullptr, box, true);
+                }
+                else
+                    quad(VR_PLAIN(color), 9, QuadBlend::Darken, amount);
+                static uint64_t darkens = 0;
+                if (++darkens % 4000u == 0u)
+                {
+                        std::fprintf(stderr, "[vr-shadow] darkenings boxed %llu, full %llu; the boxes %.1f%% of the picture on average\n",
+                                     static_cast<unsigned long long>(vrBoxed), static_cast<unsigned long long>(vrBoxFull),
+                                     100.0 * vrBoxShare / static_cast<double>(std::max<uint64_t>(vrBoxed, 1)));
+                    std::fprintf(stderr, "[vr-shadow] not boxed: a vertex at or behind the eye %llu, skinned %llu, kept without bounds %llu, other %llu\n",
+                                 static_cast<unsigned long long>(vrBoxNear), static_cast<unsigned long long>(vrBoxSkinned), static_cast<unsigned long long>(vrBoxStatic), static_cast<unsigned long long>(vrBoxOther));
+                    vrBoxed = vrBoxFull = vrBoxNear = vrBoxSkinned = vrBoxOther = vrBoxStatic = 0;
+                    vrBoxShare = 0.0;
+                }
                 if (glowHere)
                 {
                     glowComposite(VR_PLAIN(color));
@@ -9710,7 +9993,28 @@ void main()
         auto doFog = [&]
         {
             const float a[4] = {fog.start, fog.width, static_cast<float>(fog.steps), 0};
+#if defined(PS2X_VR)
+            // The VR title (SOTC_VR_FOG_HALF=1, off by default): the fog's alpha worked out at half size (each texel the
+            // mean of its 2 x 2 depth texels' alphas), then laid over the picture at full size with the background's
+            // colour, the alpha bilinear. It measured slower: the full-size blend alone costs what the whole fog did
+            // (it's the blend's writes, not the depth reads), so the half-size pass only adds to it.
+            static const bool fogHalfOn = native_vr::enabled() && std::getenv("SOTC_VR_FOG_HALF") && std::atoi(std::getenv("SOTC_VR_FOG_HALF")) != 0;
+            const uint32_t hw = std::max(colorPlain.width / 2u, 1u), hh = std::max(colorPlain.height / 2u, 1u);
+            if (fogHalfOn && vrFogModes && !(vrAbEye() && vr.stereo && vrCur == 1))
+            {
+                if (!fogHalf.fbo || fogHalf.width != hw || fogHalf.height != hh)
+                    makeTarget(fogHalf, hw, hh, false);
+                bindTexture(2, color.depth);
+                quad(fogHalf, 27, QuadBlend::None, a);
+                bindTexture(0, vrSkySource(backgroundSmall.texture));
+                bindTexture(1, fogHalf.texture);
+                quad(colorPlain, 28, QuadBlend::Over, a);
+                return;
+            }
+            bindTexture(0, vrSkySource(backgroundSmall.texture));
+#else
             bindTexture(0, backgroundSmall.texture);
+#endif
             bindTexture(2, color.depth);
             quad(colorPlain, 12, QuadBlend::Over, a);
         };
@@ -12190,7 +12494,8 @@ void main()
             int wantCinema = 0;      // fresh frames in a row that want the other scene
             double switchAt = -1;    // the fade's start
             float cinemaYaw = 0, cinemaHeight = 0;
-            bool haveFrame = false, hudValid = false;
+            bool haveFrame = false, hudValid = false, hudEmpty = false;
+            uint64_t hudSkipped = 0, hudDrawn = 0; // the game frames whose HUD was empty (not drawn) and drawn
             GLuint cinemaPic[2] = {0, 0};
             float prevG[2][16] = {};
             bool prevValid = false;
@@ -12288,8 +12593,18 @@ void main()
                     }
                     glQueryCounter(m_vgl.queries[slot * 2], GL_TIMESTAMP);
                     // The pictures that follow only the game frame: the HUD (gameplay) and the cinema's two eyes.
+                    // SOTC_VR_HUD_SKIP=0: the HUD drawn every game frame, empty or not, as before.
+                    static const bool hudSkip = !std::getenv("SOTC_VR_HUD_SKIP") || std::atoi(std::getenv("SOTC_VR_HUD_SKIP")) != 0;
+                    if (scene == 0 && !hudValid && hudSkip && !r->vrHudHasDraws())
+                    {
+                        hudValid = true;
+                        hudEmpty = true;
+                        ++hudSkipped;
+                    }
                     if (scene == 0 && !hudValid)
                     {
+                        hudEmpty = false;
+                        ++hudDrawn;
                         const uint32_t hw = static_cast<uint32_t>(512.0f * s.hudScale), hh = static_cast<uint32_t>(448.0f * s.hudScale);
                         float none[16] = {};
                         const GLuint overBlack = r->vrRender(2, Renderer::kVrHud, none, in, hw, hh, false);
@@ -12464,7 +12779,7 @@ void main()
                                 glClearColor(0, 0, 0, 1);
                                 glClear(GL_COLOR_BUFFER_BIT);
                             }
-                            if (hudValid && haveOut)
+                            if (hudValid && !hudEmpty && haveOut)
                             {
                                 float hc[4][3], q[4][4];
                                 native_vr::hudCorners(outF.head, 0.75f, hc);
@@ -12492,7 +12807,7 @@ void main()
                                           static_cast<unsigned long long>(r->vrCam.gameFrame), static_cast<unsigned long long>(f.index),
                                           native_vr::headYaw(f.head) * 57.29578, r->vrCam.wide ? "head" : "game", worldDraws);
                             vrDump(e ? "vr-eye1" : "vr-eye0", f.index, ew, eh, note);
-                            if (e == 1 && scene == 0 && hudValid)
+                            if (e == 1 && scene == 0 && hudValid && !hudEmpty)
                             {
                                 vrBindImage(m_vgl.hud.texture, m_vgl.hud.width, m_vgl.hud.height);
                                 vrDump("vr-hud", f.index, m_vgl.hud.width, m_vgl.hud.height, "(premultiplied colour)");
@@ -12574,6 +12889,13 @@ void main()
                     std::fprintf(stderr, "[vr-ahead] %llu frames drawn one ahead; the wait before the release %.2f ms a frame\n",
                                  static_cast<unsigned long long>(m_aheadFrames), m_fenceWaitS * 1e3 / m_fenceWaits);
                     m_fenceWaitS = 0, m_fenceWaits = 0;
+                }
+                if (hudSkipped + hudDrawn >= 600)
+                {
+                    std::fprintf(stderr, "[vr-hud] %llu game frames: the HUD drawn %llu, empty and not drawn %llu\n",
+                                 static_cast<unsigned long long>(hudSkipped + hudDrawn), static_cast<unsigned long long>(hudDrawn),
+                                 static_cast<unsigned long long>(hudSkipped));
+                    hudSkipped = hudDrawn = 0;
                 }
                 const double cpu1 = [] { timespec t{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
                 if (began)
