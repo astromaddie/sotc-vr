@@ -60,7 +60,7 @@ namespace
     X(vkCmdSetStencilReference) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp)                        \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdClearAttachments)                 \
     X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkDeviceWaitIdle)          \
-    X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkGetImageSubresourceLayout)
+    X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkGetImageSubresourceLayout) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage)
 #define VKGL_DECL(f) PFN_##f f = nullptr;
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
     PFN_vkCreateInstance vkCreateInstance = nullptr;
@@ -512,6 +512,18 @@ namespace
         }
         return s.pre;
     }
+    // SOTC_VK_PASS_LOG=N: every N-th stereo frame, each rendering in order with what it draws into, how it opens, its
+    // programs and the textures it reads ([vk-plog])
+    bool g_plog = false;
+    std::string g_plogLine, g_plogBetween;
+    uint32_t g_plogLabel = ~0u;
+    std::vector<GLuint> g_plogReads;
+    std::string plogName(GLuint name);
+    void plogNote(GLuint name, const char *what)
+    {
+        if (g_plog)
+            g_plogBetween += std::string(" [") + what + " " + plogName(name) + "]";
+    }
     std::map<std::string, uint64_t> g_ends; // renderings ended, by why ([vk] lines)
     void endRendering(const char *why = "the pass changes")
     {
@@ -520,6 +532,11 @@ namespace
             ++g_ends[why];
             vkCmdEndRendering(slot().cmd);
             g_rec.rendering = false;
+            if (g_plog && !g_plogLine.empty())
+            {
+                std::fprintf(stderr, "[vk-plog] %s; %u draws (%s)\n", g_plogLine.c_str(), g_rec.draws, why);
+                g_plogLine.clear();
+            }
             if (g_rec.ord < 256u)
                 g_lastDraws[g_rec.ord] = g_rec.draws;
             if (g_rec.passRec >= 0)
@@ -531,6 +548,25 @@ namespace
             }
         }
     }
+    // A clear of one layer of a two-layer eye target that drew nothing, held back (SOTC_VK_FOLD): the multiview rendering
+    // that follows on both layers takes the pair as its load ops, so the eye targets aren't cleared by renderings of their
+    // own per layer and then loaded. Anything else that comes first gets the clears as commands of their own (flushClears).
+    struct HeldClear
+    {
+        Tex *o = nullptr;
+        uint32_t layer = 0;
+        bool depth = false; // depth and stencil (both, as GL cleared them), else colour
+        VkClearValue v{};
+    };
+    std::vector<HeldClear> g_held;
+    uint64_t g_heldFolded = 0, g_heldFlushed = 0; // ([vk] lines)
+    bool foldOn()
+    {
+        static const bool on = !std::getenv("SOTC_VK_FOLD") || std::atoi(std::getenv("SOTC_VK_FOLD")) != 0;
+        return on;
+    }
+    void barrier();
+    void flushClears();
     void barrier()
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -544,6 +580,7 @@ namespace
             return;
         Slot &s = slot();
         endRendering("a submission");
+        flushClears();
         vkEndCommandBuffer(s.cmd);
         VkCommandBuffer both[2] = {s.pre, s.cmd};
         if (s.preRecording)
@@ -608,6 +645,29 @@ namespace
         }
     }
     bool isDepth(VkFormat f) { return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT; }
+    void flushClears()
+    {
+        if (g_held.empty())
+            return;
+        barrier();
+        for (const HeldClear &h : g_held)
+        {
+            if (!h.o || !h.o->image)
+                continue;
+            if (h.depth)
+            {
+                const VkImageSubresourceRange r{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, h.layer, 1};
+                vkCmdClearDepthStencilImage(cmd(), h.o->image, VK_IMAGE_LAYOUT_GENERAL, &h.v.depthStencil, 1, &r);
+            }
+            else
+            {
+                const VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, h.layer, 1};
+                vkCmdClearColorImage(cmd(), h.o->image, VK_IMAGE_LAYOUT_GENERAL, &h.v.color, 1, &r);
+            }
+            ++g_heldFlushed;
+        }
+        g_held.clear();
+    }
 
     uint64_t g_imageEpoch = 1; // bumped whenever an image or slot goes (every texture's last slot then looked up again)
     void releaseSlots(Tex &t);
@@ -686,6 +746,13 @@ namespace
     {
         auto it = g_tex.find(name);
         return it == g_tex.end() ? nullptr : &it->second;
+    }
+    std::string plogName(GLuint name)
+    {
+        const Tex *t = texOf(name);
+        if (t && t->view)
+            return std::to_string(name) + "=" + std::to_string(t->orig) + "L" + std::to_string(t->layer);
+        return std::to_string(name);
     }
     // The texture that owns the image (a view's original).
     Tex *imageOf(GLuint name, uint32_t &layer)
@@ -958,8 +1025,8 @@ namespace
                     found |= std::strcmp(e.extensionName, want) == 0;
                 have += std::string(" ") + want + (found ? " yes;" : " no;");
             }
-            std::fprintf(stderr, "[vk] device %s, driver %u.%u.%u:%s\n", g.props.deviceName, VK_VERSION_MAJOR(g.props.driverVersion), VK_VERSION_MINOR(g.props.driverVersion),
-                         VK_VERSION_PATCH(g.props.driverVersion), have.c_str());
+            std::fprintf(stderr, "[vk] device %s, driver %u.%u.%u (TU_DEBUG %s):%s\n", g.props.deviceName, VK_VERSION_MAJOR(g.props.driverVersion), VK_VERSION_MINOR(g.props.driverVersion),
+                         VK_VERSION_PATCH(g.props.driverVersion), std::getenv("TU_DEBUG") ? std::getenv("TU_DEBUG") : "unset", have.c_str());
         }
         if (!clipControl)
         {
@@ -2501,6 +2568,40 @@ namespace
             return false;
         if (!cv)
             w = w2, h = h2;
+        // held clears of what this rendering draws into: its load ops (multiview: both layers alike)
+        if (!g_held.empty())
+        {
+            auto take = [&](GLuint name, int views, bool depth, VkClearValue &v) -> bool
+            {
+                uint32_t layer = 0;
+                Tex *t = texOf(name);
+                Tex *o = name ? imageOf(name, layer) : nullptr;
+                if (!o)
+                    return false;
+                const bool both = views >= 2 && o->layers == 2;
+                if (!both && !(t && t->view))
+                    return false;
+                int at[2] = {-1, -1};
+                for (size_t i = 0; i < g_held.size(); ++i)
+                    if (g_held[i].o == o && g_held[i].depth == depth && g_held[i].layer < 2u)
+                        at[g_held[i].layer] = static_cast<int>(i);
+                const int first = both ? 0 : static_cast<int>(layer);
+                if (at[first] < 0 || (both && (at[1] < 0 || std::memcmp(&g_held[at[0]].v, &g_held[at[1]].v, sizeof(VkClearValue)) != 0)))
+                    return false;
+                v = g_held[at[first]].v;
+                const int a = both ? std::max(at[0], at[1]) : at[first], b = both ? std::min(at[0], at[1]) : -1;
+                g_held.erase(g_held.begin() + a);
+                if (b >= 0)
+                    g_held.erase(g_held.begin() + b);
+                return true;
+            };
+            VkClearValue v{};
+            if (cv && !g_beginClear.color && take(fb.color, fb.colorViews, false, v))
+                g_beginClear.color = true, g_beginClear.c = v, ++g_heldFolded;
+            if (dv && !g_beginClear.depth && take(fb.depth, fb.depthViews, true, v))
+                g_beginClear.depth = g_beginClear.stencil = true, g_beginClear.ds = v, ++g_heldFolded;
+            flushClears(); // (the rest)
+        }
         barrier();
         const uint32_t ord = g_rendOrd++;
         // Foveation: the draw-heavy multiview world passes at the eye size, with depth (their draw count the frame before).
@@ -2555,6 +2656,17 @@ namespace
             ++g_fov.passes;
         }
         vkCmdBeginRendering(cmd(), &ri);
+        if (g_plog)
+        {
+            char b[256];
+            std::snprintf(b, sizeof b, "#%u %ux%u%s colour %s (%s) depth %s (%s%s)", ord, w, h, viewMask ? " mv" : "", fb.color ? plogName(fb.color).c_str() : "-",
+                          !cv ? "-" : ca.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "clear" : "load", fb.depth ? plogName(fb.depth).c_str() : "-",
+                          !dv ? "-" : da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "clear" : "load", dv && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "+s" : "");
+            g_plogLine = g_plogBetween + (g_plogBetween.empty() ? "" : " ") + b + ":";
+            g_plogBetween.clear();
+            g_plogLabel = ~0u;
+            g_plogReads.clear();
+        }
         const int keepRec = g_rec.passRec;
         g_rec.rendering = true;
         g_rec.fdm = fdmView != VK_NULL_HANDLE;
@@ -2582,6 +2694,50 @@ namespace
         return true;
     }
     void scopeFor(GLuint fbo);
+    // A clear that covers all of a single-layer framebuffer over one layer of a two-layer image (colour, depth and
+    // stencil as far as it has them): held back for the multiview rendering of both layers that usually follows.
+    bool holdClear(GLbitfield mask, bool fullColour)
+    {
+        if (!foldOn() || !g_inFrame || g_checkFrame)
+            return false;
+        const Fbo &fb = g_fbo[g_curFbo];
+        if (fb.colorViews >= 2 || fb.depthViews >= 2 || (!fb.color && !fb.depth))
+            return false;
+        Tex *ct = fb.color ? texOf(fb.color) : nullptr, *dt = fb.depth ? texOf(fb.depth) : nullptr;
+        uint32_t cl = 0, dl = 0;
+        Tex *co = fb.color ? imageOf(fb.color, cl) : nullptr, *dO = fb.depth ? imageOf(fb.depth, dl) : nullptr;
+        if ((fb.color && (!ct || !ct->view || !co || co->layers != 2 || !(mask & GL_COLOR_BUFFER_BIT) || !fullColour)) ||
+            (fb.depth && (!dt || !dt->view || !dO || dO->layers != 2 || !(mask & GL_DEPTH_BUFFER_BIT) || !g_st.depthMask || !(mask & GL_STENCIL_BUFFER_BIT) ||
+                          (g_st.swrite[0] & 0xFFu) != 0xFFu)) ||
+            (!fb.color && (mask & GL_COLOR_BUFFER_BIT)) || (!fb.depth && (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))))
+            return false;
+        endRendering();
+        // (a held clear of the same layer before it is simply replaced)
+        auto put = [&](Tex *o, uint32_t layer, bool depth, const VkClearValue &v)
+        {
+            for (HeldClear &h : g_held)
+                if (h.o == o && h.layer == layer && h.depth == depth)
+                {
+                    h.v = v;
+                    return;
+                }
+            g_held.push_back({o, layer, depth, v});
+        };
+        if (co)
+        {
+            VkClearValue v{};
+            std::memcpy(v.color.float32, g_st.clearColor, sizeof(float) * 4);
+            put(co, cl, false, v);
+        }
+        if (dO)
+        {
+            VkClearValue v{};
+            v.depthStencil = {static_cast<float>(g_st.clearDepth), static_cast<uint32_t>(g_st.clearStencil)};
+            put(dO, dl, true, v);
+        }
+        plogNote(fb.color ? fb.color : fb.depth, "held");
+        return true;
+    }
     void clearNow(GLbitfield mask)
     {
         scopeFor(g_curFbo);
@@ -2591,6 +2747,8 @@ namespace
         {
             // opening the rendering: the clear as its load ops
             const bool cm = g_st.cmask[0] && g_st.cmask[1] && g_st.cmask[2] && g_st.cmask[3];
+            if (holdClear(mask, cm))
+                return;
             g_beginClear = BeginClear{};
             g_beginClear.color = (mask & GL_COLOR_BUFFER_BIT) && cm;
             g_beginClear.depth = (mask & GL_DEPTH_BUFFER_BIT) && g_st.depthMask;
@@ -2711,10 +2869,38 @@ namespace
         }
         uint32_t viewMask = 0;
         VkFormat cf, df;
-        if (!beginRendering(viewMask, cf, df))
+        const bool began = beginRendering(viewMask, cf, df);
+        g_beginClear = BeginClear{}; // (held clears it took are done)
+        if (!began)
         {
             skip("no target");
             return;
+        }
+        if (g_plog)
+        {
+            auto mode = p->vals.find("uMode");
+            const uint32_t label = p->id * 100u + (mode != p->vals.end() && !mode->second.empty() ? mode->second[0] % 100u : 99u);
+            if (label != g_plogLabel)
+            {
+                g_plogLine += " p" + std::to_string(label / 100u) + "/" + std::to_string(label % 100u);
+                g_plogLabel = label;
+            }
+            for (size_t k = 0; k < p->samplers.size() && k < 8; ++k)
+            {
+                auto it = p->vals.find(p->samplers[k].name);
+                const int unit = it != p->vals.end() && !it->second.empty() ? static_cast<int>(it->second[0]) : 0;
+                const int tgt = p->samplers[k].kind == 1 ? 1 : p->samplers[k].kind == 2 ? 2 : 0;
+                const GLuint name = unit >= 0 && unit < 16 ? g_bound[unit][tgt] : 0;
+                const Tex *t = texOf(name);
+                if (!name || !t || p->samplers[k].kind == 2 || std::find(g_plogReads.begin(), g_plogReads.end(), name) != g_plogReads.end())
+                    continue;
+                uint32_t l = 0;
+                const Tex *o = imageOf(name, l);
+                if (!o || !o->rt)
+                    continue; // (only the pictures drawn into are of interest)
+                g_plogReads.push_back(name);
+                g_plogLine += " <" + p->samplers[k].name + " " + plogName(name) + (p->samplers[k].kind == 3 ? " stencil" : "") + ">";
+            }
         }
         VkCommandBuffer c = cmd();
         // vertex input
@@ -2958,6 +3144,13 @@ void frameBegin(uint64_t index, const char *what)
     g_checkFrame = mode() == Mode::Check && every && (stereo ? g_stereoFrames % every == 0u : others % (every / 4u + 1u) == 0u);
     g_framePasses = g_frameDraws = g_passInFrame = 0;
     g_rendOrd = stereo ? 0u : 300u; // (the other renders' ordinals aren't kept: 300 on is past g_lastDraws)
+    {
+        static const uint64_t plogEvery = std::getenv("SOTC_VK_PASS_LOG") ? std::strtoull(std::getenv("SOTC_VK_PASS_LOG"), nullptr, 10) : 0u;
+        g_plog = stereo && plogEvery && g_stereoFrames % plogEvery == 0u;
+        if (g_plog)
+            std::fprintf(stderr, "[vk-plog] stereo frame %llu\n", static_cast<unsigned long long>(g_stereoFrames));
+        g_plogBetween.clear();
+    }
     if (stereo)
         ++g_passFrames, ++g_fov.frames;
     g_stats.frameCpu = 0;
@@ -2978,6 +3171,9 @@ void frameEnd()
     {
         Timed t;
         endRendering("the frame ends");
+        if (g_plog && !g_plogBetween.empty())
+            std::fprintf(stderr, "[vk-plog]%s (the frame ends)\n", g_plogBetween.c_str());
+        g_plog = false;
         Slot &s = slot();
         if (g.recording && s.timed)
             vkCmdWriteTimestamp(cmd(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, 1);
@@ -3056,10 +3252,12 @@ void report()
         std::string e;
         for (auto &[k, v] : g_ends)
             e += " " + k + ": " + std::to_string(v) + ";";
-        std::fprintf(stderr, "[vk] renderings ended over %llu stereo frames:%s; buffers made %llu, reused %llu, %zu MB kept\n",
+        std::fprintf(stderr, "[vk] renderings ended over %llu stereo frames:%s; buffers made %llu, reused %llu, %zu MB kept; layer clears folded into load ops %llu, as commands %llu\n",
                      static_cast<unsigned long long>(g_stats.frames), e.c_str(), static_cast<unsigned long long>(g_bufAllocs),
-                     static_cast<unsigned long long>(g_bufReused), g_recycledBytes >> 20);
+                     static_cast<unsigned long long>(g_bufReused), g_recycledBytes >> 20, static_cast<unsigned long long>(g_heldFolded),
+                     static_cast<unsigned long long>(g_heldFlushed));
         g_bufAllocs = g_bufReused = 0;
+        g_heldFolded = g_heldFlushed = 0;
         g_ends.clear();
     }
     if (!g_passAgg.empty() && g_passFrames)
@@ -3186,7 +3384,10 @@ static void uploadLevel(Tex &t, GLint level, GLint x, GLint y, GLsizei w, GLsize
     // an image nothing recorded so far uses: its upload ahead of the frame's passes, which go on uncut
     const bool ahead = t.useSerial != slot().serial;
     if (!ahead)
+    {
         endRendering("an upload to a texture already drawn with");
+        flushClears();
+    }
     const size_t bytes = static_cast<size_t>(w) * h * 4u;
     VkBuffer sb = VK_NULL_HANDLE;
     VkDeviceSize off = 0;
@@ -3817,6 +4018,7 @@ void swapchainUse(GLuint name, bool acquired)
     if (!t || !t->foreign || !g.ready)
         return;
     endRendering("a swapchain image");
+    flushClears();
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.oldLayout = acquired ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     b.newLayout = acquired ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -3980,6 +4182,7 @@ static void readImage(GLuint name, GLint x, GLint y, GLsizei w, GLsizei h, void 
     if (!t || !o || isDepth(o->fmt) || w <= 0 || h <= 0)
         return;
     endRendering("a read-back");
+    flushClears();
     barrier();
     const size_t row = static_cast<size_t>(w) * 4u;
     VkBuffer sb = VK_NULL_HANDLE;

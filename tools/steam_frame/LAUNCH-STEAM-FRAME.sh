@@ -31,6 +31,12 @@ case "$(basename "$here")" in
     [ "$SOTC_VK" = 0 ] && unset SOTC_VK
     export SOTC_VR SOTC_VR_EYE_SIZE
     [ -n "${SOTC_VK:-}" ] && export SOTC_VK
+    # Turnip draws every pass straight into memory (sysmem), never binned: its autotune bins the draw-heavy two-layer
+    # world passes, which costs them 1.6 to 2 times as much (docs/VR_ARCHITECTURE.md, round 6). SOTC_VK_SYSMEM=0: its choice.
+    : "${SOTC_VK_SYSMEM:=1}"
+    if [ -n "${SOTC_VK:-}" ] && [ "$SOTC_VK_SYSMEM" = 1 ]; then
+        export TU_DEBUG="${TU_DEBUG:+$TU_DEBUG,}sysmem"
+    fi
     [ -f "$disc/SCUS_974.72" ] || disc="$XDG_DATA_HOME/$(basename "$here" VR)/disc"
     ;;
 esac
