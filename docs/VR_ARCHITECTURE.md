@@ -230,7 +230,7 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_HEAD_PATH` | 0 | the scripted head (30 s cycle: still, smooth turns, sharp turns) |
 | `SOTC_VR_DIAG_YAW`, `_PITCH`, `_YAW_LIST` | 0 | a fixed synthetic head, or yaws in turn (`0,45,90:6` six seconds each) |
 | `SOTC_VR_DUMP_EVERY`, `SOTC_VR_DUMP_DIR` | off | both eye images and the HUD as PPMs every n eye frames |
-| `SOTC_VR_F1 0.026 / 0.035 / 0.104, 0.029 / 0.062 / 0.408, 0.025 / 0.034 / 0.076; F2 0.024 / 0.032 / 0.093, 0.028 / 0.061 / 0.428, 0.024 / 0.033 / 0.084; F4 (1280) 0.024 / 0.033 / 0.095, 0.028 / 0.063 / 0.378, 0.024 / 0.034 / 0.101; X1 (1600) 0.027 / 0.039 / 0.128, 0.031 / 0.061 / 0.397, 0.028 / 0.039 / 0.101. Round 5's f1 (1024) was 0.024 / 0.031 / 0.091, 0.027 / 0.058 / 0.455, 0.024 / 0.030 / 0.083: the same.` | off | the steadiness measure, a line per displayed frame |
+| `SOTC_VR_STEADY` | off | the steadiness measure, a line per displayed frame |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
@@ -256,6 +256,13 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VK_SYSMEM` | 1 (launcher) | `TU_DEBUG=sysmem`: Turnip draws every pass straight into memory; 0 leaves it to its autotune (round 6) |
 | `SOTC_VK_FOLD` | 1 | the per-layer clears of the eye targets taken as the next multiview pass's load ops (round 6) |
 | `SOTC_VK_PASS_LOG` | 0 | every n-th stereo frame, each rendering: what it draws into, how it opens, its programs and the pictures it reads (`[vk-plog]`) |
+| `SOTC_VR_SKY` | 0 | the sharper sky: `eye` the eyes' sky and fog from the background pass's own picture, `N` (512, 1024) the background drawn at N x N for it; 256 x 256 for the rest (round 7) |
+| `SOTC_VR_SKY_CLEAR` | 0 | 1: the picture's colour cleared under the sky image anyway |
+| `SOTC_VR_SHADOW_BOX` | 1 | the soft shadow's darkening only over the shadow volumes' square on the screen |
+| `SOTC_VR_HUD_SKIP` | 1 | an empty HUD isn't drawn |
+| `SOTC_VR_FOG_HALF` | 0 | 1: the fog's alpha at half size (measured slower) |
+| `SOTC_VK_FOV_PASSES` | all | which world passes take the density map, a mask by turn (1 the background, 2 the picture) |
+| `SOTC_VR_AB_EYE` | 0 | 1 with `SOTC_VR_SAME_EYES=1`: the sharper sky, the half-size fog, the shadow's square and the skipped clear in eye 0 only |
 | `SOTC_RUNBUDGET118_KB`, `SOTC_RUNCOPY112_KB` | ~64 MB in VR (~7 MB flat), 1024 | the merged runs' copies: their room, and what a frame may copy (`[gl:runs]` every 600 frames) |
 
 A test run (forced render, a synthetic head, an input script or a run length) stops itself if the session goes visible
@@ -1145,6 +1152,112 @@ those (b3 and the final runs show it working).
 - The density map: about even at 1440 now, a loss at 1600 (above). It'd want the background pass (the one that
   gained in round 5) mapped on its own, which a per-pass choice could do.
 
+## Sharper than 1440 (round 7, 2026-11-30)
+
+I tried to free GPU time at 1440 and 1600 with changes that don't change the picture (or that the user already
+okayed), then built a sharper sky as an option. The free GPU came to a few tenths of a millisecond, not enough for
+1600 to hold on its own, so 1440 stays the default. The sharper sky is the bigger news: drawn from a 1024 x 1024
+background it's much sharper on the far cliffs and also cheaper, and 1600 holds with it on.
+
+### What I tried for free GPU (forced runs at 1440 and 1600, `SOTC_VK_PASS_TIMES`)
+
+- The colour clear under the sky image is gone. The sky image is an opaque full-screen copy, so clearing first was a
+  write nobody saw. The sky image's rendering went from 0.22 to 0.165 ms an eye at 1440 (F1 against T1) and from
+  0.27 to 0.20 at 1600 (X1 against T2). A same-frame A/B (run A1, `SOTC_VR_AB_EYE=1` with `SOTC_VR_SAME_EYES=1`, eye 0
+  without the clear, eye 1 with it): 0 pixels differ in every gameplay dump (frames 9 000 to 21 000; the two cinema
+  dumps differ because the cinema's eyes are its own).
+- The soft shadow's darkening only covers the square the shadow volumes can reach. Only the volumes leave the
+  picture's stencil other than 0, so the darkening can't reach past their outline on the screen plus the blur's
+  spread. The square is worked out on the CPU from the volumes' vertices for each eye (indexed and plain dynamic
+  meshes; a vertex at or behind the eye falls back to the whole picture). In the field it covers 13 to 47% of the
+  picture and falls back in 0 to 20% of frames (`[vr-shadow]`). Same-frame A/B (A1b): at most 1 level in 0 to 0.06%
+  of the pixels (the mask read from the pixel's position instead of the interpolated UV). It saves less than I hoped,
+  0.1 to 0.15 ms an eye, because the glow composite shares that rendering and stays full size.
+- An empty HUD isn't drawn (`[vr-hud]`). In the field the HUD is almost never empty (a few faint 2D pixels near the
+  middle, in every dump I looked at), so it only pays at the shrine and in transitions: up to half the HUD frames
+  there, about 0.3 ms a stereo frame in those windows.
+- Half-size fog (the user had okayed the softer depth edges): built (`SOTC_VR_FOG_HALF=1`) and slower. The alpha at
+  720 x 720 took 0.29 ms an eye and the full-size blend with it 0.57, against 0.58 for the whole fog before. The
+  fog's cost is the blend's writes over the far half of the picture, not its depth reads. Off.
+- The density map on the background pass only (`SOTC_VK_FOV_PASSES=1`, level 2, the fixed map as forced runs have no
+  gaze, run V1 at 1600): the background took 2.17 ms with the map (680 draws, 63% of its pixels shaded) against 2.17
+  without (T2, 550 draws). Even, so foveation stays off.
+
+Per rendering at 1600 in the field (GPU ms a stereo frame for the world passes, an eye for the rest; X1 is round 6's
+package, T2 this round's defaults, E2 this round's with `SOTC_VR_SKY=1024`):
+
+| Rendering | X1 | T2 | E2 |
+| --- | --- | --- | --- |
+| the background (500 to 600 draws) | 2.15 | 2.17 | 1.06 (at 1024) |
+| the sky image, an eye | 0.27 | 0.20 | 0.21 |
+| the picture (650 to 730 draws) | 2.04 | 2.52 | 2.71 |
+| the fog, an eye | 0.72 | 0.87 | 0.87 |
+| the rest of the world | 0.54 | 0.61 | 0.68 |
+| the darkening with the glow composite, an eye | 0.67 | 0.54 | 0.55 |
+| the bloom composite, an eye | 0.35 to 0.38 | 0.38 | 0.38 |
+| renderings in all | 10.71 | 11.42 | 10.57 |
+
+The same pass with the same code moves by up to 20% from run to run (the fog 0.72 in X1 and 0.87 in T2, both at 903
+MHz most of the run), so a saving under about 0.2 ms only shows as the pass's own number across several runs.
+
+### The sharper sky (`SOTC_VR_SKY`, off by default)
+
+The eyes see the sky and the far scenery through the background pass: it's drawn at the eye size, reduced to
+256 x 256 (bgEnd's copy), and that's stretched back under the picture as the sky image and read by the fog, which
+paints every pixel with no depth and blends far geometry toward it. With `SOTC_VR_SKY` the sky image, the fog and
+the fogged draws read the background pass's own picture instead; the 256 x 256 copy is still made from it for
+everything else that reads it (the background pass's own fogged draws next frame among them). `eye` keeps the background at the eye
+size; `1024` or `512` draws it at that size, which costs less than the eye size and also changes the 256 copy
+slightly (reduced from that size instead).
+
+Same-frame A/B crops (eye 0 the option, eye 1 as today, 1:1 shown 2x) in the round's scratch:
+`runs/pics/sky-sizes.png`, and per run `runs/A2/ab` (eye), `runs/A3/ab` (1024), `runs/A4/ab` (512). The far cliffs,
+the trees on the horizon and the shrine's distant arches go from a smear of 256 x 256 blocks to sharp at the eye size
+and at 1024; at 512 they're sharper than today but blocky along the horizon. The clouds are soft textures either way
+and change little. The near world doesn't change.
+
+The background pass at 1440 in the field: 1.63 to 2.1 ms at the eye size, 0.92 at 1024, 0.57 at 512 (A2, A3, A4).
+Reading the eye-sized picture instead of the 256 x 256 one costs nothing I could measure (the sky image 0.17 to 0.19
+ms an eye either way, the fog 0.70). So `eye` is free at any eye size and 1024 saves 0.7 ms at 1440 and 1.1 ms at
+1600.
+
+### Eye sizes (forced runs, the scripted head, the route with the ride, 330 s)
+
+Stand-in ceiling about 68.5. GPU is `[vr-perf]`'s span a frame. Every run missed 0 frames.
+
+| Run | Eye | Sky | Eye frames a second (21 windows) | Ride windows | GPU mean / max | GPU temp |
+| --- | --- | --- | --- | --- | --- | --- |
+| T1 | 1440 | as today (half-size fog on in this one) | 68.5 to 68.7, mean 68.6 | 15, mean 68.6 | 12.1 / 12.6 | 41 to 74 C |
+| T2 | 1600 | as today | 66.8 to 68.7, mean 67.9, 11 under 68 | 5, mean 67.7, min 67.5 | 13.1 / 13.8 | 47 to 78 C |
+| E1 | 1600 | as today | 67.7 to 68.7, mean 68.5, 1 under 68 | 8, mean 68.4, min 68.0 | 12.8 / 13.9 | 50 to 79 C |
+| V1 | 1600 | as today, the map on the background | 67.5 to 68.7, mean 68.6, 1 under 68 | 5, mean 68.3, min 67.5 | 12.1 / 13.7 | 49 to 70 C |
+| E2 | 1600 | 1024 | 68.4 to 68.7, mean 68.6 | 9, mean 68.6 | 12.6 / 13.0 | 48 to 73 C |
+| E3 | 1600 | 1024 | 68.2 to 68.7, mean 68.6 | 4, mean 68.5, min 68.2 | 11.0 / 12.9 | 50 to 74 C |
+| E4 | 1728 | 1024 | 67.0 to 68.7, mean 68.6, 1 under 68 | 3, mean 68.1, min 67.0 | 12.4 / 13.8 | 50 to 72 C |
+
+So without the sharper sky 1440 is still the largest that holds: 1600 dipped to 66.8 and 67.7 in two runs (and to
+66.5 in round 6's X1), with the GPU at 13.8 to 13.9 ms at its worst against a 14.6 ms period. With `SOTC_VR_SKY=1024`
+1600 held in both runs (worst windows 68.4 and 68.2, GPU max 13.0 and 12.9), and 1728 dipped to 67.0 once. `eye`
+costs what today's sky costs, so with it the sizes are today's: 1440. 512 would leave a little more room than 1024
+(0.35 ms less at 1440) but its horizon is blocky; I didn't time eye sizes with it.
+
+Steadiness (mean / 95th / max in degrees, still, turning, fast) is the same as round 6's at every size: still 0.024 to 0.025 / 0.033 to 0.037 / 0.095 to 0.121, turning 0.028 to
+0.029 / 0.060 to 0.064 / 0.380 to 0.439, fast 0.025 to 0.026 / 0.033 to 0.037 / 0.081 to 0.118 (T1, T2, E1, V1, E2,
+E3, E4).
+
+### What's left
+
+- 1440 stays the default; no package this round. The cheaper sky clear and the shadow's square are in, with the
+  empty-HUD skip; the half-size fog and the map are built and off.
+- The user's trade: `SOTC_VR_SKY=1024` with `SOTC_VR_EYE_SIZE=1600` held the ride in both runs and is sharper both
+  near (the eye) and far (the sky and the cliffs). `SOTC_VR_SKY=eye` at 1440 is the sharpest sky and costs nothing.
+- At 1600 the effects' full-size passes are what's left: the fog 0.87 ms an eye, the darkening with the glow composite
+  0.55, the bloom composite 0.38, the sky image 0.21, the swapchain copies 0.23. They're blends and copies over most
+  of the picture, bound by their writes; none of them has an obvious cut left that keeps the pixels.
+- The HUD is re-drawn every game frame at 1024 x 896 twice (over black and white), 0.7 to 1.0 ms a stereo frame,
+  for a few faint pixels in the field. Drawing it only when its draws change would need a reliable way to tell a
+  texture's contents changed; not done.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1180,4 +1293,7 @@ those (b3 and the final runs show it working).
 | Per-layer clears as the multiview passes' load ops | tile1 | every held clear in the field taken as a load op, none left as commands (b1) | |
 | Turnip in sysmem for the VR title (`TU_DEBUG=sysmem`) | tile1 | the big world passes 1.6 to 2 times cheaper than binned at 1280 (b2 against b3) | |
 | The far landscape's merged runs in VR | tile1 | ~5 200 draws a frame drawn as ~1 800 in the field, run copies 20 to 33 MB (c4) | |
+| The sky image without the colour clear under it | sharp1 | 0 pixels differ in the gameplay A/B dumps (A1, A1b) | |
+| The soft shadow's darkening over the volumes' square | sharp1 | at most 1 level in up to 0.06% of pixels (A1b) | |
+| The sharper sky (`SOTC_VR_SKY`, off) | sharp1 | A/B crops at the eye size, 1024 and 512 (A2, A3, A4); 1600 holds the ride with 1024 (E2, E3) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

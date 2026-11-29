@@ -1939,9 +1939,10 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // size as now; N (512, 1024, ...): drawn at N x N (backgroundSky) when that's under the eye size.
         Target backgroundSky;
         const Target *vrSkyTarget = nullptr; // this render()'s sharp background (its texture the eye in use's layer), or none
-        // SOTC_VR_AB_EYE=1 (a test, with SOTC_VR_SAME_EYES=1 so both eyes show the left eye's view): the half-size fog
-        // and the sharper sky in eye 0 only, eye 1 as before, so the two eyes' dumps are an A/B of the same frame. (The
-        // fogged draws inside the multiview passes read the same background in both.)
+        // SOTC_VR_AB_EYE=1 (a test, with SOTC_VR_SAME_EYES=1 so both eyes show the left eye's view): the half-size fog,
+        // the sharper sky, the shadow's square and the skipped colour clear in eye 0 only, eye 1 as before, so the two
+        // eyes' dumps are an A/B of the same frame. (The fogged draws inside the multiview passes read the same
+        // background in both.)
         static bool vrAbEye()
         {
             static const bool on = std::getenv("SOTC_VR_AB_EYE") && std::atoi(std::getenv("SOTC_VR_AB_EYE")) != 0;
