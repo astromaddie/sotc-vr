@@ -946,6 +946,21 @@ namespace
             clipControl |= std::strcmp(e.extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) == 0;
             fdmExt |= std::strcmp(e.extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME) == 0;
         }
+        {
+            // What a merged world pass could read its own depth with (logged once; none of them used yet)
+            std::string have;
+            for (const char *want : {"VK_EXT_attachment_feedback_loop_layout", "VK_EXT_attachment_feedback_loop_dynamic_state", "VK_KHR_dynamic_rendering_local_read",
+                                     "VK_EXT_rasterization_order_attachment_access", "VK_ARM_rasterization_order_attachment_access", "VK_EXT_shader_tile_image",
+                                     "VK_QCOM_tile_properties", "VK_EXT_multisampled_render_to_single_sampled"})
+            {
+                bool found = false;
+                for (const auto &e : exts)
+                    found |= std::strcmp(e.extensionName, want) == 0;
+                have += std::string(" ") + want + (found ? " yes;" : " no;");
+            }
+            std::fprintf(stderr, "[vk] device %s, driver %u.%u.%u:%s\n", g.props.deviceName, VK_VERSION_MAJOR(g.props.driverVersion), VK_VERSION_MINOR(g.props.driverVersion),
+                         VK_VERSION_PATCH(g.props.driverVersion), have.c_str());
+        }
         if (!clipControl)
         {
             std::fprintf(stderr, "[vk] no VK_EXT_depth_clip_control: off\n");
