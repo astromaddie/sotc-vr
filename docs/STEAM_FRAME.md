@@ -272,3 +272,12 @@ What it showed in forced runs: with the world passes' draws on Vulkan instead of
 hold the stand-in's 68.5 eye frames a second, and Zink's threads drop to about a tenth of a core each. But the
 picture check still finds the far scenery's passes different from GL's (the near geometry matches), so this is a
 bug hunt before anything ships. `SotCFrameVR` keeps fffabfad.
+
+Second pass the same day: the far scenery's difference was the renderer's run copies (`glCopyBufferSubData`, which
+the shadow didn't see). With that mirrored, the check covers the whole stereo render, the HUD and the cinema, and
+every gameplay pass reads 0 or 1 LSB against GL; one cinema pass (the bloom's mask from depth) still differs along
+depth contours. `SOTC_VK=1` now draws and presents everything on Vulkan (`XR_KHR_vulkan_enable2`, the runtime's one
+device, GL not called on the frame path), with a SPIR-V disk cache and a pipeline cache in
+`~/.local/share/SotCFrameVR/vk-cache`. Forced runs hold 66.6 to 68.7 eye frames a second through the route, the
+heaviest windows a little under the ceiling. The launcher still leaves `SOTC_VK` unset, so `SotCFrameVR` runs the GL
+path; `SOTC_VK=1` in diag.env (or the environment) turns Vulkan on.
