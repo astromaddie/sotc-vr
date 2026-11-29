@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-29, rounds 1 to 4. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-29, rounds 1 to 5. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -243,6 +243,16 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_MV_CHECK` | off | glGetError after every multiview pass, counts every 2000 |
 | `SOTC_VK` | off | `1`: draw and present on Vulkan; test modes `shadow`, `check`, `timing` (Vulkan, round 4) |
 | `SOTC_VK_CHECK_EVERY`, `SOTC_VK_DUMPS`, `SOTC_VK_SCOPE`, `SOTC_VK_CACHE` | 600, 48, frame, `~/.local/share/SotCFrameVR/vk-cache` | the check's spacing and dumps, `world` to replay only the world passes, the shader and pipeline caches' folder |
+| `SOTC_VR_FOVEATION` | 0 | density maps on the world passes: 1 never below the middle's density, 2 down to half, 3 to a quarter (round 5: slower here) |
+| `SOTC_VR_GAZE_FOVEATION` | 1 | the full region follows the eyes (`XR_EXT_eye_gaze_interaction`); 0 the fixed map |
+| `SOTC_VR_GAZE_INNER`, `_RAMP`, `_LEASH`, `_HOLD`, `_EASE` | 8, 16, 2 degrees, 0.3, 0.5 s | the gaze region's shape and steering |
+| `SOTC_VR_FIXED_INNER`, `_RAMP` | 30, 20 (25, 25 at level 3) | the fixed map's shape |
+| `SOTC_VR_FOVEATION_REACH`, `_HYST`, `_MIN_DRAWS` | 192 px, 3 degrees, 16 | half a Turnip bin, the hysteresis, the passes that take the map |
+| `SOTC_VR_FOVEATION_CYCLE` | off | the wear bench: off, fixed, gaze for that many seconds each, `[vr-bench]` per segment |
+| `SOTC_VR_GAZE_TEST`, `_DROP` | off | forced runs: injected gaze (`x,y`, `wander`, `sweep`, `off`) and dropouts |
+| `SOTC_VR_FOVEATION_EYES`, `SOTC_VR_SAME_EYES` | | the one-eye A/B: `left` foveates the left eye only; both eyes the left eye's view |
+| `SOTC_VK_PASS_TIMES` | 0 | every rendering's GPU time by its place in the frame (`[vk-pass]`) |
+| `SOTC_VR_FOG_FAST`, `SOTC_VR_FX_DISCARD` | 1, 1 | the zFog's direct slice (2: checked against the loop), the unchanged blends skipped |
 
 A test run (forced render, a synthetic head, an input script or a run length) stops itself if the session goes visible
 or focused, and logs `[vr] SAFETY` three times. `[vr-perf]` every 10 s: eye frames a second, missed display frames,
@@ -872,11 +882,116 @@ from c7e4bac, byte for byte the binary rD3 to rD5 and rC6 ran.
 
 1. The GPU: a Turnip trace of the Vulkan frame (which passes cost what), then the effect chain's full-size passes;
    foveation is the bigger lever now that the frame is the GPU's.
-2. Foveation: a fragment density map on the multiview world passes (`VK_EXT_fragment_density_map` with
-   `VK_VALVE_fragment_density_map_layered` for the two layers, the offset extensions for the gaze), as in
-   foveation.md. The world passes are Vulkan render passes of ours now, so this is reachable.
+2. Foveation: done in round 5 (below), and it doesn't pay on these passes as they are.
 3. The SPIR-V cache could be filled at build time (a host run that writes the sources out), so the first launch
    doesn't compile.
+
+## Foveation and a bigger eye (round 5, 2026-11-29)
+
+The goal was eye-tracked foveation on the Vulkan world passes and a bigger eye with what it frees. The foveation
+works, but on this game it doesn't free GPU time: the world passes are draw-heavy and already run untiled, and a
+density map forces them tiled. No eye size over 1024 holds the ride, with the map or without it. The fog got
+cheaper on the way, and that ships.
+
+### How it works
+
+- Gaze: `XR_EXT_eye_gaze_interaction` and `XR_KHR_convert_timespec_time` are enabled when foveation is on (the
+  runtime offers both and says the system supports eye gaze). The gaze has its own action set, attached in the same
+  `xrAttachSessionActionSets` call as the controllers and synced with them. Each eye frame the gaze space is located
+  in the same space and for the same display time as the views (one frame ahead, as the eyes are drawn), its -z turned
+  into each eye's picture tangents. Light filtering (0.6 of the way to each sample, saccades over 4 degrees taken at
+  once). `[vr-gaze]` logs validity, the action's activity and the sample age every 10 s.
+- Steering (`steerFovea`, native_vr.cpp): the centre trails the gaze on a 2 degree leash, holds 0.3 s through a lost
+  gaze, then eases back to the fixed map on the eye's axis over 0.5 s. Full within 8 degrees of the gaze, then down to
+  the level's coarsest over 16 more; the fixed map is full within 30 and falls over 20 (25 and 25 at level 3). Level
+  2 is half density at the coarsest, 3 a quarter. On top of that the planar picture's own excess toward its edges.
+- Maps (`native_vkgl.cpp`): `VK_EXT_fragment_density_map` on non-subsampled targets, one linear R8G8 map with a
+  layer per eye (a 2D-array view: multiview reads the layer of its view, so the VALVE layered extension isn't
+  needed), 32-pixel texels, two images, rewritten on the CPU when the centre or shape changes (0.35 to 0.6 ms, 7 to 13
+  times in 10 s with a wandering gaze). Each texel takes the finest value within half of Turnip's bin and turns
+  coarser only once the full region plus 3 degrees no longer reaches it. Turnip's bins for the mapped passes are
+  384 x 384 at 1024 (3 x 3) and 1440 (4 x 4), from `MESA_GPU_TRACES`. The offset extensions are offered too; not
+  used (the playbook's reasons).
+- Which passes: the multiview world passes at the eye size with depth and 16 draws or more the frame before (four a
+  frame in the ride: the picture to the fog, the picture after it, and two shorter ones). The HUD, the cinema, the
+  mirror and the effects never get it, and the pipelines drawn with a map are their own (the density map flag).
+- `SOTC_VK_PASS_TIMES=1` puts a timestamp pair round every rendering and logs each one's GPU time by its place in the
+  stereo frame, with its size, draws and first program (`[vk-pass]`). That's where the numbers below come from.
+
+### The pictures
+
+One-eye A/B (run p1, 1024, level 2, `SOTC_VR_SAME_EYES=1` so both eyes draw the left eye's view,
+`SOTC_VR_FOVEATION_EYES=left`, injected gaze wandering with 20 s dwells, dumps every 1000 eye frames; `s/ab.py`).
+Nine gameplay pairs:
+
+- The full region is the 2 x 2 bins round the gaze (768 x 768 of 1024): every pixel there is the reference eye's,
+  and the 1:1 crops at the gaze are the same picture. It sits where the injected gaze was (top right for 18 degrees
+  right and 15 up, and so on), so the rows and the eyes' tangents are the right way round.
+- Outside it the fragments are 2 x 2 (2 x 4 and 4 x 2 at the far corners where the planar excess allows). At 1:1 the
+  floor's stone texture goes soft there. Resampled to the panel's 20 pixels a degree, nothing within 20 degrees of
+  the gaze is off by more than 8 levels; 20 to 30 degrees 0 to 6% of pixels, 30 to 45 degrees 0 to 17%, past that 7
+  to 19%, mostly texture detail on the floor and walls. I looked at the sheets, the gaze and corner crops and the
+  panel-density pairs (`runs/p1/ab/ab-010000-*`).
+- The HUD is composited after the eyes, so it never sees the map.
+- Popping: the `[vk-fov]` line counts texels that change back within 0.2 s. With the wandering gaze (jumps every
+  0.5 s) it was 0, 0 and 16 in three 10 s windows of 4 600 to 6 200 texel changes (run t2), the 16 being jumps back.
+  I didn't get to a scripted smooth sweep with consecutive dumps.
+
+### Measured (forced render, the scripted head, the route with the ride, 300 to 330 s)
+
+Every run missed 0 frames (forced runs never do). Gameplay windows of 10 s; "ride" is the windows over 1 500 draws.
+
+| Run | Eye | Foveation | Eye frames a second | Ride windows | GPU span | GPU temp |
+| --- | --- | --- | --- | --- | --- | --- |
+| p3 | 1440 | level 2, gaze wandering | 44.9 to 68, mean 61.9 | 3, mean 48.4 | 15.3 mean, 21.2 max | 50 to 68 C |
+| t1 | 1440 | level 2, gaze wandering, skipped blends | 45.8 to 66, mean 59.2, all 22 under 68 | 1, 45.8 | 16.2, 20.8 | 46 to 73 C |
+| t2 | 1280 | level 2, gaze wandering | 49.6 to 61, mean 54.4, all 20 under 65 | 15, mean 52.2 | 17.6, 19.1 | 51 to 71 C |
+| t3 | 1280 | off | 51.2 to 68.7, mean 64.7, 12 under 68 | 6, mean 60.8 | 13.8, 18.5 | 50 to 73 C |
+| t4 | 1280 | on, but no pass took the map | 55.9 to 68.7, mean 63.2, 16 under 68 | 9, mean 62.0 | 14.3, 17.0 | 49 to 73 C |
+| f1 | 1024 | off (the final package as it installs) | 60.7 to 68.7, mean 67.6, 9 of 24 under 68, 1 under 65 | 15, mean 67.3 | 13.1, 15.4 | 49 to 69 C |
+
+Where it goes, per rendering in the ride at 1280 (GPU ms a stereo frame; t2 with the map, t3 without):
+
+| Pass | With the map | Without |
+| --- | --- | --- |
+| the picture to the fog (sky, far scenery, ground; 1 470 to 1 700 draws) | 3.32 | 4.01 |
+| the picture after the fog (3 370 to 4 080 draws) | 7.10 | 3.90 |
+| the next world pass (120 to 170 draws) | 1.57 | 0.39 |
+| the last mapped one (180 to 240 draws) | 1.24 | 0.24 |
+
+Only the first gained. Turnip runs the others untiled (its autotune: "too few draws to tune" or sysmem), drawing
+straight into the two-layer targets; with a map they're tiled, and since each goes on from an earlier pass's picture
+they load and store both layers of colour and depth in every bin, and the 3 000-draw pass is binned 16 ways. The
+foveation itself does what it should (43 to 52% of the pixels shaded in the mapped passes with the gaze wandering),
+but that isn't where this game's eye time is. The first pass also loads (the depth and colour clears run per layer
+just before it), so even it pays a load.
+
+I didn't measure the fixed fallback's cost: with every pass but one slower with any map, it can only be worse than
+gaze steering here, which is already worse than none.
+
+The fog: the zFog quad tested every one of up to 128 slices per pixel. It now works out the slice from the division
+and tests it and its neighbours with the loop's own sum. `SOTC_VR_FOG_FAST=2` draws both and paints any pixel where
+they differ magenta: 0 such pixels in 18 eye dumps at 1440, the cinema and gameplay (run p2). Per eye at 1440 it went
+from 1.49 ms (both, so about the loop's cost) to 0.63. Then the full-size blends that leave a pixel unchanged (the fog
+at alpha 0, the soft shadow at alpha 0, the GS bloom adding black; each keeps the picture's alpha) skip the pixel: the
+fog 0.57. Both are on in the VR title (`SOTC_VR_FOG_FAST=0`, `SOTC_VR_FX_DISCARD=0` put them back).
+
+Steadiness (mean / 95th / max, degrees): f1 still 0.024 / 0.031 / 0.091, turning 0.027 / 0.058 / 0.455, fast
+0.024 / 0.030 / 0.083; t3 still 0.024 / 0.032 / 0.096, turning 0.028 / 0.064 / 0.459, fast 0.024 /
+0.032 / 0.077; t2 0.025 / 0.035 / 0.099, 0.030 / 0.069 / 0.364, 0.026 / 0.036 / 0.106. As before; the turning 95th is
+a little up where the frame rate is down.
+
+### What's left for a sharper eye
+
+- 1024 stays the default. The final package (`package-fov1-final`, celosia md5 159868d6c5e5a006356212f8bbc0e65b,
+  built clean from a23bf81) has the cheaper fog and foveation available but off.
+- 1024 is still the limit. 1280 without foveation reads 51 to 69 in the ride against the 68.5 ceiling, 1440 45 to 68.
+- The eye-sized effects at 1280, per stereo frame: the fog 0.9, the soft shadow 1.0, the bloom composite 0.55,
+  copies and clears about 0.6, the HUD and cinema renders 1.0. Each is a full-screen blend per eye, bandwidth-bound.
+  Running them at half size would change the look (soft edges at depth contours for the fog and the shadow); not done.
+- A map only on the first world pass, with its clears folded into it so it opens cleared, would keep the one gain
+  without the losses (about 0.7 ms at 1280). And the world pass after the fog is draw-bound at 3 000 to 4 000 draws:
+  fewer draws (more batching on Vulkan) is the bigger lever for a bigger eye.
 
 ## Known limits
 
@@ -908,3 +1023,5 @@ from c7e4bac, byte for byte the binary rD3 to rD5 and rC6 ran.
 | Single-pass stereo (multiview world passes) | vr3 | 0 pixels differ from two-pass in 15 dump frames, half the draw calls, no GL errors (rAB, rAB2) | |
 | Vulkan replay of the world passes (test modes) | vk1 | 13 checked frames: passes with near geometry match to 0 or 1, the far scenery's passes don't (rC1); the draws off Zink hold 68.3 to 68.6 eye frames a second in the ride (rT1, rT2) | |
 | Vulkan draws and presents (`SOTC_VK=1`, vulkan_enable2), the default | vk1 | every stereo, HUD and cinema pass 0 or 1 LSB from GL (rC5); 66.6 to 68.7 and 56.8 to 68.6 eye frames a second against GL's 55.8 to 68.5 on the same route (rM1, rM2, rG1); the final package as installed by default (rFinal: 66.9 mean, one window at 31.0); the fall back to GL (rF1) | |
+| Eye-tracked foveation (density maps, gaze steering) | fov1, off by default | the full region identical to the reference eye in 9 one-eye A/B pairs, periphery 2 x 2 (p1); slower than none at 1280 in the ride (t2 against t3) | |
+| The zFog's direct slice, unchanged blends skipped | fov1 | 0 differing pixels in 18 checked dumps (p2); the fog 1.5 to 0.57 ms per eye at 1440 | |

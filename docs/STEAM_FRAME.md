@@ -293,3 +293,20 @@ cut passes for uploads and allocated new device memory for the frame's vertex bu
 ahead of the frame and reuses its memory; both now do the same here. Five full-route runs as the default since, none
 under 60 eye frames a second (docs/VR_ARCHITECTURE.md). The final package is `~/build/sotc-frame/package-vk1-final`, celosia md5
 208d13035bc487688a37e485176e39a9, built clean from c7e4bac.
+
+## VR round 5: foveation and a bigger eye (2026-11-29)
+
+Eye-tracked foveation is in: `XR_EXT_eye_gaze_interaction` steers a fragment density map (a layer per eye) on the
+multiview world passes, with a fixed map when there's no gaze, a one-eye A/B, injected gaze for unattended runs and
+a wear bench (`SOTC_VR_FOVEATION_CYCLE`). The pictures check out: the full region is the reference eye's pixel for
+pixel and the periphery is 2 x 2. But it costs more than it saves here. Most of the world passes run untiled on
+Turnip and a map forces them tiled, where they load and store both layers every bin; only the first pass gained. With
+the map 1280 rode at 49.6 to 61 eye frames a second, without it 51 to 69, and 1440 doesn't hold either way. So
+foveation stays off by default (`SOTC_VR_FOVEATION=2` turns it on) and the eye stays 1024.
+
+What did help: the zFog quad finds its slice directly instead of testing up to 128 (0 differing pixels in a checked
+run), and full-size blends that leave a pixel as it is skip it. At 1440 that took the fog from about 1.5 ms per eye to
+0.57. At 1024 the final package rode the route at 60.7 to 68.7 eye frames a second (mean 67.6, one window at 60.7),
+in the same range as round 4's runs. Details and the per-pass numbers are in docs/VR_ARCHITECTURE.md. The final
+package is `~/build/sotc-frame/package-fov1-final`, celosia md5 159868d6c5e5a006356212f8bbc0e65b, built clean from
+a23bf81.
