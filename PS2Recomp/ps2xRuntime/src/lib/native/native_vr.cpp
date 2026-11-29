@@ -2154,8 +2154,34 @@ namespace native_vr
         if (s.foveation > 0)
         {
             // The gaze at the same display time as the views the frame is drawn with (located in the same space).
-            const Gaze gz = readGaze(views, located && f.submit && !s.forceRender ? f.displayTime + (aheadOn() ? f.period : 0) : 0);
+            Gaze gz = readGaze(views, located && f.submit && !s.forceRender ? f.displayTime + (aheadOn() ? f.period : 0) : 0);
+            // SOTC_VR_FOVEATION_CYCLE=<s> (the wear bench, diag.env): foveation off, the fixed map, then following the
+            // gaze, each for that many seconds in turn, with each segment's eye frames and missed display frames.
+            static const double cycle = std::max(0.0, static_cast<double>(envF("SOTC_VR_FOVEATION_CYCLE", 0.0f)));
+            int seg = -1;
+            if (cycle > 0)
+            {
+                static double t0 = now;
+                static int lastSeg = -1;
+                static uint64_t segFrames = 0, segMissed = 0;
+                static double segAt = now;
+                const long n = static_cast<long>((now - t0) / cycle);
+                seg = static_cast<int>(n % 3);
+                if (seg != lastSeg)
+                {
+                    static const char *names[3] = {"off", "fixed", "gaze"};
+                    if (lastSeg >= 0)
+                        std::fprintf(stderr, "[vr-bench] segment %ld (%s): %llu eye frames in %.1f s (%.1f a second), %llu display frames missed\n", n - 1, names[lastSeg],
+                                     static_cast<unsigned long long>(x.index - segFrames), now - segAt, (x.index - segFrames) / std::max(0.001, now - segAt),
+                                     static_cast<unsigned long long>(x.missed - segMissed));
+                    lastSeg = seg, segFrames = x.index, segMissed = x.missed, segAt = now;
+                }
+                if (seg != 2)
+                    gz = Gaze{};
+            }
             steerFovea(gz, f);
+            if (seg == 0)
+                f.fovea.level = 0;
         }
         f.index = x.index++;
         return true;

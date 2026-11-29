@@ -2488,7 +2488,10 @@ namespace
             w = w2, h = h2;
         barrier();
         const uint32_t ord = g_rendOrd++;
-        // Foveation: the draw-heavy multiview world passes at the eye size, with depth (their draw count the frame before)
+        // Foveation: the draw-heavy multiview world passes at the eye size, with depth (their draw count the frame before).
+        // A map forces a pass tiled: every one of these goes on from pictures cleared or drawn before it, so tiled it
+        // loads and stores both layers of both attachments, where untiled (Turnip's choice for most of them) it draws
+        // straight into them. Measured in docs/VR_ARCHITECTURE.md (round 5): only the first world pass gained.
         VkImageView fdmView = VK_NULL_HANDLE;
         if (g_fov.available && g_fov.want.level > 0 && g_inPass && std::strcmp(g_frameWhat, "stereo") == 0 && viewMask == 3u && cv && dv &&
             w == g_fov.want.width && h == g_fov.want.height && ord < 256u && g_lastDraws[ord] >= fovMinDraws())
