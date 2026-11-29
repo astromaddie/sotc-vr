@@ -224,7 +224,7 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_HUD_DISTANCE`, `SOTC_VR_HUD_FOV` | 1.5 m, 50 degrees | the HUD plane |
 | `SOTC_VR_CINEMA_DISTANCE`, `SOTC_VR_CINEMA_WIDTH` | 3 m, 3.6 m | the cinema screen |
 | `SOTC_VR_CUTSCENES` | cinema | `immersive` keeps cutscenes in the eyes |
-| `SOTC_VR_EYE_SIZE` | 1440 (launcher; 1024 to round 5) | square eye images |
+| `SOTC_VR_EYE_SIZE` | 1600 (launcher; 1440 in round 6, 1024 to round 5) | square eye images |
 | `SOTC_VR_FORCE_RENDER` | 0 | eyes in standby from a synthetic head, the game running |
 | `SOTC_VR_FORCE_HZ` | 72 | a forced run's own-clock eye rate between the runtime's standby frames |
 | `SOTC_VR_HEAD_PATH` | 0 | the scripted head (30 s cycle: still, smooth turns, sharp turns) |
@@ -256,7 +256,7 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VK_SYSMEM` | 1 (launcher) | `TU_DEBUG=sysmem`: Turnip draws every pass straight into memory; 0 leaves it to its autotune (round 6) |
 | `SOTC_VK_FOLD` | 1 | the per-layer clears of the eye targets taken as the next multiview pass's load ops (round 6) |
 | `SOTC_VK_PASS_LOG` | 0 | every n-th stereo frame, each rendering: what it draws into, how it opens, its programs and the pictures it reads (`[vk-plog]`) |
-| `SOTC_VR_SKY` | 0 | the sharper sky: `eye` the eyes' sky and fog from the background pass's own picture, `N` (512, 1024) the background drawn at N x N for it; 256 x 256 for the rest (round 7) |
+| `SOTC_VR_SKY` | 1024 (launcher; 0 without it) | the sharper sky: `eye` the eyes' sky and fog from the background pass's own picture, `N` (512, 1024) the background drawn at N x N for it; 256 x 256 for the rest (round 7) |
 | `SOTC_VR_SKY_CLEAR` | 0 | 1: the picture's colour cleared under the sky image anyway |
 | `SOTC_VR_SHADOW_BOX` | 1 | the soft shadow's darkening only over the shadow volumes' square on the screen |
 | `SOTC_VR_HUD_SKIP` | 1 | an empty HUD isn't drawn |
@@ -1156,8 +1156,9 @@ those (b3 and the final runs show it working).
 
 I tried to free GPU time at 1440 and 1600 with changes that don't change the picture (or that the user already
 okayed), then built a sharper sky as an option. The free GPU came to a few tenths of a millisecond, not enough for
-1600 to hold on its own, so 1440 stays the default. The sharper sky is the bigger news: drawn from a 1024 x 1024
-background it's much sharper on the far cliffs and also cheaper, and 1600 holds with it on.
+1600 to hold on its own. The sharper sky is the bigger news: drawn from a 1024 x 1024 background it's much sharper
+on the far cliffs and also cheaper, and 1600 holds with it on. The user took that: 1600 eyes with `SOTC_VR_SKY=1024`
+are the launcher's defaults now.
 
 ### What I tried for free GPU (forced runs at 1440 and 1600, `SOTC_VK_PASS_TIMES`)
 
@@ -1200,7 +1201,7 @@ package, T2 this round's defaults, E2 this round's with `SOTC_VR_SKY=1024`):
 The same pass with the same code moves by up to 20% from run to run (the fog 0.72 in X1 and 0.87 in T2, both at 903
 MHz most of the run), so a saving under about 0.2 ms only shows as the pass's own number across several runs.
 
-### The sharper sky (`SOTC_VR_SKY`, off by default)
+### The sharper sky (`SOTC_VR_SKY`, 1024 by default in the launcher)
 
 The eyes see the sky and the far scenery through the background pass: it's drawn at the eye size, reduced to
 256 x 256 (bgEnd's copy), and that's stretched back under the picture as the sky image and read by the fog, which
@@ -1247,10 +1248,18 @@ E3, E4).
 
 ### What's left
 
-- 1440 stays the default; no package this round. The cheaper sky clear and the shadow's square are in, with the
-  empty-HUD skip; the half-size fog and the map are built and off.
-- The user's trade: `SOTC_VR_SKY=1024` with `SOTC_VR_EYE_SIZE=1600` held the ride in both runs and is sharper both
-  near (the eye) and far (the sky and the cliffs). `SOTC_VR_SKY=eye` at 1440 is the sharpest sky and costs nothing.
+- The launcher's defaults are 1600 eyes and `SOTC_VR_SKY=1024` (`SOTC_VR_EYE_SIZE`, `SOTC_VR_SKY=0` in diag.env bring
+  back the old ones). The cheaper sky clear and the shadow's square are in, with the empty-HUD skip; the half-size
+  fog and the map are built and off. The final package (`package-sharp1-final`, celosia md5
+  71cf1185ac86277d75afaad357f05ece, built clean from dff2459) as it installs, no settings in diag.env: F1 68.5 to 68.7
+  eye frames a second, mean 68.7, ride windows 68.5 to 68.7, GPU 11.1 / 13.1 ms; F2 68.4 to 68.7, mean 68.7, ride
+  68.6, GPU 10.5 / 12.6. Steadiness in F2 0.024 / 0.033 / 0.094 still, 0.028 / 0.063 / 0.423 turning, 0.024 / 0.033 /
+  0.082 fast, as before; F1 read higher everywhere, repeated frames and a still head included (0.029 / 0.046 / 0.160
+  still, 0.033 / 0.067 / 0.408 turning, 0.030 / 0.047 / 0.195 fast), which points at the static points it sampled
+  on that run rather than the timing. The pixel check (K1, `SOTC_VK=check` every 900th stereo frame with those defaults): 2 078
+  passes in 59 frames (619 stereo passes in 8 frames, 591 HUD, 868 cinema), each layer 0 (1 997) or 1 LSB (142),
+  none over.
+- `SOTC_VR_SKY=eye` is the sharpest sky and costs nothing over today's, at 1440.
 - At 1600 the effects' full-size passes are what's left: the fog 0.87 ms an eye, the darkening with the glow composite
   0.55, the bloom composite 0.38, the sky image 0.21, the swapchain copies 0.23. They're blends and copies over most
   of the picture, bound by their writes; none of them has an obvious cut left that keeps the pixels.
