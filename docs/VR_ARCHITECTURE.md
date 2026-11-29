@@ -224,13 +224,13 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_HUD_DISTANCE`, `SOTC_VR_HUD_FOV` | 1.5 m, 50 degrees | the HUD plane |
 | `SOTC_VR_CINEMA_DISTANCE`, `SOTC_VR_CINEMA_WIDTH` | 3 m, 3.6 m | the cinema screen |
 | `SOTC_VR_CUTSCENES` | cinema | `immersive` keeps cutscenes in the eyes |
-| `SOTC_VR_EYE_SIZE` | 1024 (launcher) | square eye images |
+| `SOTC_VR_EYE_SIZE` | 1440 (launcher; 1024 to round 5) | square eye images |
 | `SOTC_VR_FORCE_RENDER` | 0 | eyes in standby from a synthetic head, the game running |
 | `SOTC_VR_FORCE_HZ` | 72 | a forced run's own-clock eye rate between the runtime's standby frames |
 | `SOTC_VR_HEAD_PATH` | 0 | the scripted head (30 s cycle: still, smooth turns, sharp turns) |
 | `SOTC_VR_DIAG_YAW`, `_PITCH`, `_YAW_LIST` | 0 | a fixed synthetic head, or yaws in turn (`0,45,90:6` six seconds each) |
 | `SOTC_VR_DUMP_EVERY`, `SOTC_VR_DUMP_DIR` | off | both eye images and the HUD as PPMs every n eye frames |
-| `SOTC_VR_STEADY` | off | the steadiness measure, a line per displayed frame |
+| `SOTC_VR_F1 0.026 / 0.035 / 0.104, 0.029 / 0.062 / 0.408, 0.025 / 0.034 / 0.076; F2 0.024 / 0.032 / 0.093, 0.028 / 0.061 / 0.428, 0.024 / 0.033 / 0.084; F4 (1280) 0.024 / 0.033 / 0.095, 0.028 / 0.063 / 0.378, 0.024 / 0.034 / 0.101; X1 (1600) 0.027 / 0.039 / 0.128, 0.031 / 0.061 / 0.397, 0.028 / 0.039 / 0.101. Round 5's f1 (1024) was 0.024 / 0.031 / 0.091, 0.027 / 0.058 / 0.455, 0.024 / 0.030 / 0.083: the same.` | off | the steadiness measure, a line per displayed frame |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
@@ -253,6 +253,10 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_FOVEATION_EYES`, `SOTC_VR_SAME_EYES` | | the one-eye A/B: `left` foveates the left eye only; both eyes the left eye's view |
 | `SOTC_VK_PASS_TIMES` | 0 | every rendering's GPU time by its place in the frame (`[vk-pass]`) |
 | `SOTC_VR_FOG_FAST`, `SOTC_VR_FX_DISCARD` | 1, 1 | the zFog's direct slice (2: checked against the loop), the unchanged blends skipped |
+| `SOTC_VK_SYSMEM` | 1 (launcher) | `TU_DEBUG=sysmem`: Turnip draws every pass straight into memory; 0 leaves it to its autotune (round 6) |
+| `SOTC_VK_FOLD` | 1 | the per-layer clears of the eye targets taken as the next multiview pass's load ops (round 6) |
+| `SOTC_VK_PASS_LOG` | 0 | every n-th stereo frame, each rendering: what it draws into, how it opens, its programs and the pictures it reads (`[vk-plog]`) |
+| `SOTC_RUNBUDGET118_KB`, `SOTC_RUNCOPY112_KB` | ~64 MB in VR (~7 MB flat), 1024 | the merged runs' copies: their room, and what a frame may copy (`[gl:runs]` every 600 frames) |
 
 A test run (forced render, a synthetic head, an input script or a run length) stops itself if the session goes visible
 or focused, and logs `[vr] SAFETY` three times. `[vr-perf]` every 10 s: eye frames a second, missed display frames,
@@ -292,7 +296,7 @@ the hook worker 3%. RSS about 400 MB.
 
 ### Steadiness
 
-`SOTC_VR_STEADY`, run rb (the scripted head, 30 s cycle: still, smooth turns at about 63 degrees a second, sharp
+`SOTC_VR_F1 0.026 / 0.035 / 0.104, 0.029 / 0.062 / 0.408, 0.025 / 0.034 / 0.076; F2 0.024 / 0.032 / 0.093, 0.028 / 0.061 / 0.428, 0.024 / 0.033 / 0.084; F4 (1280) 0.024 / 0.033 / 0.095, 0.028 / 0.063 / 0.378, 0.024 / 0.034 / 0.101; X1 (1600) 0.027 / 0.039 / 0.128, 0.031 / 0.061 / 0.397, 0.028 / 0.039 / 0.101. Round 5's f1 (1024) was 0.024 / 0.031 / 0.091, 0.027 / 0.058 / 0.455, 0.024 / 0.030 / 0.083: the same.`, run rb (the scripted head, 30 s cycle: still, smooth turns at about 63 degrees a second, sharp
 turns of 50 to 80 degrees in 0.3 s), 1024 eyes. Per displayed gameplay frame and eye, static points of the frame's
 world (8 corners of each of up to 24 kept, unskinned, non-sky meshes) as the eye shows them, against where they belong
 for the pose that eye goes out with, worked out on a different path (the frame camera's full 4x4 inverse and its view
@@ -993,6 +997,154 @@ a little up where the frame rate is down.
   without the losses (about 0.7 ms at 1280). And the world pass after the fog is draw-bound at 3 000 to 4 000 draws:
   fewer draws (more batching on Vulkan) is the bigger lever for a bigger eye.
 
+## A sharper eye: 1440 (round 6, 2026-11-29)
+
+1440 x 1440 eyes hold the stand-in's ceiling through the field ride now, so that's the default. The plan was one
+merged, tiled world pass. The measurements said Turnip's binning was the problem rather than the fix: what paid was
+the opposite of tiling (every pass drawn straight into memory) and a renderer bug that had stopped the far
+landscape's merged runs.
+
+### Where the eye time went (1280, the route with the ride)
+
+The stereo frame's renderings in order (`SOTC_VK_PASS_LOG`): the mirror's two clears and its multiview pass; the
+background's two clears and its multiview pass (sky and far scenery, 900 to 1 500 draws); two 256 x 256 copies of it
+(bgEnd's reduction); per eye a clear of the picture with the sky image stretched over it (round 5's "full-size copy
+with depth attached": it reads the 256 x 256 background, writes the picture and clears its depth and stencil); the
+picture's multiview pass (1 400 to 3 300 draws); the fog per eye; the rest of the world (110 to 150 draws); then the
+shadow's reduction from the picture's stencil, the glow layer, the darkening with the glow composite per eye, the
+bloom chain and its composite per eye. Most of these renderings end at a flush (the renderer hands each world pass
+to the GPU as soon as it's recorded).
+
+A Turnip trace (run a1, `s/tr2.py` lists the render passes in order) showed what the pass times couldn't: Turnip's
+autotune bins some of the big passes and not others, and not the same ones from run to run. Binned, a two-layer pass
+at 1280 gets 14 bins of 192 x 640, and its draws are replayed in every bin. The same passes by how Turnip ran them
+(`TU_DEBUG=gmem` forces binning, `sysmem` forbids it; runs b2 and b3, GPU ms a rendering, field windows):
+
+| Pass | Draws | Binned (b2) | Straight into memory (b3) |
+| --- | --- | --- | --- |
+| the background | 1 000 to 1 500 | 2.7 to 3.4 | 1.7 to 2.0 |
+| the picture | 1 900 to 3 100 | 4.3 to 5.7 | 2.3 to 3.2 |
+| the rest of the world | 120 to 150 | 1.1 to 1.5 | 0.4 to 0.6 |
+| the fog, per eye | 1 | 0.55 | 0.46 |
+
+Left to itself (a1, b1, the same route and size) it binned the background every time and the picture some of the
+time: the picture at 3 000 draws took 6.1 ms in a1 and 3.8 ms in b1. That's also the likeliest cause of round 4's
+odd slow windows.
+
+### Route 1: the merged, tiled world pass
+
+The per-layer clears are folded in. A clear of one layer of a two-layer eye target that draws nothing is held back,
+and the next rendering takes it as its load op, both layers alike for a multiview pass (`SOTC_VK_FOLD`; anything else
+that comes first gets the held clears as clear commands). It takes the mirror's and the background's clears (the picture's
+were already its sky renderings' load ops); in the field none were left over as commands. In the field (b1 against a1) that's the two clear renderings per target gone, and
+when the background is binned, its load of both layers.
+
+I didn't build the rest. The merged pass would hold the picture's 1 900 to 3 100 draws, and binned those cost 4.3 to
+5.7 ms against 2.3 to 3.2 drawn straight into memory. What a tile-resident pass saves is the fog's, the sky image's
+and the rest's own passes: about 0.9 + 0.35 + 0.4 ms at 1280 if all of it came free. So binned it'd be 0.4 to 1.5 ms
+slower than what it replaces, and worse at 1440 (more bins). Drawn straight into memory a merged pass saves only the
+boundaries, since the fog's and the sky's reads and writes go to memory either way. (The fog reads its own depth
+texel, `texelFetch` at the fragment, so in a merged pass it could read it as an input attachment through
+`VK_KHR_dynamic_rendering_local_read`.)
+
+So instead, `TU_DEBUG=sysmem` for the Vulkan VR title (the launcher; `SOTC_VK_SYSMEM=0` leaves it to the autotune).
+The `[vk] device` line logs it.
+
+The density map on top of that: a map forces its passes binned, so it adds back the binning these passes just lost.
+With far fewer draws binning costs less than it did, so the map came out about even
+rather than a loss (forced runs, level 2, the final package):
+
+| Run | Eye | Map | Eye frames a second | GPU mean / max | Mapped passes |
+| --- | --- | --- | --- | --- | --- |
+| F1, F2 | 1440 | none | 68.5 to 68.7 | 12.2 / 12.8, 11.2 / 12.5 | |
+| V1 | 1440 | the fixed map (no gaze) | 68.5 to 68.7 | 11.5 / 12.3 | 65% of the pixels shaded |
+| V2 | 1440 | gaze, injected and wandering | 68.5 to 68.7 | 11.8 / 12.9 | 43% |
+| X1 | 1600 | none | 66.5 to 68.7, mean 68.4 | 12.6 / 14.3 | |
+| X2 | 1600 | gaze, injected and wandering | 64.2 to 68.7, mean 67.2, 14 windows under 68 | 13.5 / 14.6 | 40% |
+
+Per pass the map saves fill (V1's picture pass 1.9 ms at 660 draws against F1's 2.5 at 860), but the passes it
+forces binned give it back. At 1440 it's within run to run noise, at 1600 a loss. So foveation stays off.
+
+### Route 3: the far landscape's draws
+
+`SOTC_GL_MERGE_STATS` (b3) said the draws weren't apart because of their matrices. Of the ~2 000 draws a frame that
+weren't merged into the one before them, 1 350 had the same texture, state and matrix as it, and only 3 to 24 had a
+different matrix. They should have been merged runs already. The renderer joins such runs from a copy of their
+vertices, and a frame may copy 1 MB of them; that count starts again in hitch112Frame, which the VR title's eye loop
+never calls. So once a session had copied 1 MB the copying stopped for good, and every run seen after that was drawn
+piece by piece. In the VR title the count now starts again each frame, and the copies get ~64 MB of room instead of
+~7 (they hold 20 to 33 MB in the field; `[gl:runs]` every 600 frames). Per-area buffers built at load weren't needed.
+
+In the field a game frame's ~5 200 draws are now drawn as ~1 800 (3 500 to 3 800 of them in merged runs), and the
+picture pass at 1440 went from 1 900 to 3 100 draws to 650 to 860.
+
+A merged run draws the same vertices in the same order, with the same state and matrix, as its pieces did one by
+one. On the same frame (run A1, `SOTC_VR_STEREO_AB=merge`: at each dump frame the eyes drawn two-pass as set and
+again with every merge off, from the same history, 1440): 0 to 106 pixels of 2 073 600 differ an eye (0 to 53 by
+more than 2, at most 25 levels), in five dump frames from the shrine to the field; the two-pass draw calls for both
+eyes 1 590 to 2 418 merged against 4 874 to 6 650 unmerged. The differing pixels are single pixels on the edges of
+alpha-tested grass tufts (`runs/pics/ab-009000-crop.png` in the round's scratch: merged, unmerged and the
+difference x16 at 1:1). The multiview picture against the two-pass one stayed 0 pixels in all of them.
+
+The field pictures: `runs/pics/before-after-*.png` (left P1, the runs drawn piece by piece with
+`SOTC_GL_MERGE_MODE=5`; right F2, the final package; the same eye frames, a few seconds apart on the route) and
+`runs/pics/F2-015000.png`, `F2-018000.png` (both eyes in the ride). The far landscape, the cliffs and the trees on the
+horizon are all there in both.
+
+### Route 2: half-size fog and soft shadow
+
+Not built. The soft shadow's inputs are already 320 x 320 (360 at 1440), and its full-size cost is the darkening blend
+itself (0.17 to 0.35 ms an eye), which half size can't remove. The fog's full-size blend would stay too; working the
+slice out at half size would save at most the difference between the fog (0.58 ms an eye at 1440) and a full-size
+composite of a small picture (the bloom's, 0.25 to 0.33): about 0.3 to 0.4 ms a stereo frame. With 1440 holding
+without it, the look stays.
+
+### Measured (forced render, the scripted head, the route with the ride, 330 s)
+
+Gameplay windows of 10 s; "ride" is the windows with over 1 500 world draws a game frame (`[vr-perf]`'s count, before
+merging). Stand-in ceiling about 68.5. GPU is `[vr-perf]`'s span a frame.
+
+| Run | Build | Eye | Eye frames a second (21 or 22 windows) | Ride windows | GPU mean / max | GPU temp |
+| --- | --- | --- | --- | --- | --- | --- |
+| a1 | round 5's package (autotune, runs stopped) | 1280 | 51.1 to 68.7, mean 64.5, 9 under 68 | 2, mean 54.2 | 13.4 / 18.6 | 42 to 68 C |
+| b3 | + `TU_DEBUG=sysmem` (runs stopped) | 1280 | 68.4 to 68.7, mean 68.6 | 4, mean 68.5 | 11.6 / 13.7 | 50 to 68 C |
+| c3 | the same | 1440 | 64.3 to 68.7, mean 67.6, 8 under 68 | 10, mean 66.4, min 64.3 | 13.4 / 14.7 | 49 to 77 C |
+| P1 | final, runs drawn piece by piece (`SOTC_GL_MERGE_MODE=5`) | 1440 | 67.7 to 68.7, mean 68.3, 2 under 68 | 8, mean 68.0 | 13.5 / 14.0 | 51 to 75 C |
+| F1 | final | 1440 | 68.6 to 68.7, mean 68.6 | 17, mean 68.6 | 12.2 / 12.8 | 47 to 77 C |
+| F2 | final (dumps every 3 000 eye frames) | 1440 | 68.5 to 68.7, mean 68.7 | 7, mean 68.7 | 11.2 / 12.5 | 51 to 72 C |
+| F3 | final | 1280 | 68.6 to 68.7, mean 68.7 | 3, mean 68.6 | 9.0 / 10.7 | 51 to 66 C |
+| F4 | final | 1280 | 68.6 to 68.8, mean 68.7 | 6, mean 68.6 | 8.8 / 10.5 | 49 to 64 C |
+| X1 | final | 1600 | 66.5 to 68.7, mean 68.4, 2 at 66.5 and 2 at 68.0 | 3, mean 68.4 | 12.6 / 14.3 | 50 to 73 C |
+| V1 | final, foveation level 2, the fixed map | 1440 | 68.5 to 68.7, mean 68.7 | 9, mean 68.6 | 11.5 / 12.3 | 50 to 73 C |
+
+Every run missed 0 frames (forced runs never do). Per rendering at 1440 in the field (F1, GPU ms): the background 2.1
+(650 draws), the sky image per eye 0.22, the picture 2.5 (860 draws), the fog per eye 0.58, the rest of the world
+0.48, the darkening with the glow composite per eye 0.65, the bloom composite per eye 0.31 to 0.34; renderings 10.3 ms
+a stereo frame in all.
+
+Steadiness (mean / 95th / max in degrees, still, turning, fast): F1 0.026 / 0.035 / 0.104, 0.029 / 0.062 / 0.408, 0.025 / 0.034 / 0.076; F2 0.024 / 0.032 / 0.093, 0.028 / 0.061 / 0.428, 0.024 / 0.033 / 0.084; F4 (1280) 0.024 / 0.033 / 0.095, 0.028 / 0.063 / 0.378, 0.024 / 0.034 / 0.101; X1 (1600) 0.027 / 0.039 / 0.128, 0.031 / 0.061 / 0.397, 0.028 / 0.039 / 0.101. Round 5's f1 (1024) was 0.024 / 0.031 / 0.091, 0.027 / 0.058 / 0.455, 0.024 / 0.030 / 0.083: the same.
+
+The pixel check (run K1, `SOTC_VK=check` every 900th stereo frame, the final package at 1440, the merged runs on both
+sides): 2 487 passes checked (717 stereo passes in 9 frames from the shrine to the field,
+864 HUD, 906 cinema), each one's layers 0 (2 405) or 1 LSB (151), none over. The merged runs were on throughout
+(`[gl:runs]`: 2 143 of 2 804 draws in merged runs at frame 13 200), so the shadow's copy of the run copies holds up
+too.
+
+`TU_DEBUG` on the Frame: SteamOS sets `TU_DEBUG_FILE`, and with `TU_DEBUG` set as well Turnip warns that the options
+it reads from that file at run time can't change while the title runs. `sysmem` is read at start, so it isn't one of
+those (b3 and the final runs show it working).
+
+### What's left
+
+- 1600 (run X1), the next size up: 66.5 to 68.7, two windows at 66.5 at the shrine and the steps (GPU 13.9 to 14.3 ms there) and two at 68.0 in the field. Not with headroom; the effects' full-size passes are what grow with it (the fog 0.72 ms an eye, the darkening 0.79).
+- The fog per eye is the biggest single effect pass at 1440 (0.58 ms); half size would take 0.3 to 0.4 ms a stereo
+  frame off, with the look change that was already agreed.
+- The background pass draws the sky and far scenery at the eye size only to reduce it to 256 x 256 (the sky image and
+  the fog both read the reduction). 2.1 ms at 1440. Drawing it at 512 x 512 would cost a fraction and change the
+  256 x 256 picture slightly (an even 2 x 2 average of what's drawn instead of 2 x 2 samples out of every 5 x 5 or so). That's a look question, so not done.
+- The density map: about even at 1440 now, a loss at 1600 (above). It'd want the background pass (the one that
+  gained in round 5) mapped on its own, which a per-pass choice could do.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1025,3 +1177,7 @@ a little up where the frame rate is down.
 | Vulkan draws and presents (`SOTC_VK=1`, vulkan_enable2), the default | vk1 | every stereo, HUD and cinema pass 0 or 1 LSB from GL (rC5); 66.6 to 68.7 and 56.8 to 68.6 eye frames a second against GL's 55.8 to 68.5 on the same route (rM1, rM2, rG1); the final package as installed by default (rFinal: 66.9 mean, one window at 31.0); the fall back to GL (rF1) | |
 | Eye-tracked foveation (density maps, gaze steering) | fov1, off by default | the full region identical to the reference eye in 9 one-eye A/B pairs, periphery 2 x 2 (p1); slower than none at 1280 in the ride (t2 against t3) | |
 | The zFog's direct slice, unchanged blends skipped | fov1 | 0 differing pixels in 18 checked dumps (p2); the fog 1.5 to 0.57 ms per eye at 1440 | |
+| Per-layer clears as the multiview passes' load ops | tile1 | every held clear in the field taken as a load op, none left as commands (b1) | |
+| Turnip in sysmem for the VR title (`TU_DEBUG=sysmem`) | tile1 | the big world passes 1.6 to 2 times cheaper than binned at 1280 (b2 against b3) | |
+| The far landscape's merged runs in VR | tile1 | ~5 200 draws a frame drawn as ~1 800 in the field, run copies 20 to 33 MB (c4) | |
+| 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

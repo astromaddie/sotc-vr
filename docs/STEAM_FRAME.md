@@ -203,7 +203,7 @@ From the settings table (`native_renderer::tuningItems`, the items marked Metal-
 ## The VR title (2026-11-28)
 
 The same package installs a second time as `SotCFrameVR` (app id 2994949721 on this Frame, per-app SteamVR refresh
-72 Hz). Its launcher turns VR on by the folder's name (`SOTC_VR=1`, 1024 x 1024 eyes) and plays from the flat title's
+72 Hz). Its launcher turns VR on by the folder's name (`SOTC_VR=1`, 1440 x 1440 eyes since round 6) and plays from the flat title's
 disc when its own play folder has none. docs/VR_ARCHITECTURE.md has the design and the numbers.
 
 ```sh
@@ -310,3 +310,21 @@ run), and full-size blends that leave a pixel as it is skip it. At 1440 that too
 in the same range as round 4's runs. Details and the per-pass numbers are in docs/VR_ARCHITECTURE.md. The final
 package is `~/build/sotc-frame/package-fov1-final`, celosia md5 159868d6c5e5a006356212f8bbc0e65b, built clean from
 a23bf81.
+
+## VR round 6: 1440 eyes (2026-11-29)
+
+The eye is 1440 x 1440 now (was 1024), and it holds the stand-in's 68.5 eye frames a second through the field ride.
+Two things paid for it, neither the merged tiled pass I set out to build:
+
+- Turnip's autotune bins some of the draw-heavy two-layer world passes, and binned they cost 1.6 to 2 times as much
+  as drawn straight into memory (the picture pass at 1280: 4.3 to 6.1 ms against 2.3 to 3.8). The launcher sets
+  `TU_DEBUG=sysmem` for the Vulkan VR title (`SOTC_VK_SYSMEM=0` in diag.env leaves it to the autotune). For the same
+  reason a merged tile-resident world pass would cost more than the passes it replaces, so it isn't built; the
+  per-layer clears are folded into the multiview passes' load ops, which is the part of it that pays either way.
+- The far landscape's merged runs had stopped: the renderer's per-frame copy count was only reset by the flat
+  render loop, so in the VR title the copies stopped after the first 1 MB and the field was drawn piece by piece.
+  Fixed for the VR title, with ~64 MB of room for the copies. The field's picture pass went from 1 900 to 3 100 draws
+  to 650 to 860.
+
+The numbers, the passes and the pictures are in docs/VR_ARCHITECTURE.md (round 6). The final package is
+`~/build/sotc-frame/package-tile1-final`, celosia md5 282353b76ce508e2dd0fee1cd8e752ac, built clean from 7cc7a18.
