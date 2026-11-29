@@ -28,6 +28,7 @@ namespace vkgl
         Shadow,
         Check,
         Timing, // a cost model: the world passes' draws on Vulkan only (GL draws the effects; the picture is wrong)
+        Present, // SOTC_VK=1: the session on Vulkan (XR_KHR_vulkan_enable2), every GL call of the renderer on Vulkan only
     };
     Mode mode();
     inline bool on() { return mode() != Mode::Off; }
@@ -112,6 +113,41 @@ namespace vkgl
     void DrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void *offset, GLsizei instances, GLuint base);
     // The GL entry points the GL path takes from glXGetProcAddress: the wrapped ones for those names.
     void *proc(const char *name, void *gl);
+
+    // Presenting (SOTC_VK=1): native_vr makes the Vulkan instance and device through the runtime with these.
+    struct XrVk
+    {
+        bool (*createInstance)(const void *instanceCreateInfo, void *getInstanceProcAddr, void **instance) = nullptr;
+        bool (*physicalDevice)(void *instance, void **physicalDevice) = nullptr;
+        bool (*createDevice)(void *physicalDevice, const void *deviceCreateInfo, void *getInstanceProcAddr, void **device) = nullptr;
+    };
+    bool present();
+    // The device for the session (false: the game runs flat on GL, SOTC_VK off).
+    bool initForXr(const XrVk &x, void **instance, void **physicalDevice, void **device, uint32_t *queueFamily);
+    // A swapchain image as a GL texture name the renderer draws into (RGBA8 views of an sRGB image, rows top down).
+    GLuint swapchainImage(uint64_t vkImage, uint32_t w, uint32_t h);
+    void swapchainUse(GLuint name, bool acquired); // after xrWaitSwapchainImage (true), before xrReleaseSwapchainImage (false)
+
+    GLsync FenceSync(GLenum condition, GLbitfield flags);
+    GLenum ClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout);
+    void DeleteSync(GLsync sync);
+    void Flush();
+    void Finish();
+    GLenum GetError();
+    void GenQueries(GLsizei n, GLuint *q);
+    void QueryCounter(GLuint q, GLenum target);
+    void GetQueryObjectuiv(GLuint q, GLenum pname, GLuint *v);
+    void GetQueryObjectui64v(GLuint q, GLenum pname, GLuint64 *v);
+    void *MapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access);
+    void ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *data);
+    void GetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void *data);
+    void PixelStorei(GLenum pname, GLint v);
+    GLenum CheckFramebufferStatus(GLenum target);
+    void GetShaderiv(GLuint s, GLenum pname, GLint *v);
+    void GetProgramiv(GLuint p, GLenum pname, GLint *v);
+    void CompileShader(GLuint s);
+    void GenVertexArrays(GLsizei n, GLuint *a);
+    void GetIntegerv(GLenum pname, GLint *v);
 }
 
 #if !defined(VKGL_NO_MACROS)
@@ -174,6 +210,26 @@ namespace vkgl
 #define glClear vkgl::Clear
 #define glDrawArrays vkgl::DrawArrays
 #define glDrawElements vkgl::DrawElements
+#define glFenceSync vkgl::FenceSync
+#define glClientWaitSync vkgl::ClientWaitSync
+#define glDeleteSync vkgl::DeleteSync
+#define glFlush vkgl::Flush
+#define glFinish vkgl::Finish
+#define glGetError vkgl::GetError
+#define glGenQueries vkgl::GenQueries
+#define glQueryCounter vkgl::QueryCounter
+#define glGetQueryObjectuiv vkgl::GetQueryObjectuiv
+#define glGetQueryObjectui64v vkgl::GetQueryObjectui64v
+#define glMapBufferRange vkgl::MapBufferRange
+#define glReadPixels vkgl::ReadPixels
+#define glGetTexImage vkgl::GetTexImage
+#define glPixelStorei vkgl::PixelStorei
+#define glCheckFramebufferStatus vkgl::CheckFramebufferStatus
+#define glGetShaderiv vkgl::GetShaderiv
+#define glGetProgramiv vkgl::GetProgramiv
+#define glCompileShader vkgl::CompileShader
+#define glGenVertexArrays vkgl::GenVertexArrays
+#define glGetIntegerv vkgl::GetIntegerv
 #endif
 
 #endif

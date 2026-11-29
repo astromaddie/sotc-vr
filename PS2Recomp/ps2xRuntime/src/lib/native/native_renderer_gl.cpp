@@ -7586,7 +7586,8 @@ void main()
 #define glUniform4fv(...) (vrBatchFlush(), vkgl::Uniform4fv(__VA_ARGS__))
 #undef glVertexAttribPointer
 #define glVertexAttribPointer(...) (vrBatchFlush(), vkgl::VertexAttribPointer(__VA_ARGS__))
-#define glReadPixels(...) (vrBatchFlush(), ::glReadPixels(__VA_ARGS__))
+#undef glReadPixels
+#define glReadPixels(...) (vrBatchFlush(), vkgl::ReadPixels(__VA_ARGS__))
 #undef glTexImage2D
 #define glTexImage2D(...) (vrBatchFlush(), vkgl::TexImage2D(__VA_ARGS__))
 #else
@@ -8713,6 +8714,7 @@ void main()
 #define glUniform4fv vkgl::Uniform4fv
 #define glVertexAttribPointer vkgl::VertexAttribPointer
 #define glTexImage2D vkgl::TexImage2D
+#define glReadPixels vkgl::ReadPixels
 #endif
 #endif
 
@@ -11531,10 +11533,21 @@ void main()
 #endif
             if (makeCurrent)
                 makeCurrent();
+#if defined(PS2X_VK)
+            // SOTC_VK=1: the session first (its Vulkan device comes from the runtime), then the renderer's objects go there.
+            if (native_vr::enabled() && vkgl::mode() == vkgl::Mode::Present)
+            {
+                m_vr = native_vr::start(m_eyeW, m_eyeH);
+                std::fprintf(stderr, "[vr] %s\n", m_vr ? "eye loop on the render thread, drawing on Vulkan" : "no OpenXR session: the game runs flat");
+            }
+            const bool vkStarted = m_vr;
+#else
+            const bool vkStarted = false;
+#endif
             const bool ok = !initThere || r->init();
 #if defined(PS2X_VR)
             // The VR title: the OpenXR session on this context (the eye loop below draws the eyes). No runtime: flat.
-            if (ok && native_vr::enabled())
+            if (ok && native_vr::enabled() && !vkStarted)
             {
                 m_vr = native_vr::start(m_eyeW, m_eyeH);
                 std::fprintf(stderr, "[vr] %s\n", m_vr ? "eye loop on the render thread" : "no OpenXR session: the game runs flat");

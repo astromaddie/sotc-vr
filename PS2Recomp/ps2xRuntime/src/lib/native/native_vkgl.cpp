@@ -59,7 +59,8 @@ namespace
     X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask)   \
     X(vkCmdSetStencilReference) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp)                        \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdClearAttachments)                 \
-    X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkDeviceWaitIdle)
+    X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkDeviceWaitIdle)          \
+    X(vkCreatePipelineCache) X(vkGetPipelineCacheData)
 #define VKGL_DECL(f) PFN_##f f = nullptr;
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
     PFN_vkCreateInstance vkCreateInstance = nullptr;
@@ -87,6 +88,9 @@ namespace
         VkBufferView bview = VK_NULL_HANDLE;
         uint64_t gen = 0;
         uint64_t seededPass = ~0ull;
+        uint32_t fastSlot[4] = {};
+        uint64_t fastEpoch[4] = {};
+        bool flipY = false, foreign = false; // an OpenXR swapchain image (not ours to free)
         bool rt = false; // drawn into (a framebuffer attachment): what a check seeds from GL
         std::vector<std::pair<uint64_t, int>> slots; // the bindless slots made for this name (key, kind)
     };
@@ -210,15 +214,16 @@ namespace
         VkPhysicalDeviceMemoryProperties memProps{};
         VkPhysicalDeviceProperties props{};
         VkCommandPool pool = VK_NULL_HANDLE;
-        std::array<Slot, 3> slots;
+        std::array<Slot, 16> slots;
         int cur = 0;
         bool recording = false;
         uint64_t serial = 0, completed = 0;
         VkDescriptorSetLayout setLayout0 = VK_NULL_HANDLE, setLayout1 = VK_NULL_HANDLE;
         VkDescriptorPool dpool = VK_NULL_HANDLE;
         VkDescriptorSet set0 = VK_NULL_HANDLE;
-        VkDescriptorSet set1[3] = {};
+        VkDescriptorSet set1[16] = {};
         VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipelineCache pipeCache = VK_NULL_HANDLE;
         std::unordered_map<uint64_t, VkSampler> samplers;
         std::unordered_map<uint64_t, Pipe> pipes;
         // bindless slots per kind
@@ -229,7 +234,7 @@ namespace
         VkBuffer zero = VK_NULL_HANDLE;
         VkDeviceMemory zeroMem = VK_NULL_HANDLE;
         uint32_t ringAlign = 256;
-        static constexpr uint32_t kRingBytes = 16u << 20;
+        static constexpr uint32_t kRingBytes = 4u << 20;
     };
 
     // ---- the shadow ----
@@ -248,6 +253,10 @@ namespace
     GLuint g_bufBind[8] = {};   // ARRAY, (ELEMENT in the VAO), TEXTURE_BUFFER, DRAW_INDIRECT, COPY_READ, COPY_WRITE, PIXEL_PACK, PIXEL_UNPACK
     GLuint g_curProgram = 0, g_curFbo = 0;
     uint32_t g_nextProgramId = 1;
+    GLuint g_nextName = 0x40000000u; // names made while GL is off
+    bool g_glOff = false;            // SOTC_VK=1 with the session on Vulkan: GL isn't called on the frame path at all
+    bool fwd() { return !g_glOff; }
+    GLint g_packRowLength = 0;
     Vk g;
 
     // GL's own entry points behind the wrapped proc'd ones
@@ -285,12 +294,13 @@ namespace
         VkStencilOp sops[2][3] = {};
         VkCompareOp scmp[2] = {};
         uint32_t extentW = 0, extentH = 0;
+        bool flipY = false;
     } g_rec;
     // stats
     struct Stats
     {
         double cpu = 0, cpuMax = 0, frameCpu = 0, gpu = 0, pipeMs = 0, progMs = 0;
-        uint64_t frames = 0, draws = 0, passes = 0, gpuFrames = 0, pipesMade = 0, progsMade = 0, progsFailed = 0, skipped = 0, uploads = 0, uploadBytes = 0;
+        uint64_t frames = 0, draws = 0, passes = 0, gpuFrames = 0, pipesMade = 0, progsMade = 0, progsCached = 0, progsFailed = 0, skipped = 0, uploads = 0, uploadBytes = 0;
         uint64_t checks = 0;
         std::map<std::string, uint64_t> skipWhy;
     } g_stats;
@@ -420,7 +430,7 @@ namespace
         g.recording = false;
         if (wait)
             retire(s);
-        g.cur = (g.cur + 1) % 3;
+        g.cur = (g.cur + 1) % static_cast<int>(g.slots.size());
     }
     uint8_t *stage(size_t bytes, VkBuffer &buf, VkDeviceSize &off)
     {
@@ -436,7 +446,7 @@ namespace
                 return p;
             }
         Slot::Chunk c;
-        c.size = std::max<size_t>(bytes, 16u << 20);
+        c.size = std::max<size_t>(bytes, 4u << 20);
         if (!makeBuffer(c.size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, c.buf, c.mem, &c.map))
             return nullptr;
         c.used = bytes;
@@ -464,11 +474,13 @@ namespace
     }
     bool isDepth(VkFormat f) { return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT; }
 
+    uint64_t g_imageEpoch = 1; // bumped whenever an image or slot goes (every texture's last slot then looked up again)
     void releaseSlots(Tex &t);
     void freeImage(Tex &t)
     {
+        ++g_imageEpoch;
         releaseSlots(t);
-        if (!t.image)
+        if (!t.image || t.foreign)
             return;
         VkImage im = t.image;
         VkDeviceMemory mem = t.mem;
@@ -679,6 +691,8 @@ namespace
             t->slots.push_back({key, 2});
             return s;
         }
+        if (t->fastEpoch[kind] == g_imageEpoch)
+            return t->fastSlot[kind];
         Tex *owner = nullptr;
         const VkImageView view = sampleViewOf(name, kind, owner);
         if (!view || !owner)
@@ -689,10 +703,14 @@ namespace
                              static_cast<uint64_t>(kind);
         auto it = g.slotOf.find(key);
         if (it != g.slotOf.end())
+        {
+            t->fastSlot[kind] = it->second, t->fastEpoch[kind] = g_imageEpoch;
             return it->second;
+        }
         const uint32_t s = allocSlot(kind);
         if (s == ~0u)
             return s;
+        t->fastSlot[kind] = s, t->fastEpoch[kind] = g_imageEpoch;
         VkDescriptorImageInfo ii{};
         ii.sampler = samplerFor(*t, owner->vkLevels);
         ii.imageView = view;
@@ -725,6 +743,16 @@ namespace
         t.slots.clear();
     }
 
+    uint64_t hashOf(const void *data, size_t n)
+    {
+        uint64_t h = 1469598103934665603ull;
+        const uint8_t *p = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < n; ++i)
+            h = (h ^ p[i]) * 1099511628211ull;
+        return h;
+    }
+    const std::string &cacheDir();
+    XrVk g_xr;
     bool init()
     {
         if (g.ready || g.failed)
@@ -743,9 +771,11 @@ namespace
         app.apiVersion = VK_API_VERSION_1_3;
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
-        if (!vkCreateInstance || vkCreateInstance(&ici, nullptr, &g.instance) != VK_SUCCESS)
+        const bool viaXr = g_xr.createInstance != nullptr;
+        if (viaXr ? !g_xr.createInstance(&ici, reinterpret_cast<void *>(vkGetInstanceProcAddr), reinterpret_cast<void **>(&g.instance))
+                  : (!vkCreateInstance || vkCreateInstance(&ici, nullptr, &g.instance) != VK_SUCCESS))
         {
-            std::fprintf(stderr, "[vk] vkCreateInstance failed: off\n");
+            std::fprintf(stderr, "[vk] the Vulkan instance wasn't made%s: off\n", viaXr ? " (through OpenXR)" : "");
             return false;
         }
 #define VKGL_LOADI(f) f = reinterpret_cast<PFN_##f>(vkGetInstanceProcAddr(g.instance, #f));
@@ -757,6 +787,8 @@ namespace
         std::vector<VkPhysicalDevice> devs(n);
         vkEnumeratePhysicalDevices(g.instance, &n, devs.data());
         g.phys = devs[0];
+        if (viaXr && !g_xr.physicalDevice(reinterpret_cast<void *>(g.instance), reinterpret_cast<void **>(&g.phys)))
+            return false;
         vkGetPhysicalDeviceProperties(g.phys, &g.props);
         vkGetPhysicalDeviceMemoryProperties(g.phys, &g.memProps);
         uint32_t qn = 0;
@@ -812,7 +844,10 @@ namespace
         dci.pQueueCreateInfos = &qi;
         dci.enabledExtensionCount = 1;
         dci.ppEnabledExtensionNames = dext;
-        const VkResult dr = vkCreateDevice(g.phys, &dci, nullptr, &g.dev);
+        const VkResult dr = viaXr ? (g_xr.createDevice(reinterpret_cast<void *>(g.phys), &dci, reinterpret_cast<void *>(vkGetInstanceProcAddr), reinterpret_cast<void **>(&g.dev))
+                                         ? VK_SUCCESS
+                                         : VK_ERROR_INITIALIZATION_FAILED)
+                                  : vkCreateDevice(g.phys, &dci, nullptr, &g.dev);
         if (dr != VK_SUCCESS)
         {
             std::fprintf(stderr, "[vk] vkCreateDevice failed (%d): off\n", static_cast<int>(dr));
@@ -861,10 +896,10 @@ namespace
             vkCreateDescriptorSetLayout(g.dev, &l1, nullptr, &g.setLayout1);
             VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, Vk::kCap[0] + Vk::kCap[1] + Vk::kCap[3]},
                                           {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, Vk::kCap[2]},
-                                          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3}};
+                                          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16}};
             VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             dp.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
-            dp.maxSets = 4;
+            dp.maxSets = 17;
             dp.poolSizeCount = 3;
             dp.pPoolSizes = ps;
             if (vkCreateDescriptorPool(g.dev, &dp, nullptr, &g.dpool) != VK_SUCCESS)
@@ -875,8 +910,10 @@ namespace
             da.pSetLayouts = &g.setLayout0;
             if (vkAllocateDescriptorSets(g.dev, &da, &g.set0) != VK_SUCCESS)
                 return false;
-            VkDescriptorSetLayout l3[3] = {g.setLayout1, g.setLayout1, g.setLayout1};
-            da.descriptorSetCount = 3;
+            VkDescriptorSetLayout l3[16];
+            for (VkDescriptorSetLayout &l : l3)
+                l = g.setLayout1;
+            da.descriptorSetCount = 16;
             da.pSetLayouts = l3;
             if (vkAllocateDescriptorSets(g.dev, &da, g.set1) != VK_SUCCESS)
                 return false;
@@ -889,7 +926,7 @@ namespace
             pl.pPushConstantRanges = &pc;
             vkCreatePipelineLayout(g.dev, &pl, nullptr, &g.layout);
         }
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < static_cast<int>(g.slots.size()); ++i)
         {
             Slot &s = g.slots[static_cast<size_t>(i)];
             VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -920,6 +957,27 @@ namespace
         const float z[4] = {0, 0, 0, 1};
         std::memcpy(zp, z, sizeof z);
         glslang::InitializeProcess();
+        {
+            // the pipelines' driver cache from the last run (made again from nothing when it doesn't fit this driver)
+            std::vector<uint8_t> d;
+            if (!cacheDir().empty())
+                if (FILE *f = std::fopen((cacheDir() + "/pipelines.bin").c_str(), "rb"))
+                {
+                    uint8_t buf[65536];
+                    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;)
+                        d.insert(d.end(), buf, buf + n);
+                    std::fclose(f);
+                }
+            VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            pc.initialDataSize = d.size();
+            pc.pInitialData = d.empty() ? nullptr : d.data();
+            if (vkCreatePipelineCache(g.dev, &pc, nullptr, &g.pipeCache) != VK_SUCCESS)
+            {
+                pc.initialDataSize = 0, pc.pInitialData = nullptr;
+                vkCreatePipelineCache(g.dev, &pc, nullptr, &g.pipeCache);
+            }
+            std::fprintf(stderr, "[vk] pipeline cache: %zu bytes from the last run\n", d.size());
+        }
         g.ready = true;
         g.failed = false;
         std::fprintf(stderr, "[vk] Vulkan on %s (API %u.%u.%u), the world passes replayed on it (%s)\n", g.props.deviceName, VK_API_VERSION_MAJOR(g.props.apiVersion),
@@ -990,6 +1048,7 @@ namespace
         s = replaceAll(s, "#extension GL_OVR_multiview2 : require", "#extension GL_EXT_multiview : require");
         s = replaceAll(s, "layout(num_views = 2) in;", "");
         s = replaceAll(s, "gl_ViewID_OVR", "gl_ViewIndex");
+        s = replaceAll(s, "gl_VertexID", "gl_VertexIndex"); // (the draws that read it start at vertex 0, as GL's)
         std::string defines;
         static const std::regex decl(R"(\n[ \t]*uniform[ \t]+(sampler2D|sampler2DArray|samplerBuffer|usampler2D)[ \t]+([^;]+);)");
         std::smatch m;
@@ -1089,6 +1148,132 @@ namespace
             return 4;
         }
     }
+    // ---- the disk caches (SOTC_VK_CACHE, default ~/.local/share/SotCFrameVR/vk-cache) ----
+    const std::string &cacheDir()
+    {
+        static const std::string dir = []
+        {
+            std::string d;
+            if (const char *e = std::getenv("SOTC_VK_CACHE"))
+                d = e;
+            else if (const char *h = std::getenv("HOME"))
+                d = std::string(h) + "/.local/share/SotCFrameVR/vk-cache";
+            if (!d.empty())
+                mkdir(d.c_str(), 0755);
+            return d;
+        }();
+        return dir;
+    }
+    std::string cachePath(uint64_t key)
+    {
+        char b[40];
+        std::snprintf(b, sizeof b, "/%016llx.spv", static_cast<unsigned long long>(key));
+        return cacheDir() + b;
+    }
+    bool readFile(const std::string &path, std::vector<uint8_t> &d)
+    {
+        FILE *f = std::fopen(path.c_str(), "rb");
+        if (!f)
+            return false;
+        uint8_t buf[65536];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;)
+            d.insert(d.end(), buf, buf + n);
+        std::fclose(f);
+        return true;
+    }
+    void writeFile(const std::string &path, const std::vector<uint8_t> &d)
+    {
+        const std::string tmp = path + ".part";
+        if (FILE *f = std::fopen(tmp.c_str(), "wb"))
+        {
+            const bool good = std::fwrite(d.data(), 1, d.size(), f) == d.size();
+            std::fclose(f);
+            if (good)
+                std::rename(tmp.c_str(), path.c_str());
+        }
+    }
+    bool loadCached(uint64_t key, Program &p)
+    {
+        std::vector<uint8_t> d;
+        if (cacheDir().empty() || !readFile(cachePath(key), d))
+            return false;
+        size_t at = 0;
+        auto u32 = [&](uint32_t &v)
+        {
+            if (at + 4 > d.size())
+                return false;
+            std::memcpy(&v, &d[at], 4);
+            at += 4;
+            return true;
+        };
+        uint32_t magic = 0, n = 0, block = 0;
+        if (!u32(magic) || magic != 0x4C474B56u || !u32(block) || !u32(n))
+            return false;
+        std::vector<Uni> unis(n);
+        for (Uni &x : unis)
+        {
+            uint32_t len = 0, o = 0, st = 0, c = 0, cm = 0;
+            if (!u32(len) || at + len > d.size())
+                return false;
+            x.name.assign(reinterpret_cast<const char *>(&d[at]), len);
+            at += len;
+            if (!u32(o) || !u32(st) || !u32(c) || !u32(cm))
+                return false;
+            x.offset = static_cast<int>(o), x.stride = static_cast<int>(st), x.count = static_cast<int>(c), x.comps = static_cast<int>(cm);
+        }
+        std::vector<unsigned int> spv[2];
+        for (auto &v : spv)
+        {
+            uint32_t words = 0;
+            if (!u32(words) || at + words * 4ull > d.size())
+                return false;
+            v.resize(words);
+            std::memcpy(v.data(), &d[at], words * 4ull);
+            at += words * 4ull;
+        }
+        p.unis = std::move(unis);
+        p.blockSize = block;
+        p.vs = module(spv[0]);
+        p.fs = module(spv[1]);
+        return p.vs && p.fs;
+    }
+    void saveCached(uint64_t key, const Program &p, const std::vector<unsigned int> spv[2])
+    {
+        if (cacheDir().empty())
+            return;
+        std::vector<uint8_t> d;
+        auto u32 = [&](uint32_t v)
+        {
+            const uint8_t *b = reinterpret_cast<const uint8_t *>(&v);
+            d.insert(d.end(), b, b + 4);
+        };
+        u32(0x4C474B56u);
+        u32(p.blockSize);
+        u32(static_cast<uint32_t>(p.unis.size()));
+        for (const Uni &x : p.unis)
+        {
+            u32(static_cast<uint32_t>(x.name.size()));
+            d.insert(d.end(), x.name.begin(), x.name.end());
+            u32(static_cast<uint32_t>(x.offset)), u32(static_cast<uint32_t>(x.stride)), u32(static_cast<uint32_t>(x.count)), u32(static_cast<uint32_t>(x.comps));
+        }
+        for (int i = 0; i < 2; ++i)
+        {
+            u32(static_cast<uint32_t>(spv[i].size()));
+            const uint8_t *b = reinterpret_cast<const uint8_t *>(spv[i].data());
+            d.insert(d.end(), b, b + spv[i].size() * 4u);
+        }
+        writeFile(cachePath(key), d);
+    }
+    void savePipelineCache()
+    {
+        if (!g.pipeCache || cacheDir().empty())
+            return;
+        size_t n = 0;
+        vkGetPipelineCacheData(g.dev, g.pipeCache, &n, nullptr);
+        std::vector<uint8_t> d(n);
+        if (n && vkGetPipelineCacheData(g.dev, g.pipeCache, &n, d.data()) == VK_SUCCESS)
+            writeFile(cacheDir() + "/pipelines.bin", d);
+    }
     bool build(GLuint name, Program &p)
     {
         if (p.vk)
@@ -1167,6 +1352,23 @@ namespace
             place(v2, true);
             place(f2, false);
         }
+        // the vertex inputs (every one has its location in the sources)
+        p.inputs.clear();
+        static const std::regex in(R"(layout\(location = ([0-9]+)\) in ([a-z0-9]+) )");
+        for (std::sregex_iterator it(v2.begin(), v2.end(), in), end; it != end; ++it)
+            p.inputs.push_back({std::atoi((*it)[1].str().c_str()), (*it)[2].str()[0] == 'u' || (*it)[2].str()[0] == 'i'});
+        // SPIR-V and the uniform layout from the disk cache when these exact sources were built before
+        const uint64_t key = hashOf(v2.data(), v2.size()) * 31u ^ hashOf(f2.data(), f2.size());
+        if (loadCached(key, p))
+        {
+            p.block.assign(p.blockSize, 0);
+            p.dirty = true;
+            p.vk = 1;
+            p.id = g_nextProgramId++;
+            ++g_stats.progsCached;
+            g_stats.progMs += (nowS() - t0) * 1e3;
+            return true;
+        }
         glslang::TShader vsh(EShLangVertex), fsh(EShLangFragment);
         glslang::TShader *sh[2] = {&vsh, &fsh};
         const std::string *src[2] = {&v2, &f2};
@@ -1234,11 +1436,6 @@ namespace
         }
         p.block.assign(p.blockSize, 0);
         p.dirty = true;
-        // the vertex inputs (every one has its location in the sources)
-        p.inputs.clear();
-        static const std::regex in(R"(layout\(location = ([0-9]+)\) in ([a-z0-9]+) )");
-        for (std::sregex_iterator it(v2.begin(), v2.end(), in), end; it != end; ++it)
-            p.inputs.push_back({std::atoi((*it)[1].str().c_str()), (*it)[2].str()[0] == 'u' || (*it)[2].str()[0] == 'i'});
         std::vector<unsigned int> spv[2];
         glslang::SpvOptions opt;
         opt.disableOptimizer = true;
@@ -1248,6 +1445,7 @@ namespace
         p.fs = module(spv[1]);
         if (!p.vs || !p.fs)
             return false;
+        saveCached(key, p, spv);
         p.vk = 1;
         p.id = g_nextProgramId++;
         ++g_stats.progsMade;
@@ -1398,14 +1596,6 @@ namespace
         uint32_t blend, bsrc, bdst, bsrcA, bdstA, beq, beqA, cmask;
         uint32_t vfmt[8], vstride[8], vrate[8];
     };
-    uint64_t hashOf(const void *data, size_t n)
-    {
-        uint64_t h = 1469598103934665603ull;
-        const uint8_t *p = static_cast<const uint8_t *>(data);
-        for (size_t i = 0; i < n; ++i)
-            h = (h ^ p[i]) * 1099511628211ull;
-        return h;
-    }
     VkPipeline pipeFor(const PipeKey &k, Program &p)
     {
         const uint64_t h = hashOf(&k, sizeof k);
@@ -1493,7 +1683,7 @@ namespace
         pi.pDynamicState = &dy;
         pi.layout = g.layout;
         VkPipeline pipe = VK_NULL_HANDLE;
-        const VkResult r = vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe);
+        const VkResult r = vkCreateGraphicsPipelines(g.dev, g.pipeCache, 1, &pi, nullptr, &pipe);
         if (r != VK_SUCCESS)
             std::fprintf(stderr, "[vk] pipeline for program %u didn't build (%d)\n", k.program, static_cast<int>(r));
         g.pipes[h].p = pipe;
@@ -1707,6 +1897,12 @@ namespace
             o->attachView = makeView(o->image, o->fmt, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1, aspect);
         return o->attachView;
     }
+    // A clear that opens a rendering: done by its load ops (no load of what's there, no clear pass after it).
+    struct BeginClear
+    {
+        bool color = false, depth = false, stencil = false, used = false;
+        VkClearValue c{}, ds{};
+    } g_beginClear;
     bool beginRendering(uint32_t &viewMask, VkFormat &cf, VkFormat &df)
     {
         const Fbo &fb = g_fbo[g_curFbo];
@@ -1745,6 +1941,14 @@ namespace
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         da = ca;
         da.imageView = dv;
+        VkRenderingAttachmentInfo sa = da;
+        if (g_beginClear.color)
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, ca.clearValue = g_beginClear.c;
+        if (g_beginClear.depth)
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, da.clearValue = g_beginClear.ds;
+        if (g_beginClear.stencil)
+            sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, sa.clearValue = g_beginClear.ds;
+        g_beginClear.used = true;
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {w, h}};
         ri.layerCount = viewMask ? 1u : 1u;
@@ -1752,11 +1956,15 @@ namespace
         ri.colorAttachmentCount = cv ? 1u : 0u;
         ri.pColorAttachments = &ca;
         ri.pDepthAttachment = dv ? &da : nullptr;
-        ri.pStencilAttachment = dv ? &da : nullptr;
+        ri.pStencilAttachment = dv ? &sa : nullptr;
         vkCmdBeginRendering(cmd(), &ri);
         g_rec.rendering = true;
         g_rec.fbo = g_curFbo;
         g_rec.extentW = w, g_rec.extentH = h;
+        {
+            const Tex *ct = fb.color ? texOf(fb.color) : nullptr;
+            g_rec.flipY = ct && ct->flipY;
+        }
         g_rec.pipe = VK_NULL_HANDLE;
         g_rec.dyn = 0;
         g_rec.ib = VK_NULL_HANDLE;
@@ -1771,7 +1979,31 @@ namespace
         scopeFor(g_curFbo);
         uint32_t vm = 0;
         VkFormat cf, df;
-        if (!beginRendering(vm, cf, df))
+        if (!(g_rec.rendering && g_rec.fbo == g_curFbo))
+        {
+            // opening the rendering: the clear as its load ops
+            const bool cm = g_st.cmask[0] && g_st.cmask[1] && g_st.cmask[2] && g_st.cmask[3];
+            g_beginClear = BeginClear{};
+            g_beginClear.color = (mask & GL_COLOR_BUFFER_BIT) && cm;
+            g_beginClear.depth = (mask & GL_DEPTH_BUFFER_BIT) && g_st.depthMask;
+            g_beginClear.stencil = (mask & GL_STENCIL_BUFFER_BIT) && (g_st.swrite[0] & 0xFFu) == 0xFFu;
+            std::memcpy(g_beginClear.c.color.float32, g_st.clearColor, sizeof(float) * 4);
+            g_beginClear.ds.depthStencil = {static_cast<float>(g_st.clearDepth), static_cast<uint32_t>(g_st.clearStencil)};
+            const bool ok = beginRendering(vm, cf, df);
+            const bool used = g_beginClear.used;
+            const BeginClear done = g_beginClear;
+            g_beginClear = BeginClear{};
+            if (!ok)
+                return;
+            if (used)
+            {
+                // what the load ops couldn't do (a masked colour, a stencil under a write mask) as before
+                mask &= ~((done.color ? GL_COLOR_BUFFER_BIT : 0u) | (done.depth ? GL_DEPTH_BUFFER_BIT : 0u) | (done.stencil ? GL_STENCIL_BUFFER_BIT : 0u));
+                if (!mask)
+                    return;
+            }
+        }
+        else if (!beginRendering(vm, cf, df))
             return;
         VkClearAttachment c[2]{};
         uint32_t n = 0;
@@ -1889,7 +2121,10 @@ namespace
             vo[loc] = a.offset;
             bi->second.lastUse = g.serial;
         }
-        const VkPipeline pipe = pipeFor(k, *p);
+        static PipeKey lastKey{};
+        static VkPipeline lastPipe = VK_NULL_HANDLE;
+        const VkPipeline pipe = lastPipe && std::memcmp(&k, &lastKey, sizeof k) == 0 ? lastPipe : pipeFor(k, *p);
+        lastKey = k, lastPipe = pipe;
         if (!pipe)
         {
             skip("no pipeline");
@@ -1931,6 +2166,11 @@ namespace
         }
         // dynamic state
         VkViewport vp{static_cast<float>(g_st.vp[0]), static_cast<float>(g_st.vp[1]), static_cast<float>(g_st.vp[2]), static_cast<float>(g_st.vp[3]), 0.0f, 1.0f};
+        {
+            // a swapchain image: GL's rows from the bottom, so the picture goes in turned over
+            if (g_rec.flipY)
+                vp.y = static_cast<float>(g_rec.extentH) - vp.y, vp.height = -vp.height;
+        }
         const bool fresh = g_rec.dyn == 0;
         if (fresh || std::memcmp(&vp, &g_rec.vp, sizeof vp) != 0)
         {
@@ -2002,7 +2242,7 @@ namespace
         static const bool world = std::getenv("SOTC_VK_SCOPE") && std::strcmp(std::getenv("SOTC_VK_SCOPE"), "world") == 0;
         return !world;
     }
-    bool capturing() { return g.ready && g_inFrame && (g_inPass || frameScope()); }
+    bool capturing() { return g.ready && (g_glOff || (g_inFrame && (g_inPass || frameScope()))); }
     // A new pass when the framebuffer changes (before anything of it is resolved or seeded).
     void scopeFor(GLuint fbo)
     {
@@ -2032,14 +2272,17 @@ Mode mode()
         const char *e = std::getenv("SOTC_VK");
         if (e && std::strcmp(e, "check") == 0)
             g_mode = Mode::Check;
-        else if (e && (std::strcmp(e, "shadow") == 0 || std::strcmp(e, "1") == 0))
+        else if (e && std::strcmp(e, "shadow") == 0)
             g_mode = Mode::Shadow;
         else if (e && std::strcmp(e, "timing") == 0)
             g_mode = Mode::Timing;
+        else if (e && std::strcmp(e, "1") == 0)
+            g_mode = Mode::Present;
         if (g_mode != Mode::Off)
         {
-            std::fprintf(stderr, "[vk] SOTC_VK=%s: the stereo world passes replayed on Vulkan too\n", e);
-            init();
+            std::fprintf(stderr, "[vk] SOTC_VK=%s: %s\n", e, g_mode == Mode::Present ? "the eyes drawn and presented on Vulkan" : "the stereo render replayed on Vulkan too");
+            if (g_mode != Mode::Present)
+                init(); // (presenting: the device comes from the OpenXR runtime, initForXr)
         }
     }
     return g_mode;
@@ -2141,11 +2384,13 @@ void report()
         why += " " + k + ": " + std::to_string(v) + ";";
     std::fprintf(stderr,
                  "[vk] %llu stereo frames: %.0f draws and %.1f passes a frame on Vulkan, its CPU %.2f ms a frame (max %.2f), GPU %.2f ms a frame; "
-                 "%llu programs (%.0f ms, %llu failed), %llu pipelines (%.0f ms), %zu textures, %zu buffers; %llu draws not replayed%s\n",
+                 "%llu programs (%.0f ms, %llu from the cache, %llu failed), %llu pipelines (%.0f ms), %zu textures, %zu buffers; %llu draws not replayed%s\n",
                  static_cast<unsigned long long>(g_stats.frames), g_stats.draws / f, g_stats.passes / f, g_stats.cpu * 1e3 / f, g_stats.cpuMax * 1e3,
                  g_stats.gpuFrames ? g_stats.gpu / g_stats.gpuFrames : 0.0, static_cast<unsigned long long>(g_stats.progsMade), g_stats.progMs,
-                 static_cast<unsigned long long>(g_stats.progsFailed), static_cast<unsigned long long>(g_stats.pipesMade), g_stats.pipeMs, g_tex.size(), g_buf.size(),
+                 static_cast<unsigned long long>(g_stats.progsCached), static_cast<unsigned long long>(g_stats.progsFailed), static_cast<unsigned long long>(g_stats.pipesMade), g_stats.pipeMs, g_tex.size(), g_buf.size(),
                  static_cast<unsigned long long>(g_stats.skipped), why.c_str());
+    if (g_stats.pipesMade)
+        savePipelineCache(); // (a run can end at any time: what was made so far is kept)
     const auto keep = g_stats.skipWhy;
     g_stats = Stats{};
     for (auto &[k, v] : keep)
@@ -2155,14 +2400,17 @@ void report()
 // ---- the wrappers ----
 void GenTextures(GLsizei n, GLuint *t)
 {
-    ::glGenTextures(n, t);
+    if (fwd()) ::glGenTextures(n, t);
+    else
+        for (GLsizei i = 0; i < n; ++i)
+            t[i] = g_nextName++;
     if (on())
         for (GLsizei i = 0; i < n; ++i)
             g_tex[t[i]] = Tex{};
 }
 void DeleteTextures(GLsizei n, const GLuint *t)
 {
-    ::glDeleteTextures(n, t);
+    if (fwd()) ::glDeleteTextures(n, t);
     if (!on())
         return;
     for (GLsizei i = 0; i < n; ++i)
@@ -2187,7 +2435,7 @@ void DeleteTextures(GLsizei n, const GLuint *t)
 }
 void BindTexture(GLenum target, GLuint t)
 {
-    ::glBindTexture(target, t);
+    if (fwd()) ::glBindTexture(target, t);
     if (!on())
         return;
     const int k = target == GL_TEXTURE_2D_ARRAY ? 1 : target == GL_TEXTURE_BUFFER ? 2 : 0;
@@ -2202,7 +2450,7 @@ void BindTexture(GLenum target, GLuint t)
 }
 void ActiveTexture(GLenum unit)
 {
-    ::glActiveTexture(unit);
+    if (fwd()) ::glActiveTexture(unit);
     g_unit = unit - GL_TEXTURE0;
 }
 static Tex *boundTex(GLenum target)
@@ -2239,7 +2487,7 @@ static void uploadLevel(Tex &t, GLint level, GLint x, GLint y, GLsizei w, GLsize
 }
 void TexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *data)
 {
-    ::glTexImage2D(target, level, internal, w, h, border, format, type, data);
+    if (fwd()) ::glTexImage2D(target, level, internal, w, h, border, format, type, data);
     if (!on() || target != GL_TEXTURE_2D)
         return;
     Tex *t = boundTex(target);
@@ -2270,7 +2518,7 @@ void TexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h
 }
 void TexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data)
 {
-    ::glTexSubImage2D(target, level, x, y, w, h, format, type, data);
+    if (fwd()) ::glTexSubImage2D(target, level, x, y, w, h, format, type, data);
     if (!on() || target != GL_TEXTURE_2D)
         return;
     if (Tex *t = boundTex(target))
@@ -2279,12 +2527,14 @@ void TexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsi
 }
 void TexParameteri(GLenum target, GLenum pname, GLint value)
 {
-    ::glTexParameteri(target, pname, value);
+    if (fwd()) ::glTexParameteri(target, pname, value);
     if (!on())
         return;
     Tex *t = boundTex(target);
     if (!t)
         return;
+    for (uint64_t &e : t->fastEpoch)
+        e = 0;
     switch (pname)
     {
     case GL_TEXTURE_MIN_FILTER: t->minF = value; break;
@@ -2298,7 +2548,7 @@ void TexParameteri(GLenum target, GLenum pname, GLint value)
 }
 void TexBuffer(GLenum target, GLenum internal, GLuint buffer)
 {
-    ::glTexBuffer(target, internal, buffer);
+    if (fwd()) ::glTexBuffer(target, internal, buffer);
     if (!on())
         return;
     if (Tex *t = boundTex(target))
@@ -2306,7 +2556,7 @@ void TexBuffer(GLenum target, GLenum internal, GLuint buffer)
 }
 void TexStorage3D(GLenum target, GLsizei levels, GLenum internal, GLsizei w, GLsizei h, GLsizei d)
 {
-    g_glTexStorage3D(target, levels, internal, w, h, d);
+    if (fwd()) g_glTexStorage3D(target, levels, internal, w, h, d);
     if (!on())
         return;
     if (Tex *t = boundTex(target))
@@ -2319,7 +2569,7 @@ void TexStorage3D(GLenum target, GLsizei levels, GLenum internal, GLsizei w, GLs
 }
 void TextureView(GLuint view, GLenum target, GLuint orig, GLenum internal, GLuint minLevel, GLuint levels, GLuint minLayer, GLuint layers)
 {
-    g_glTextureView(view, target, orig, internal, minLevel, levels, minLayer, layers);
+    if (fwd()) g_glTextureView(view, target, orig, internal, minLevel, levels, minLayer, layers);
     if (!on())
         return;
     Tex &t = g_tex[view];
@@ -2328,14 +2578,17 @@ void TextureView(GLuint view, GLenum target, GLuint orig, GLenum internal, GLuin
 }
 void GenBuffers(GLsizei n, GLuint *b)
 {
-    ::glGenBuffers(n, b);
+    if (fwd()) ::glGenBuffers(n, b);
+    else
+        for (GLsizei i = 0; i < n; ++i)
+            b[i] = g_nextName++;
     if (on())
         for (GLsizei i = 0; i < n; ++i)
             g_buf[b[i]] = Buf{};
 }
 void DeleteBuffers(GLsizei n, const GLuint *b)
 {
-    ::glDeleteBuffers(n, b);
+    if (fwd()) ::glDeleteBuffers(n, b);
     if (!on())
         return;
     for (GLsizei i = 0; i < n; ++i)
@@ -2350,7 +2603,7 @@ void DeleteBuffers(GLsizei n, const GLuint *b)
 }
 void BindBuffer(GLenum target, GLuint b)
 {
-    ::glBindBuffer(target, b);
+    if (fwd()) ::glBindBuffer(target, b);
     if (!on())
         return;
     if (target == GL_ARRAY_BUFFER)
@@ -2368,7 +2621,7 @@ void BindBuffer(GLenum target, GLuint b)
 // bytes are copied on the CPU, in GL's order.
 void CopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size)
 {
-    ::glCopyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
+    if (fwd()) ::glCopyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
     if (!on())
         return;
     Buf *from = bufBound(readTarget), *to = bufBound(writeTarget);
@@ -2381,7 +2634,7 @@ void CopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffse
 }
 void BufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage)
 {
-    ::glBufferData(target, size, data, usage);
+    if (fwd()) ::glBufferData(target, size, data, usage);
     if (!on() || !init())
         return;
     Buf *b = bufBound(target);
@@ -2395,7 +2648,7 @@ void BufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage)
 }
 void BufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data)
 {
-    ::glBufferSubData(target, offset, size, data);
+    if (fwd()) ::glBufferSubData(target, offset, size, data);
     if (!on())
         return;
     Buf *b = bufBound(target);
@@ -2404,7 +2657,7 @@ void BufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *
 }
 void BufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags)
 {
-    g_glBufferStorage(target, size, data, flags);
+    if (fwd()) g_glBufferStorage(target, size, data, flags);
     if (!on() || !init())
         return;
     if (Buf *b = bufBound(target))
@@ -2416,27 +2669,30 @@ void BufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfield 
 }
 void GenFramebuffers(GLsizei n, GLuint *f)
 {
-    ::glGenFramebuffers(n, f);
+    if (fwd()) ::glGenFramebuffers(n, f);
+    else
+        for (GLsizei i = 0; i < n; ++i)
+            f[i] = g_nextName++;
     if (on())
         for (GLsizei i = 0; i < n; ++i)
             g_fbo[f[i]] = Fbo{};
 }
 void DeleteFramebuffers(GLsizei n, const GLuint *f)
 {
-    ::glDeleteFramebuffers(n, f);
+    if (fwd()) ::glDeleteFramebuffers(n, f);
     if (on())
         for (GLsizei i = 0; i < n; ++i)
             g_fbo.erase(f[i]);
 }
 void BindFramebuffer(GLenum target, GLuint f)
 {
-    ::glBindFramebuffer(target, f);
+    if (fwd()) ::glBindFramebuffer(target, f);
     if (on() && (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER))
         g_curFbo = f;
 }
 void FramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint t, GLint level)
 {
-    ::glFramebufferTexture2D(target, attachment, textarget, t, level);
+    if (fwd()) ::glFramebufferTexture2D(target, attachment, textarget, t, level);
     if (!on())
         return;
     Fbo &f = g_fbo[g_curFbo];
@@ -2449,7 +2705,7 @@ void FramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GL
 }
 void FramebufferTextureMultiview(GLenum target, GLenum attachment, GLuint t, GLint level, GLint baseView, GLsizei views)
 {
-    g_glFbMultiview(target, attachment, t, level, baseView, views);
+    if (fwd()) g_glFbMultiview(target, attachment, t, level, baseView, views);
     if (!on())
         return;
     Fbo &f = g_fbo[g_curFbo];
@@ -2462,14 +2718,14 @@ void FramebufferTextureMultiview(GLenum target, GLenum attachment, GLuint t, GLi
 }
 GLuint CreateShader(GLenum type)
 {
-    const GLuint s = ::glCreateShader(type);
+    const GLuint s = fwd() ? ::glCreateShader(type) : g_nextName++;
     if (on())
         g_shader[s].type = type;
     return s;
 }
 void ShaderSource(GLuint s, GLsizei count, const GLchar *const *strings, const GLint *lengths)
 {
-    ::glShaderSource(s, count, strings, lengths);
+    if (fwd()) ::glShaderSource(s, count, strings, lengths);
     if (!on())
         return;
     std::string src;
@@ -2479,33 +2735,57 @@ void ShaderSource(GLuint s, GLsizei count, const GLchar *const *strings, const G
 }
 GLuint CreateProgram()
 {
-    const GLuint p = ::glCreateProgram();
+    const GLuint p = fwd() ? ::glCreateProgram() : g_nextName++;
     if (on())
         g_prog[p] = Program{};
     return p;
 }
 void AttachShader(GLuint p, GLuint s)
 {
-    ::glAttachShader(p, s);
+    if (fwd()) ::glAttachShader(p, s);
     if (on())
         g_prog[p].shaders.push_back(s);
 }
 void BindAttribLocation(GLuint p, GLuint index, const GLchar *name)
 {
-    ::glBindAttribLocation(p, index, name);
+    if (fwd()) ::glBindAttribLocation(p, index, name);
 }
 void LinkProgram(GLuint p)
 {
-    ::glLinkProgram(p);
+    if (fwd()) ::glLinkProgram(p);
+    else if (on() && g.ready)
+    {
+        // GL off: compiled now (so the locations come from what the program really reads, as GL's do)
+        auto it = g_prog.find(p);
+        if (it != g_prog.end())
+            build(p, it->second);
+    }
 }
 void UseProgram(GLuint p)
 {
-    ::glUseProgram(p);
+    if (fwd()) ::glUseProgram(p);
     g_curProgram = p;
 }
 GLint GetUniformLocation(GLuint p, const GLchar *name)
 {
-    const GLint loc = ::glGetUniformLocation(p, name);
+    GLint loc = -1;
+    if (fwd())
+        loc = ::glGetUniformLocation(p, name);
+    else
+    {
+        // a location of our own for each uniform the program reads (arrays: 256 apart), -1 for one it doesn't
+        std::string n = name;
+        const size_t br = n.find('[');
+        if (br != std::string::npos)
+            n.resize(br);
+        Program &pr = g_prog[p];
+        for (size_t i = 0; i < pr.unis.size() && loc < 0; ++i)
+            if (pr.unis[i].name == n)
+                loc = static_cast<GLint>((i + 1u) * 256u);
+        for (size_t i = 0; i < pr.samplers.size() && loc < 0; ++i)
+            if (pr.samplers[i].name == n)
+                loc = static_cast<GLint>((pr.unis.size() + i + 1u) * 256u);
+    }
     if (on() && loc >= 0)
     {
         std::string n = name;
@@ -2518,56 +2798,56 @@ GLint GetUniformLocation(GLuint p, const GLchar *name)
 }
 void Uniform1i(GLint loc, GLint v)
 {
-    ::glUniform1i(loc, v);
+    if (fwd()) ::glUniform1i(loc, v);
     if (on())
         setUniform(loc, reinterpret_cast<const uint32_t *>(&v), 1, 1);
 }
 void Uniform1f(GLint loc, GLfloat v)
 {
-    ::glUniform1f(loc, v);
+    if (fwd()) ::glUniform1f(loc, v);
     if (on())
         setUniform(loc, reinterpret_cast<const uint32_t *>(&v), 1, 1);
 }
 void Uniform2f(GLint loc, GLfloat a, GLfloat b)
 {
-    ::glUniform2f(loc, a, b);
+    if (fwd()) ::glUniform2f(loc, a, b);
     const float v[2] = {a, b};
     if (on())
         setUniform(loc, reinterpret_cast<const uint32_t *>(v), 2, 1);
 }
 void Uniform4f(GLint loc, GLfloat a, GLfloat b, GLfloat c, GLfloat d)
 {
-    ::glUniform4f(loc, a, b, c, d);
+    if (fwd()) ::glUniform4f(loc, a, b, c, d);
     const float v[4] = {a, b, c, d};
     if (on())
         setUniform(loc, reinterpret_cast<const uint32_t *>(v), 4, 1);
 }
 void Uniform1fv(GLint loc, GLsizei n, const GLfloat *v)
 {
-    ::glUniform1fv(loc, n, v);
+    if (fwd()) ::glUniform1fv(loc, n, v);
     if (on())
         setUniform(loc, reinterpret_cast<const uint32_t *>(v), 1, n);
 }
 void Uniform2fv(GLint loc, GLsizei n, const GLfloat *v)
 {
-    ::glUniform2fv(loc, n, v);
+    if (fwd()) ::glUniform2fv(loc, n, v);
     if (on())
         setUniform(loc, reinterpret_cast<const uint32_t *>(v), 2, n);
 }
 void Uniform4fv(GLint loc, GLsizei n, const GLfloat *v)
 {
-    ::glUniform4fv(loc, n, v);
+    if (fwd()) ::glUniform4fv(loc, n, v);
     if (on())
         setUniform(loc, reinterpret_cast<const uint32_t *>(v), 4, n);
 }
 void BindVertexArray(GLuint a)
 {
-    ::glBindVertexArray(a);
+    if (fwd()) ::glBindVertexArray(a);
     g_curVao = a;
 }
 void VertexAttribPointer(GLuint i, GLint size, GLenum type, GLboolean norm, GLsizei stride, const void *offset)
 {
-    ::glVertexAttribPointer(i, size, type, norm, stride, offset);
+    if (fwd()) ::glVertexAttribPointer(i, size, type, norm, stride, offset);
     if (!on() || i >= 8)
         return;
     Attrib &a = g_vao[g_curVao].a[i];
@@ -2575,19 +2855,19 @@ void VertexAttribPointer(GLuint i, GLint size, GLenum type, GLboolean norm, GLsi
 }
 void EnableVertexAttribArray(GLuint i)
 {
-    ::glEnableVertexAttribArray(i);
+    if (fwd()) ::glEnableVertexAttribArray(i);
     if (on() && i < 8)
         g_vao[g_curVao].a[i].on = true;
 }
 void DisableVertexAttribArray(GLuint i)
 {
-    ::glDisableVertexAttribArray(i);
+    if (fwd()) ::glDisableVertexAttribArray(i);
     if (on() && i < 8)
         g_vao[g_curVao].a[i].on = false;
 }
 void VertexAttribDivisor(GLuint i, GLuint d)
 {
-    ::glVertexAttribDivisor(i, d);
+    if (fwd()) ::glVertexAttribDivisor(i, d);
     if (on() && i < 8)
         g_vao[g_curVao].a[i].divisor = d;
 }
@@ -2606,98 +2886,98 @@ static void cap(GLenum c, bool v)
 }
 void Enable(GLenum c)
 {
-    ::glEnable(c);
+    if (fwd()) ::glEnable(c);
     cap(c, true);
 }
 void Disable(GLenum c)
 {
-    ::glDisable(c);
+    if (fwd()) ::glDisable(c);
     cap(c, false);
 }
 void BlendFunc(GLenum s, GLenum d)
 {
-    ::glBlendFunc(s, d);
+    if (fwd()) ::glBlendFunc(s, d);
     g_st.bsrc = g_st.bsrcA = s, g_st.bdst = g_st.bdstA = d;
 }
 void BlendFuncSeparate(GLenum s, GLenum d, GLenum sa, GLenum da)
 {
-    ::glBlendFuncSeparate(s, d, sa, da);
+    if (fwd()) ::glBlendFuncSeparate(s, d, sa, da);
     g_st.bsrc = s, g_st.bdst = d, g_st.bsrcA = sa, g_st.bdstA = da;
 }
 void BlendEquation(GLenum e)
 {
-    ::glBlendEquation(e);
+    if (fwd()) ::glBlendEquation(e);
     g_st.beq = g_st.beqA = e;
 }
 void BlendEquationSeparate(GLenum e, GLenum ea)
 {
-    ::glBlendEquationSeparate(e, ea);
+    if (fwd()) ::glBlendEquationSeparate(e, ea);
     g_st.beq = e, g_st.beqA = ea;
 }
 void ColorMask(GLboolean r, GLboolean gg, GLboolean b, GLboolean a)
 {
-    ::glColorMask(r, gg, b, a);
+    if (fwd()) ::glColorMask(r, gg, b, a);
     g_st.cmask[0] = r, g_st.cmask[1] = gg, g_st.cmask[2] = b, g_st.cmask[3] = a;
 }
 void DepthFunc(GLenum f)
 {
-    ::glDepthFunc(f);
+    if (fwd()) ::glDepthFunc(f);
     g_st.depthFunc = f;
 }
 void DepthMask(GLboolean m)
 {
-    ::glDepthMask(m);
+    if (fwd()) ::glDepthMask(m);
     g_st.depthMask = m != GL_FALSE;
 }
 void StencilFunc(GLenum f, GLint ref, GLuint mask)
 {
-    ::glStencilFunc(f, ref, mask);
+    if (fwd()) ::glStencilFunc(f, ref, mask);
     for (int i = 0; i < 2; ++i)
         g_st.sfunc[i] = f, g_st.sref[i] = ref, g_st.smask[i] = mask;
 }
 void StencilFuncSeparate(GLenum face, GLenum f, GLint ref, GLuint mask)
 {
-    ::glStencilFuncSeparate(face, f, ref, mask);
+    if (fwd()) ::glStencilFuncSeparate(face, f, ref, mask);
     for (int i = 0; i < 2; ++i)
         if (face == GL_FRONT_AND_BACK || (i == 0 && face == GL_FRONT) || (i == 1 && face == GL_BACK))
             g_st.sfunc[i] = f, g_st.sref[i] = ref, g_st.smask[i] = mask;
 }
 void StencilOp(GLenum sf, GLenum df, GLenum dp)
 {
-    ::glStencilOp(sf, df, dp);
+    if (fwd()) ::glStencilOp(sf, df, dp);
     for (int i = 0; i < 2; ++i)
         g_st.sfail[i] = sf, g_st.szfail[i] = df, g_st.spass[i] = dp;
 }
 void StencilOpSeparate(GLenum face, GLenum sf, GLenum df, GLenum dp)
 {
-    ::glStencilOpSeparate(face, sf, df, dp);
+    if (fwd()) ::glStencilOpSeparate(face, sf, df, dp);
     for (int i = 0; i < 2; ++i)
         if (face == GL_FRONT_AND_BACK || (i == 0 && face == GL_FRONT) || (i == 1 && face == GL_BACK))
             g_st.sfail[i] = sf, g_st.szfail[i] = df, g_st.spass[i] = dp;
 }
 void StencilMask(GLuint m)
 {
-    ::glStencilMask(m);
+    if (fwd()) ::glStencilMask(m);
     g_st.swrite[0] = g_st.swrite[1] = m;
 }
 void Viewport(GLint x, GLint y, GLsizei w, GLsizei h)
 {
-    ::glViewport(x, y, w, h);
+    if (fwd()) ::glViewport(x, y, w, h);
     g_st.vp[0] = x, g_st.vp[1] = y, g_st.vp[2] = w, g_st.vp[3] = h;
 }
 void ClearColor(GLfloat r, GLfloat gg, GLfloat b, GLfloat a)
 {
-    ::glClearColor(r, gg, b, a);
+    if (fwd()) ::glClearColor(r, gg, b, a);
     g_st.clearColor[0] = r, g_st.clearColor[1] = gg, g_st.clearColor[2] = b, g_st.clearColor[3] = a;
 }
 void ClearDepth(GLdouble d)
 {
-    ::glClearDepth(d);
+    if (fwd()) ::glClearDepth(d);
     g_st.clearDepth = d;
 }
 void ClearStencil(GLint s)
 {
-    ::glClearStencil(s);
+    if (fwd()) ::glClearStencil(s);
     g_st.clearStencil = s;
 }
 void Clear(GLbitfield mask)
@@ -2707,7 +2987,7 @@ void Clear(GLbitfield mask)
         Timed t;
         clearNow(mask); // (a checked pass seeds its targets from GL first, before GL clears)
     }
-    ::glClear(mask);
+    if (fwd()) ::glClear(mask);
 }
 // Each draw goes to Vulkan before GL (a check seeds the pass from GL's pictures as they are before it).
 void DrawArrays(GLenum mode, GLint first, GLsizei count)
@@ -2717,7 +2997,7 @@ void DrawArrays(GLenum mode, GLint first, GLsizei count)
         Timed t;
         drawNow(mode, false, static_cast<uint32_t>(count), static_cast<uint32_t>(first), 1, 0);
     }
-    if (!(g_inPass && g.ready && g_mode == Mode::Timing))
+    if (fwd() && !(g_inPass && g.ready && g_mode == Mode::Timing))
         ::glDrawArrays(mode, first, count);
 }
 void DrawElements(GLenum mode, GLsizei count, GLenum type, const void *offset)
@@ -2730,7 +3010,7 @@ void DrawElements(GLenum mode, GLsizei count, GLenum type, const void *offset)
         else
             skip("16-bit indices");
     }
-    if (!(g_inPass && g.ready && g_mode == Mode::Timing))
+    if (fwd() && !(g_inPass && g.ready && g_mode == Mode::Timing))
         ::glDrawElements(mode, count, type, offset);
 }
 void DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint base)
@@ -2740,7 +3020,7 @@ void DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GL
         Timed t;
         drawNow(mode, false, static_cast<uint32_t>(count), static_cast<uint32_t>(first), static_cast<uint32_t>(instances), base);
     }
-    if (!(g_inPass && g.ready && g_mode == Mode::Timing))
+    if (fwd() && !(g_inPass && g.ready && g_mode == Mode::Timing))
         g_glDrawArraysBI(mode, first, count, instances, base);
 }
 void DrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void *offset, GLsizei instances, GLuint base)
@@ -2753,7 +3033,7 @@ void DrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, 
         else
             skip("16-bit indices");
     }
-    if (!(g_inPass && g.ready && g_mode == Mode::Timing))
+    if (fwd() && !(g_inPass && g.ready && g_mode == Mode::Timing))
         g_glDrawElementsBI(mode, count, type, offset, instances, base);
 }
 void *proc(const char *name, void *gl)
@@ -2774,6 +3054,289 @@ void *proc(const char *name, void *gl)
     if (n == "glDrawElementsInstancedBaseInstance")
         return g_glDrawElementsBI = reinterpret_cast<decltype(g_glDrawElementsBI)>(gl), reinterpret_cast<void *>(&DrawElementsInstancedBaseInstance);
     return gl;
+}
+
+// ---- presenting ----
+bool present() { return g_glOff; }
+bool initForXr(const XrVk &x, void **instance, void **physicalDevice, void **device, uint32_t *queueFamily)
+{
+    if (mode() != Mode::Present)
+        return false;
+    g_xr = x;
+    if (!init())
+    {
+        std::fprintf(stderr, "[vk] no Vulkan device through OpenXR: SOTC_VK off, the eyes on GL\n");
+        g_mode = Mode::Off;
+        return false;
+    }
+    g_glOff = true;
+    *instance = reinterpret_cast<void *>(g.instance);
+    *physicalDevice = reinterpret_cast<void *>(g.phys);
+    *device = reinterpret_cast<void *>(g.dev);
+    *queueFamily = g.family;
+    return true;
+}
+// An acquired swapchain image comes in COLOR_ATTACHMENT_OPTIMAL and goes back the same way (XR_KHR_vulkan_enable2);
+// everything here works in GENERAL. Going back: the work so far submitted with it, before xrReleaseSwapchainImage.
+void swapchainUse(GLuint name, bool acquired)
+{
+    Tex *t = texOf(name);
+    if (!t || !t->foreign || !g.ready)
+        return;
+    endRendering();
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = acquired ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    b.newLayout = acquired ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = t->image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    if (!acquired)
+        submit(false);
+}
+GLuint swapchainImage(uint64_t vkImage, uint32_t w, uint32_t h)
+{
+    const GLuint name = g_nextName++;
+    Tex &t = g_tex[name];
+    t.target = GL_TEXTURE_2D;
+    t.internal = GL_RGBA8;
+    t.w = w, t.h = h, t.layers = 1, t.levels = 1;
+    t.fmt = VK_FORMAT_R8G8B8A8_UNORM; // (the image is sRGB, made mutable: the gamma-encoded pictures go in as they are)
+    t.vkLevels = 1;
+    t.image = reinterpret_cast<VkImage>(vkImage);
+    t.foreign = true;
+    t.flipY = true;
+    t.rt = true;
+    return name;
+}
+
+// GL's syncs as submissions: a fence is the work so far submitted, waiting on it waits for that submission.
+GLsync FenceSync(GLenum condition, GLbitfield flags)
+{
+    if (fwd())
+        return ::glFenceSync(condition, flags);
+    if (g.recording)
+        submit(false);
+    return reinterpret_cast<GLsync>(static_cast<uintptr_t>(g.serial) + 1u);
+}
+GLenum ClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout)
+{
+    if (fwd())
+        return ::glClientWaitSync(sync, flags, timeout);
+    const uint64_t serial = reinterpret_cast<uintptr_t>(sync) - 1u;
+    for (Slot &sl : g.slots)
+        if (sl.submitted && sl.serial <= serial)
+            retire(sl);
+    return GL_CONDITION_SATISFIED;
+}
+void DeleteSync(GLsync sync)
+{
+    if (fwd())
+        ::glDeleteSync(sync);
+}
+void Flush()
+{
+    if (fwd())
+        ::glFlush();
+    else if (g.ready)
+        submit(false);
+}
+void Finish()
+{
+    if (fwd())
+    {
+        ::glFinish();
+        return;
+    }
+    if (!g.ready)
+        return;
+    submit(false);
+    for (Slot &sl : g.slots)
+        retire(sl);
+}
+GLenum GetError() { return fwd() ? ::glGetError() : GL_NO_ERROR; }
+
+// Timestamps: one query pool, a query per GL query name.
+namespace
+{
+    VkQueryPool g_tsPool = VK_NULL_HANDLE;
+    std::unordered_map<GLuint, uint32_t> g_tsIndex;
+}
+void GenQueries(GLsizei n, GLuint *q)
+{
+    if (fwd())
+    {
+        ::glGenQueries(n, q);
+        return;
+    }
+    for (GLsizei i = 0; i < n; ++i)
+    {
+        q[i] = g_nextName++;
+        const uint32_t at = static_cast<uint32_t>(g_tsIndex.size());
+        g_tsIndex[q[i]] = at;
+    }
+}
+void QueryCounter(GLuint q, GLenum target)
+{
+    if (fwd())
+    {
+        ::glQueryCounter(q, target);
+        return;
+    }
+    if (!g.ready)
+        return;
+    if (!g_tsPool)
+    {
+        VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qp.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qp.queryCount = 64;
+        vkCreateQueryPool(g.dev, &qp, nullptr, &g_tsPool);
+    }
+    auto it = g_tsIndex.find(q);
+    if (it == g_tsIndex.end() || it->second >= 64)
+        return;
+    endRendering();
+    VkCommandBuffer c = cmd();
+    vkCmdResetQueryPool(c, g_tsPool, it->second, 1);
+    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_tsPool, it->second);
+}
+void GetQueryObjectuiv(GLuint q, GLenum pname, GLuint *v)
+{
+    if (fwd())
+    {
+        ::glGetQueryObjectuiv(q, pname, v);
+        return;
+    }
+    *v = 0;
+    auto it = g_tsIndex.find(q);
+    if (!g_tsPool || it == g_tsIndex.end())
+        return;
+    uint64_t t = 0;
+    *v = vkGetQueryPoolResults(g.dev, g_tsPool, it->second, 1, sizeof t, &t, sizeof t, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS ? 1u : 0u;
+}
+void GetQueryObjectui64v(GLuint q, GLenum pname, GLuint64 *v)
+{
+    if (fwd())
+    {
+        ::glGetQueryObjectui64v(q, pname, v);
+        return;
+    }
+    *v = 0;
+    auto it = g_tsIndex.find(q);
+    if (!g_tsPool || it == g_tsIndex.end())
+        return;
+    uint64_t t = 0;
+    if (vkGetQueryPoolResults(g.dev, g_tsPool, it->second, 1, sizeof t, &t, sizeof t, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        *v = static_cast<GLuint64>(static_cast<double>(t) * g.props.limits.timestampPeriod);
+}
+void *MapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access)
+{
+    if (fwd())
+        return ::glMapBufferRange(target, offset, length, access);
+    Buf *b = bufBound(target);
+    return b && b->map ? b->map + offset : nullptr;
+}
+// A read back of one layer of an image, rows as GL has them (from the bottom).
+static void readImage(GLuint name, GLint x, GLint y, GLsizei w, GLsizei h, void *data)
+{
+    uint32_t layer = 0;
+    Tex *t = texOf(name);
+    Tex *o = imageOf(name, layer);
+    if (!t || !o || isDepth(o->fmt) || w <= 0 || h <= 0)
+        return;
+    endRendering();
+    barrier();
+    const size_t row = static_cast<size_t>(w) * 4u;
+    VkBuffer sb = VK_NULL_HANDLE;
+    VkDeviceSize off = 0;
+    uint8_t *p = stage(row * h, sb, off);
+    if (!p)
+        return;
+    VkBufferImageCopy c{};
+    c.bufferOffset = off;
+    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
+    c.imageOffset = {x, o->flipY ? static_cast<int32_t>(o->h) - y - h : y, 0};
+    c.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+    vkCmdCopyImageToBuffer(cmd(), o->image, VK_IMAGE_LAYOUT_GENERAL, sb, 1, &c);
+    submit(true);
+    for (GLsizei r = 0; r < h; ++r)
+        std::memcpy(static_cast<uint8_t *>(data) + row * r, p + row * (o->flipY ? h - 1 - r : r), row);
+}
+void ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *data)
+{
+    if (fwd())
+    {
+        ::glReadPixels(x, y, w, h, format, type, data);
+        return;
+    }
+    if (format == GL_RGBA && type == GL_UNSIGNED_BYTE)
+        readImage(g_fbo[g_curFbo].color, x, y, w, h, data);
+}
+void GetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void *data)
+{
+    if (fwd())
+    {
+        ::glGetTexImage(target, level, format, type, data);
+        return;
+    }
+    if (target != GL_TEXTURE_2D || format != GL_RGBA || type != GL_UNSIGNED_BYTE || level)
+        return;
+    const GLuint name = g_unit < 16 ? g_bound[g_unit][0] : 0;
+    if (Tex *t = texOf(name))
+    {
+        uint32_t l = 0;
+        if (Tex *o = imageOf(name, l))
+            readImage(name, 0, 0, static_cast<GLsizei>(o->w), static_cast<GLsizei>(o->h), data);
+        (void)t;
+    }
+}
+void PixelStorei(GLenum pname, GLint v)
+{
+    if (fwd())
+        ::glPixelStorei(pname, v);
+}
+GLenum CheckFramebufferStatus(GLenum target) { return fwd() ? ::glCheckFramebufferStatus(target) : GL_FRAMEBUFFER_COMPLETE; }
+void GetShaderiv(GLuint sh, GLenum pname, GLint *v)
+{
+    if (fwd())
+        ::glGetShaderiv(sh, pname, v);
+    else
+        *v = pname == GL_COMPILE_STATUS ? GL_TRUE : 0;
+}
+void GetProgramiv(GLuint pr, GLenum pname, GLint *v)
+{
+    if (fwd())
+    {
+        ::glGetProgramiv(pr, pname, v);
+        return;
+    }
+    // (linked when it built on Vulkan)
+    auto it = g_prog.find(pr);
+    *v = pname == GL_LINK_STATUS ? ((it != g_prog.end() && it->second.vk > 0) ? GL_TRUE : GL_FALSE) : 0;
+}
+void CompileShader(GLuint sh)
+{
+    if (fwd())
+        ::glCompileShader(sh);
+}
+void GenVertexArrays(GLsizei n, GLuint *a)
+{
+    if (fwd())
+    {
+        ::glGenVertexArrays(n, a);
+        return;
+    }
+    for (GLsizei i = 0; i < n; ++i)
+        a[i] = g_nextName++;
+}
+void GetIntegerv(GLenum pname, GLint *v)
+{
+    if (!fwd() && pname == GL_CURRENT_PROGRAM)
+        *v = static_cast<GLint>(g_curProgram);
+    else
+        ::glGetIntegerv(pname, v);
 }
 }
 
