@@ -314,6 +314,7 @@ namespace
     } g_fov;
     // the renderings of the stereo frame in order: their draw counts the frame before (which get the map)
     uint32_t g_rendOrd = 0;
+    uint32_t g_fovCand = 0; // this stereo frame's passes the map could go on so far (SOTC_VK_FOV_PASSES)
     uint32_t g_lastDraws[256] = {};
     // SOTC_VK_PASS_TIMES: every rendering's GPU time by its place in the stereo frame
     bool passTimes()
@@ -2611,7 +2612,15 @@ namespace
         VkImageView fdmView = VK_NULL_HANDLE;
         if (g_fov.available && g_fov.want.level > 0 && g_inPass && std::strcmp(g_frameWhat, "stereo") == 0 && viewMask == 3u && cv && dv &&
             w == g_fov.want.width && h == g_fov.want.height && ord < 256u && g_lastDraws[ord] >= fovMinDraws())
-            fdmView = fovMapView(w, h);
+        {
+            // SOTC_VK_FOV_PASSES (a mask, bit n the n-th such pass of the stereo frame; all by default): the map only
+            // on the passes where it pays. Bit 0 is the background (the sky and far scenery, reduced to 256 x 256
+            // after), bit 1 the picture.
+            static const uint32_t mask = std::getenv("SOTC_VK_FOV_PASSES") ? static_cast<uint32_t>(std::strtoul(std::getenv("SOTC_VK_FOV_PASSES"), nullptr, 0)) : ~0u;
+            const uint32_t n = g_fovCand++;
+            if (n < 32u && ((mask >> n) & 1u))
+                fdmView = fovMapView(w, h);
+        }
         {
             Slot &s = slot();
             if (s.passQ && s.passQUsed + 2u <= 512u)
@@ -3143,6 +3152,7 @@ void frameBegin(uint64_t index, const char *what)
     // (the HUD's and the cinema's renders checked every so often too, counted apart)
     g_checkFrame = mode() == Mode::Check && every && (stereo ? g_stereoFrames % every == 0u : others % (every / 4u + 1u) == 0u);
     g_framePasses = g_frameDraws = g_passInFrame = 0;
+    g_fovCand = 0;
     g_rendOrd = stereo ? 0u : 300u; // (the other renders' ordinals aren't kept: 300 on is past g_lastDraws)
     {
         static const uint64_t plogEvery = std::getenv("SOTC_VK_PASS_LOG") ? std::strtoull(std::getenv("SOTC_VK_PASS_LOG"), nullptr, 10) : 0u;
