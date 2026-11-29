@@ -1325,9 +1325,14 @@ namespace native_vr
             return false;
         };
 #if defined(PS2X_VK)
-        x.vulkan = vkgl::mode() == vkgl::Mode::Present && offered("XR_KHR_vulkan_enable2");
+        // (SOTC_VR_NO_XR_VULKAN=1, a test: as if the runtime didn't offer it, to check the fall back to GL)
+        const bool hideVk = std::getenv("SOTC_VR_NO_XR_VULKAN") && std::atoi(std::getenv("SOTC_VR_NO_XR_VULKAN")) != 0;
+        x.vulkan = vkgl::mode() == vkgl::Mode::Present && !hideVk && offered("XR_KHR_vulkan_enable2");
         if (vkgl::mode() == vkgl::Mode::Present && !x.vulkan)
-            std::fprintf(stderr, "[openxr] SOTC_VK=1 but the runtime has no XR_KHR_vulkan_enable2\n");
+        {
+            std::fprintf(stderr, "[openxr] SOTC_VK=1 but %s: the eyes on GL\n", hideVk ? "SOTC_VR_NO_XR_VULKAN=1" : "the runtime has no XR_KHR_vulkan_enable2");
+            vkgl::disable();
+        }
 #endif
         if (!x.vulkan && !offered("XR_KHR_opengl_enable"))
         {

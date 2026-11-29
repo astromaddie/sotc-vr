@@ -1088,6 +1088,26 @@ namespace
             rest = m.suffix().str();
         }
         s = out + rest;
+        if (!vertex)
+        {
+            // The bloom mask from depth (mode 15) picks its depth texel at (i + 0.5) x size / (512, 448). At 896 rows (the
+            // cinema's eyes) that's 2 i + 1 exactly, a texel boundary, and the row then depends on how it rounds. Vulkan
+            // gets the exact value; GL (Zink) gets ((i + 0.5) x float(1 / 448)) x 896, which comes out just over for many
+            // rows, and for the 122 rows from 192 on, 895 minus it then truncates to the row below (worked out offline
+            // from GL's own pictures and depth: that reproduces them pixel for pixel; written as that product with
+            // precise, Turnip still gave the exact value). So those rows are corrected by a table, made in float32 the
+            // same way.
+            const std::string from = "            ivec2 ip = ivec2(min(px.x, size.x - 1.0), min(size.y - 1.0 - px.y, size.y - 1.0));";
+            if (s.find(from) != std::string::npos)
+            {
+                s = replaceAll(s, from, from + "\n            if (size.y == 896.0 && ((kVkglRows896[uint(at.y) >> 5u] >> (uint(at.y) & 31u)) & 1u) != 0u)\n"
+                                                 "                ip.y -= 1; // (GL's rounding, above)");
+                const size_t main = s.find("void main()");
+                if (main != std::string::npos)
+                    s.insert(main, "const uint kVkglRows896[14] = uint[14](0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, "
+                                   "0xb366cd9bu, 0x1e3c78f1u, 0x3060c183u, 0xc3870c18u, 0x1c3870e1u, 0xe1c3870eu, 0x8f1e3c78u, 0x78f1e3c7u);\n");
+            }
+        }
         if (vertex)
             s = replaceAll(s, "layout(location = 2) in vec4 aColor;", "layout(location = 2) in uvec4 vkglColor;\n#define aColor vec4(vkglColor)");
         const std::string head = "#extension GL_EXT_nonuniform_qualifier : require\n";
@@ -1357,6 +1377,13 @@ namespace
         static const std::regex in(R"(layout\(location = ([0-9]+)\) in ([a-z0-9]+) )");
         for (std::sregex_iterator it(v2.begin(), v2.end(), in), end; it != end; ++it)
             p.inputs.push_back({std::atoi((*it)[1].str().c_str()), (*it)[2].str()[0] == 'u' || (*it)[2].str()[0] == 'i'});
+        if (std::getenv("SOTC_VK_DUMP_DEPTH"))
+        {
+            // (the check's depth dump: the bloom mask's texel line as compiled)
+            const size_t at = f2.find("px = ");
+            if (at != std::string::npos)
+                std::fprintf(stderr, "[vk] program %u: %s\n", name, f2.substr(f2.rfind('\n', at) + 1, f2.find('\n', at) - f2.rfind('\n', at) - 1).c_str());
+        }
         // SPIR-V and the uniform layout from the disk cache when these exact sources were built before
         const uint64_t key = hashOf(v2.data(), v2.size()) * 31u ^ hashOf(f2.data(), f2.size());
         if (loadCached(key, p))
@@ -1790,6 +1817,9 @@ namespace
         GLuint fbo = 0;
         uint32_t draws = 0, index = 0;
         const char *what = "";
+        std::string last; // (the check: what the last draw read, for a pass that differs)
+        GLuint depth = 0;  // and the depth it read, with its program's values (SOTC_VK_DUMP_DEPTH)
+        std::vector<uint32_t> uA, uB;
     } g_scope;
     // After a checked pass: GL's picture against Vulkan's, layer by layer (both eyes of a multiview pass).
     void compareScope()
@@ -1849,6 +1879,37 @@ namespace
         ++g_stats.checks;
         std::fprintf(stderr, "[vk-check] %s frame %llu pass %u (%s, %u draws, %ux%u%s):%s\n", g_frameWhat, static_cast<unsigned long long>(g_stereoFrames), sc.index, sc.what,
                      sc.draws, o->w, o->h, fb.colorViews >= 2 ? " multiview" : "", line.c_str());
+        if (worst > 1)
+            std::fprintf(stderr, "[vk-check]   its last draw: %s\n", sc.last.c_str());
+        static const bool dumpDepth = std::getenv("SOTC_VK_DUMP_DEPTH") != nullptr;
+        static int depthDumps = 0;
+        if (dumpDepth && worst > 1 && sc.depth && depthDumps < 4)
+        {
+            // the depth the pass read (GL's, as seeded), its uniforms and both pictures: to work out offline what GL computed
+            uint32_t l = 0;
+            if (Tex *dt = imageOf(sc.depth, l))
+            {
+                std::vector<uint8_t> dp;
+                glRead(dt, dp);
+                char path[512];
+                std::snprintf(path, sizeof path, "%s/vkdepth-%d.bin", std::getenv("SOTC_VR_DUMP_DIR") ? std::getenv("SOTC_VR_DUMP_DIR") : ".", depthDumps);
+                if (FILE *f = std::fopen(path, "wb"))
+                {
+                    uint32_t hdr[4] = {dt->w, dt->h, o->w, o->h};
+                    std::fwrite(hdr, 4, 4, f);
+                    float ua[4] = {}, ub[4] = {};
+                    std::memcpy(ua, sc.uA.data(), std::min<size_t>(16, sc.uA.size() * 4));
+                    std::memcpy(ub, sc.uB.data(), std::min<size_t>(16, sc.uB.size() * 4));
+                    std::fwrite(ua, 4, 4, f);
+                    std::fwrite(ub, 4, 4, f);
+                    std::fwrite(dp.data(), 1, dp.size(), f);
+                    std::fwrite(glpx.data() + first * per, 1, per, f);
+                    std::fwrite(vk + first * per, 1, per, f);
+                    std::fclose(f);
+                }
+                ++depthDumps;
+            }
+        }
         static const char *dir = std::getenv("SOTC_VR_DUMP_DIR");
         static const int maxDumps = std::getenv("SOTC_VK_DUMPS") ? std::atoi(std::getenv("SOTC_VK_DUMPS")) : 48;
         if (dir && worst > 1 && g_dumps < maxDumps)
@@ -2063,6 +2124,39 @@ namespace
             if (slotIndex != ~0u && g_checkFrame)
                 seed(name); // (only what's drawn into)
             pc[k] = slotIndex == ~0u ? 0u : slotIndex; // (unbound: slot 0, as GL reads an incomplete texture: nothing the picture keeps)
+        }
+        if (g_checkFrame)
+        {
+            // what this draw reads, for the check's line when its pass differs
+            char b[160];
+            auto mode = p->vals.find("uMode");
+            std::snprintf(b, sizeof b, "program %u mode %d", g_curProgram, mode != p->vals.end() && !mode->second.empty() ? static_cast<int>(mode->second[0]) : -1);
+            std::string d = b;
+            for (size_t k = 0; k < p->samplers.size() && k < 8; ++k)
+            {
+                auto it = p->vals.find(p->samplers[k].name);
+                const int unit = it != p->vals.end() && !it->second.empty() ? static_cast<int>(it->second[0]) : 0;
+                const int tgt = p->samplers[k].kind == 1 ? 1 : p->samplers[k].kind == 2 ? 2 : 0;
+                const GLuint name = unit >= 0 && unit < 16 ? g_bound[unit][tgt] : 0;
+                const Tex *t = texOf(name);
+                uint32_t l = 0;
+                const Tex *o = name ? imageOf(name, l) : nullptr;
+                std::snprintf(b, sizeof b, "; %s unit %d tex %u %ux%u levels %u min 0x%x mag 0x%x wrap 0x%x/0x%x%s", p->samplers[k].name.c_str(), unit, name,
+                              o ? o->w : 0, o ? o->h : 0, o ? o->vkLevels : 0, t ? t->minF : 0, t ? t->magF : 0, t ? t->wrapS : 0, t ? t->wrapT : 0,
+                              t && t->view ? " (a view)" : "");
+                d += b;
+            }
+            g_scope.last = d;
+            g_scope.depth = 0;
+            for (size_t k = 0; k < p->samplers.size(); ++k)
+                if (p->samplers[k].name == "uDepth")
+                {
+                    auto it = p->vals.find("uDepth");
+                    const int unit = it != p->vals.end() && !it->second.empty() ? static_cast<int>(it->second[0]) : 0;
+                    g_scope.depth = unit >= 0 && unit < 16 ? g_bound[unit][0] : 0;
+                }
+            g_scope.uA = p->vals["uA"];
+            g_scope.uB = p->vals["uB"];
         }
         uint32_t viewMask = 0;
         VkFormat cf, df;
@@ -3058,6 +3152,14 @@ void *proc(const char *name, void *gl)
 
 // ---- presenting ----
 bool present() { return g_glOff; }
+void disable()
+{
+    if (g_mode == Mode::Present && !g.ready)
+    {
+        std::fprintf(stderr, "[vk] no Vulkan session: the eyes on GL\n");
+        g_mode = Mode::Off;
+    }
+}
 bool initForXr(const XrVk &x, void **instance, void **physicalDevice, void **device, uint32_t *queueFamily)
 {
     if (mode() != Mode::Present)

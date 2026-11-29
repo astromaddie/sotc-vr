@@ -122,6 +122,8 @@ namespace vkgl
         bool (*createDevice)(void *physicalDevice, const void *deviceCreateInfo, void *getInstanceProcAddr, void **device) = nullptr;
     };
     bool present();
+    // SOTC_VK=1 asked for, but the session runs on GL (no XR_KHR_vulkan_enable2): everything back on GL.
+    void disable();
     // The device for the session (false: the game runs flat on GL, SOTC_VK off).
     bool initForXr(const XrVk &x, void **instance, void **physicalDevice, void **device, uint32_t *queueFamily);
     // A swapchain image as a GL texture name the renderer draws into (RGBA8 views of an sRGB image, rows top down).
