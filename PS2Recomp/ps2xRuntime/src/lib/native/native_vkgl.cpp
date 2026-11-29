@@ -88,6 +88,8 @@ namespace
         VkBufferView bview = VK_NULL_HANDLE;
         uint64_t gen = 0;
         uint64_t seededPass = ~0ull;
+        uint64_t useSerial = 0;    // the last command buffer that drew with it or into it
+        Tex *fastOwner = nullptr; // the image's texture behind the last slot
         uint32_t fastSlot[4] = {};
         uint64_t fastEpoch[4] = {};
         bool flipY = false, foreign = false; // an OpenXR swapchain image (not ours to free)
@@ -101,6 +103,7 @@ namespace
         VkDeviceMemory mem = VK_NULL_HANDLE;
         uint8_t *map = nullptr;
         uint64_t lastUse = 0; // the submission that last read it
+        size_t cap = 0;       // what its Vulkan buffer holds (a power of two, at least size)
         uint64_t gen = 0;
     };
     struct Fbo
@@ -180,6 +183,8 @@ namespace
     struct Slot // a command buffer in flight
     {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkCommandBuffer pre = VK_NULL_HANDLE; // uploads ahead of cmd (submitted first)
+        bool preRecording = false;
         VkFence fence = VK_NULL_HANDLE;
         bool submitted = false;
         uint64_t serial = 0;
@@ -400,10 +405,27 @@ namespace
         }
         return s.cmd;
     }
-    void endRendering()
+    // The slot's upload command buffer (runs before everything recorded in cmd()).
+    VkCommandBuffer preCmd()
+    {
+        cmd();
+        Slot &s = slot();
+        if (!s.preRecording)
+        {
+            vkResetCommandBuffer(s.pre, 0);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(s.pre, &bi);
+            s.preRecording = true;
+        }
+        return s.pre;
+    }
+    std::map<std::string, uint64_t> g_ends; // renderings ended, by why ([vk] lines)
+    void endRendering(const char *why = "the pass changes")
     {
         if (g_rec.rendering)
         {
+            ++g_ends[why];
             vkCmdEndRendering(slot().cmd);
             g_rec.rendering = false;
         }
@@ -420,11 +442,23 @@ namespace
         if (!g.recording)
             return;
         Slot &s = slot();
-        endRendering();
+        endRendering("a submission");
         vkEndCommandBuffer(s.cmd);
+        VkCommandBuffer both[2] = {s.pre, s.cmd};
+        if (s.preRecording)
+        {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            vkCmdPipelineBarrier(s.pre, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            vkEndCommandBuffer(s.pre);
+            s.preRecording = false;
+        }
+        else
+            both[0] = s.cmd;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &s.cmd;
+        si.commandBufferCount = both[0] == s.pre ? 2u : 1u;
+        si.pCommandBuffers = both;
         vkQueueSubmit(g.queue, 1, &si, s.fence);
         s.submitted = true;
         g.recording = false;
@@ -535,8 +569,7 @@ namespace
             return false;
         }
         vkBindImageMemory(g.dev, t.image, t.mem, 0);
-        // everything in GENERAL from here on
-        endRendering();
+        // everything in GENERAL from here on (a new image: nothing recorded uses it yet, so ahead of it all)
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -545,7 +578,7 @@ namespace
         b.subresourceRange = {static_cast<VkImageAspectFlags>(isDepth(t.fmt) ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_COLOR_BIT), 0,
                               t.vkLevels, 0, t.layers};
         b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        vkCmdPipelineBarrier(preCmd(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         return true;
     }
     Tex *texOf(GLuint name)
@@ -695,6 +728,7 @@ namespace
             return t->fastSlot[kind];
         Tex *owner = nullptr;
         const VkImageView view = sampleViewOf(name, kind, owner);
+        t->fastOwner = owner;
         if (!view || !owner)
             return ~0u;
         // the sampler state is the bound name's (a view keeps its own parameters)
@@ -934,6 +968,7 @@ namespace
             ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             ai.commandBufferCount = 1;
             vkAllocateCommandBuffers(g.dev, &ai, &s.cmd);
+            vkAllocateCommandBuffers(g.dev, &ai, &s.pre);
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
             vkCreateFence(g.dev, &fi, nullptr, &s.fence);
             VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -1016,21 +1051,59 @@ namespace
             return nullptr;
         return &g_buf[name];
     }
+    // Buffers let go (GL orphaning the frame's vertices every frame) are kept and handed out again once the GPU is done
+    // with them, in power-of-two sizes, so a frame doesn't allocate and free device memory (the kernel's work, and its
+    // stalls when memory is tight). Up to 256 MB kept.
+    struct Recycled
+    {
+        VkBuffer buf;
+        VkDeviceMemory mem;
+        uint8_t *map;
+    };
+    std::multimap<size_t, Recycled> g_recycled;
+    size_t g_recycledBytes = 0;
+    uint64_t g_bufAllocs = 0, g_bufReused = 0;
     void bufAlloc(Buf &b, size_t size)
     {
         if (b.buf)
         {
-            VkBuffer x = b.buf;
-            VkDeviceMemory m = b.mem;
-            later([x, m] { vkDestroyBuffer(g.dev, x, nullptr); vkFreeMemory(g.dev, m, nullptr); });
-            b.buf = VK_NULL_HANDLE, b.mem = VK_NULL_HANDLE, b.map = nullptr;
+            const Recycled r{b.buf, b.mem, b.map};
+            const size_t cap = b.cap;
+            later([r, cap]
+                  {
+                      if (cap && g_recycledBytes + cap <= (256u << 20))
+                      {
+                          g_recycled.insert({cap, r});
+                          g_recycledBytes += cap;
+                      }
+                      else
+                      {
+                          vkDestroyBuffer(g.dev, r.buf, nullptr);
+                          vkFreeMemory(g.dev, r.mem, nullptr);
+                      }
+                  });
+            b.buf = VK_NULL_HANDLE, b.mem = VK_NULL_HANDLE, b.map = nullptr, b.cap = 0;
         }
         b.size = size;
         ++b.gen;
         if (!size)
             return;
-        makeBuffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                   b.buf, b.mem, &b.map);
+        size_t cap = 4096;
+        while (cap < size)
+            cap <<= 1;
+        auto it = g_recycled.find(cap);
+        if (it != g_recycled.end())
+        {
+            b.buf = it->second.buf, b.mem = it->second.mem, b.map = it->second.map, b.cap = cap;
+            g_recycledBytes -= cap;
+            g_recycled.erase(it);
+            ++g_bufReused;
+            return;
+        }
+        ++g_bufAllocs;
+        if (makeBuffer(cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       b.buf, b.mem, &b.map))
+            b.cap = cap;
     }
 
     // ---- programs ----
@@ -1753,7 +1826,7 @@ namespace
         const bool depth = isDepth(o->fmt);
         std::vector<uint8_t> px;
         glRead(o, px);
-        endRendering();
+        endRendering("a check seed");
         const size_t texels = static_cast<size_t>(o->w) * o->h * o->layers;
         VkBuffer sb = VK_NULL_HANDLE;
         VkDeviceSize off = 0;
@@ -1836,7 +1909,7 @@ namespace
             first = layer, count = 1;
         std::vector<uint8_t> glpx;
         glRead(o, glpx);
-        endRendering();
+        endRendering("a check compare");
         barrier();
         VkBuffer sb = VK_NULL_HANDLE;
         VkDeviceSize off = 0;
@@ -2023,6 +2096,12 @@ namespace
         g_rec.fbo = g_curFbo;
         g_rec.extentW = w, g_rec.extentH = h;
         {
+            uint32_t l = 0;
+            for (GLuint n : {fb.color, fb.depth})
+                if (Tex *o = n ? imageOf(n, l) : nullptr)
+                    o->useSerial = slot().serial;
+        }
+        {
             const Tex *ct = fb.color ? texOf(fb.color) : nullptr;
             g_rec.flipY = ct && ct->flipY;
         }
@@ -2121,6 +2200,10 @@ namespace
             const int tgt = s.kind == 1 ? 1 : s.kind == 2 ? 2 : 0;
             const GLuint name = unit >= 0 && unit < 16 ? g_bound[unit][tgt] : 0;
             uint32_t slotIndex = name ? slotFor(name, s.kind) : ~0u;
+            if (slotIndex != ~0u && s.kind != 2)
+                if (Tex *bt = texOf(name))
+                    if (Tex *o = bt->fastOwner)
+                        o->useSerial = slot().serial;
             if (slotIndex != ~0u && g_checkFrame)
                 seed(name); // (only what's drawn into)
             pc[k] = slotIndex == ~0u ? 0u : slotIndex; // (unbound: slot 0, as GL reads an incomplete texture: nothing the picture keeps)
@@ -2416,7 +2499,7 @@ void frameEnd()
     g_inPass = false;
     {
         Timed t;
-        endRendering();
+        endRendering("the frame ends");
         Slot &s = slot();
         if (g.recording && s.timed)
             vkCmdWriteTimestamp(cmd(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, 1);
@@ -2483,6 +2566,17 @@ void report()
                  g_stats.gpuFrames ? g_stats.gpu / g_stats.gpuFrames : 0.0, static_cast<unsigned long long>(g_stats.progsMade), g_stats.progMs,
                  static_cast<unsigned long long>(g_stats.progsCached), static_cast<unsigned long long>(g_stats.progsFailed), static_cast<unsigned long long>(g_stats.pipesMade), g_stats.pipeMs, g_tex.size(), g_buf.size(),
                  static_cast<unsigned long long>(g_stats.skipped), why.c_str());
+    if (!g_ends.empty())
+    {
+        std::string e;
+        for (auto &[k, v] : g_ends)
+            e += " " + k + ": " + std::to_string(v) + ";";
+        std::fprintf(stderr, "[vk] renderings ended over %llu stereo frames:%s; buffers made %llu, reused %llu, %zu MB kept\n",
+                     static_cast<unsigned long long>(g_stats.frames), e.c_str(), static_cast<unsigned long long>(g_bufAllocs),
+                     static_cast<unsigned long long>(g_bufReused), g_recycledBytes >> 20);
+        g_bufAllocs = g_bufReused = 0;
+        g_ends.clear();
+    }
     if (g_stats.pipesMade)
         savePipelineCache(); // (a run can end at any time: what was made so far is kept)
     const auto keep = g_stats.skipWhy;
@@ -2557,7 +2651,11 @@ static void uploadLevel(Tex &t, GLint level, GLint x, GLint y, GLsizei w, GLsize
 {
     if (!g.ready || !data || !makeImage(t) || static_cast<uint32_t>(level) >= t.vkLevels)
         return;
-    endRendering();
+    cmd();
+    // an image nothing recorded so far uses: its upload ahead of the frame's passes, which go on uncut
+    const bool ahead = t.useSerial != slot().serial;
+    if (!ahead)
+        endRendering("an upload to a texture already drawn with");
     const size_t bytes = static_cast<size_t>(w) * h * 4u;
     VkBuffer sb = VK_NULL_HANDLE;
     VkDeviceSize off = 0;
@@ -2570,7 +2668,7 @@ static void uploadLevel(Tex &t, GLint level, GLint x, GLint y, GLsizei w, GLsize
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, static_cast<uint32_t>(level), 0, 1};
     c.imageOffset = {x, y, 0};
     c.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
-    vkCmdCopyBufferToImage(cmd(), sb, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    vkCmdCopyBufferToImage(ahead ? preCmd() : cmd(), sb, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     ++g_stats.uploads;
     g_stats.uploadBytes += bytes;
     size_t pending = 0;
@@ -2735,8 +2833,10 @@ void BufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage)
     if (!b)
         return;
     // orphaned as GL does when the GPU may still read it, else written in place
-    if (!b->buf || b->size != static_cast<size_t>(size) || b->lastUse > g.completed)
+    if (!b->buf || static_cast<size_t>(size) > b->cap || b->lastUse > g.completed)
         bufAlloc(*b, static_cast<size_t>(size));
+    else
+        b->size = static_cast<size_t>(size); // (its own buffer again, the GPU done with it)
     if (data && b->map)
         std::memcpy(b->map, data, static_cast<size_t>(size));
 }
@@ -3185,7 +3285,7 @@ void swapchainUse(GLuint name, bool acquired)
     Tex *t = texOf(name);
     if (!t || !t->foreign || !g.ready)
         return;
-    endRendering();
+    endRendering("a swapchain image");
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.oldLayout = acquired ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     b.newLayout = acquired ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -3299,7 +3399,7 @@ void QueryCounter(GLuint q, GLenum target)
     auto it = g_tsIndex.find(q);
     if (it == g_tsIndex.end() || it->second >= 64)
         return;
-    endRendering();
+    endRendering("a timestamp");
     VkCommandBuffer c = cmd();
     vkCmdResetQueryPool(c, g_tsPool, it->second, 1);
     vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_tsPool, it->second);
@@ -3348,7 +3448,7 @@ static void readImage(GLuint name, GLint x, GLint y, GLsizei w, GLsizei h, void 
     Tex *o = imageOf(name, layer);
     if (!t || !o || isDepth(o->fmt) || w <= 0 || h <= 0)
         return;
-    endRendering();
+    endRendering("a read-back");
     barrier();
     const size_t row = static_cast<size_t>(w) * 4u;
     VkBuffer sb = VK_NULL_HANDLE;
