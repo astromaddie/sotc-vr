@@ -11538,7 +11538,7 @@ void main()
             if (native_vr::enabled() && vkgl::mode() == vkgl::Mode::Present)
             {
                 m_vr = native_vr::start(m_eyeW, m_eyeH);
-                std::fprintf(stderr, "[vr] %s\n", m_vr ? "eye loop on the render thread, drawing on Vulkan" : "no OpenXR session: the game runs flat");
+                std::fprintf(stderr, "[vr] %s\n", !m_vr ? "no OpenXR session: the game runs flat" : vkgl::present() ? "eye loop on the render thread, drawing on Vulkan" : "eye loop on the render thread, drawing on GL");
             }
             const bool vkStarted = m_vr;
 #else
