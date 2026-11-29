@@ -279,5 +279,12 @@ every gameplay pass reads 0 or 1 LSB against GL; one cinema pass (the bloom's ma
 depth contours. `SOTC_VK=1` now draws and presents everything on Vulkan (`XR_KHR_vulkan_enable2`, the runtime's one
 device, GL not called on the frame path), with a SPIR-V disk cache and a pipeline cache in
 `~/.local/share/SotCFrameVR/vk-cache`. Forced runs hold 66.6 to 68.7 eye frames a second through the route, the
-heaviest windows a little under the ceiling. The launcher still leaves `SOTC_VK` unset, so `SotCFrameVR` runs the GL
-path; `SOTC_VK=1` in diag.env (or the environment) turns Vulkan on.
+heaviest windows a little under the ceiling.
+
+Third pass: the cinema's bloom mask matches GL too (its texel row at 896 rows rounds differently on GL; worked out
+from GL's own pictures and corrected, docs/VR_ARCHITECTURE.md), so every pass of the stereo eyes, the HUD and the
+cinema reads 0 or 1 LSB against GL. The launcher now sets `SOTC_VK=1` for the VR title; `SOTC_VK=0` in diag.env or the
+environment keeps GL, and a runtime without vulkan_enable2 falls back to GL by itself. The final package is
+`~/build/sotc-frame/package-vk1-final` (celosia md5 ad98043a4b42f9a2fc9ca623cb17532d, built clean from 8d6e270): run
+once as it installs, it averaged 66.9 eye frames a second through the route against GL's 64.7, with one 10 s window at
+31.0 that GL doesn't have (docs/VR_ARCHITECTURE.md).

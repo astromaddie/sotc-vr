@@ -760,11 +760,20 @@ stereo frame, the HUD and cinema more often), the route:
 | HUD pictures | 52 | 616 | none: 0 in every pass |
 | Cinema eyes | 2 | 671 | 18 passes of one kind: the bloom's 256 x 256 mask from depth, up to 448 pixels |
 
-The cinema's mask is 0 or 1 where a pixel's GS depth is over or under the bloom threshold, so a different rounding
-of that one sum flips the pixels along depth contours (`vk-cinema-000488-p09-sheet.png`: dashed lines along the
-bridge's surfaces, no other difference). Gameplay's same pass matches. It reaches the cinema's bloom as a slightly
-different glow along a few contours; I didn't get to it (Zink and glslang turning `a + b * c` into one fused
-multiply-add differently is the likely cause, not checked).
+The cinema's mask is 0 or 1 where a pixel's GS depth is over or under the bloom threshold, and the differences ran
+along depth contours (`vk-cinema-000488-p09-sheet.png`). It wasn't the threshold sum: four variants of it (fused,
+`precise`, the division as a multiply) changed nothing, and nudging the texel row didn't fix it either. So I dumped
+the pass's inputs from a check (GL's depth as seeded, the uniforms, both pictures, `SOTC_VK_DUMP_DEPTH`) and worked
+the shader out in float32 offline. The texel is read at `(i + 0.5) x size / (512, 448)`; at the cinema's 896 rows
+that's `2 i + 1`, exactly on a texel boundary. Vulkan gets the exact value. GL (Mesa's GLSL compiler, then Zink)
+gets `((i + 0.5) x float(1 / 448)) x 896`, which comes out just over for many rows, and for the 122 rows from 192 on
+`895 -` it then truncates to the row below. That reproduces GL's pictures pixel for pixel in all 8 dumps (two
+cutscenes). Writing the line in GL's order with `precise` didn't take (Turnip still gave the exact value), so the
+Vulkan copy of the shader corrects those rows from a table made the same way in float32. Gameplay's eyes are 1024
+rows, where the same sum never lands on a boundary, which is why its mask always matched.
+
+After the fix, run rC5 (the whole route, every pass seeded from GL and compared): 485 stereo passes (6 frames), 631
+HUD passes (53 frames) and 673 cinema passes (2 cutscenes), every one 0 or 1 LSB.
 
 With `SOTC_VK=1` Vulkan draws and presents everything (above: the shadow answers the GL calls, the session on
 `XR_KHR_vulkan_enable2`, GL not called on the frame path). The dumps (`rP1` to `rP5`, the eye images as the headset
@@ -785,9 +794,24 @@ Steadiness (the scripted head, mean / 95th / max in degrees): rM1 still 0.024 / 
 / 0.389, fast 0.024 / 0.034 / 0.128; rM2 0.025 / 0.032 / 0.096, 0.028 / 0.051 / 0.389, 0.025 / 0.033 / 0.100; rG1
 (GL) 0.026 / 0.039 / 0.152, 0.029 / 0.056 / 0.479, 0.027 / 0.039 / 0.121. Round 3's level; nothing follows head speed.
 
-Not shipped: the gameplay pictures match GL (0 or 1 LSB in every pass) and the ride mostly sits at the ceiling, but
-the cinema's bloom mask still differs along depth contours, and the heaviest windows read 65 to 68 rather than 68.5,
-with one window at 56.8 in rM2. The launcher leaves `SOTC_VK` unset, so the title stays on GL.
+With the cinema matching too, Vulkan is the VR title's default: the launcher sets `SOTC_VK=1` (`SOTC_VK=0` in the
+environment or diag.env keeps GL). If the runtime has no `XR_KHR_vulkan_enable2` the session falls back to GL as
+before; `SOTC_VR_NO_XR_VULKAN=1` pretends that for a test. Run rF1 (`SOTC_VK=1` with it): `the eyes on GL`, the
+session on the GL context, the cinema and gameplay drawn (dumps at eye frames 4 000 and 8 000), gameplay windows
+66.5 to 68.6 eye frames a second over its 150 s.
+
+The final package (`package-vk1-final`, celosia md5 ad98043a4b42f9a2fc9ca623cb17532d, built clean from 8d6e270) as it
+installs, no `SOTC_VK` in diag.env, run rFinal (the route, 420 s, 1024 eyes, head culling at 15, the scripted head):
+the session on vulkan_enable2, 30 gameplay windows with 833 to 2 133 draws, 68.4 to 68.7 in 23 of them, 63.7 to 67.9
+in 6, and one window at 31.0 (2 002 draws, GPU span 31.1 ms, the GPU clock at its usual 903 MHz and 60 C). Mean 66.9
+(rG1, GL: 64.7). Steadiness still 0.025 / 0.034 / 0.105, turning 0.028 / 0.051 / 0.399, fast 0.026 / 0.034 / 0.094.
+
+That one window is the thing to look at before it goes in: Vulkan has had a few of these GPU stretches on the route
+(rP1 30 to 44 for a minute, rP3 one window at 41, rM2 one at 56.8, now this), always at 1 900 to 2 000 draws, while
+GL's slowest window on the same route was 55.8. The GPU span doubles with the draw count unchanged, so it's work on
+the GPU, not the recording. My first suspect is that every image stays in `GENERAL`, depth and stencil included, which
+can cost Turnip its depth compression and low-resolution Z on overdraw-heavy views; a Turnip trace of such a stretch
+would say.
 
 What changed for the cost: Zink's recording thread (60 to 69% of a core in round 3) and its submit thread are gone;
 the eye thread records the Vulkan commands itself, about 1 ms per 1 000 draws. The frame is now the GPU's (the span
@@ -801,13 +825,12 @@ the eye thread records the Vulkan commands itself, about 1 ms per 1 000 draws. T
 
 ### What's next for the Vulkan path
 
-1. The cinema's bloom mask: find the sum that rounds differently and make it round as GL's.
-2. The GPU: a Turnip trace of the Vulkan frame (which passes cost what), then the effect chain's full-size passes;
+1. The GPU: a Turnip trace of the Vulkan frame (which passes cost what), then the effect chain's full-size passes;
    foveation is the bigger lever now that the frame is the GPU's.
-3. Foveation: a fragment density map on the multiview world passes (`VK_EXT_fragment_density_map` with
+2. Foveation: a fragment density map on the multiview world passes (`VK_EXT_fragment_density_map` with
    `VK_VALVE_fragment_density_map_layered` for the two layers, the offset extensions for the gaze), as in
    foveation.md. The world passes are Vulkan render passes of ours now, so this is reachable.
-4. The SPIR-V cache could be filled at build time (a host run that writes the sources out), so the first launch
+3. The SPIR-V cache could be filled at build time (a host run that writes the sources out), so the first launch
    doesn't compile.
 
 ## Known limits
@@ -839,4 +862,4 @@ the eye thread records the Vulkan commands itself, about 1 ms per 1 000 draws. T
 | Rumble on the controllers | vr2 | built; forced runs never buzz | |
 | Single-pass stereo (multiview world passes) | vr3 | 0 pixels differ from two-pass in 15 dump frames, half the draw calls, no GL errors (rAB, rAB2) | |
 | Vulkan replay of the world passes (test modes) | vk1 | 13 checked frames: passes with near geometry match to 0 or 1, the far scenery's passes don't (rC1); the draws off Zink hold 68.3 to 68.6 eye frames a second in the ride (rT1, rT2) | |
-| Vulkan draws and presents (`SOTC_VK=1`, vulkan_enable2) | vk1 | every gameplay and HUD pass 0 or 1 LSB from GL (rC2), the cinema's bloom mask not yet; 66.6 to 68.7 and 56.8 to 68.6 eye frames a second against GL's 55.8 to 68.5 on the same route (rM1, rM2, rG1) | |
+| Vulkan draws and presents (`SOTC_VK=1`, vulkan_enable2), the default | vk1 | every stereo, HUD and cinema pass 0 or 1 LSB from GL (rC5); 66.6 to 68.7 and 56.8 to 68.6 eye frames a second against GL's 55.8 to 68.5 on the same route (rM1, rM2, rG1); the final package as installed by default (rFinal: 66.9 mean, one window at 31.0); the fall back to GL (rF1) | |
