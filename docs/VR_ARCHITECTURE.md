@@ -800,7 +800,7 @@ before; `SOTC_VR_NO_XR_VULKAN=1` pretends that for a test. Run rF1 (`SOTC_VK=1` 
 session on the GL context, the cinema and gameplay drawn (dumps at eye frames 4 000 and 8 000), gameplay windows
 66.5 to 68.6 eye frames a second over its 150 s.
 
-The final package (`package-vk1-final`, celosia md5 ad98043a4b42f9a2fc9ca623cb17532d, built clean from 8d6e270) as it
+The then final package (celosia md5 ad98043a4b42f9a2fc9ca623cb17532d, built clean from 8d6e270, since replaced) as it
 installs, no `SOTC_VK` in diag.env, run rFinal (the route, 420 s, 1024 eyes, head culling at 15, the scripted head):
 the session on vulkan_enable2, 30 gameplay windows with 833 to 2 133 draws, 68.4 to 68.7 in 23 of them, 63.7 to 67.9
 in 6, and one window at 31.0 (2 002 draws, GPU span 31.1 ms, the GPU clock at its usual 903 MHz and 60 C). Mean 66.9
@@ -822,6 +822,51 @@ the eye thread records the Vulkan commands itself, about 1 ms per 1 000 draws. T
   with the first (rP3, and one window at 41 that I can't place), 65.1 to 68.5 with both (rP4).
 - Barriers only where a pass reads or draws into something written since the last one (rP5): no change in the GPU
   span at the same draws, so I took it out again (it trades a measured nothing for a hazard risk).
+
+### Round 4, fourth pass: the dip (2026-11-29)
+
+rFinal's window at 31 eye frames a second, and the shorter ones before it (rP1, rP3, rM2), were Vulkan only. Traced
+the route on both renderers with `MESA_GPU_TRACES` (rTr1 Vulkan, rTr2 GL, the same package, `s/tr.py` sums Turnip's
+render passes per 10 s by size, GMEM or system memory, LRZ and UBWC):
+
+- The layouts weren't it. UBWC is on for our colour and depth images in `GENERAL` (`ubwc y|y`), and LRZ is off for
+  every depth pass on both renderers alike (GL: the clears mid-pass and depth loaded from the pass before; Vulkan the
+  same). So I left the images in `GENERAL`.
+- Per pass the GPU time is GL's: the world passes 1.6 to 2.4 ms in GMEM against GL's 1.6 to 1.7, the eye-sized
+  effect passes 0.29 ms against 0.27.
+- Two things GL (Zink) does that the shadow didn't. Zink records uploads into a command buffer of their own ahead of
+  the frame's, where the shadow ended the pass it was in for each texture and each new image's layout. And Zink keeps
+  and reuses buffer memory, where the shadow made a new Vulkan buffer and allocation every time GL respecified a buffer
+  with another size, which the frame's vertex and index arenas do every frame: device memory allocated and freed every
+  frame, the kernel's work, and where it can stall when the Frame's memory is tight (SteamVR leaves it a few GB).
+
+So: uploads and new images' layouts now go into an upload command buffer submitted ahead of each one (unless the
+texture was already drawn with in it), and buffers are kept in power-of-two sizes, written in place when the GPU is
+done with them and handed out again otherwise (`[vk] ... buffers made 0, reused 0` over each 600 gameplay frames
+after the start: no allocation in play). The traced runs didn't show the 31 itself (rTr1's lowest window was 62.4), so
+I can't put a trace of the collapse beside one without it; what's below is the route run again and again.
+
+The picture check after it (run rC6): 453 stereo passes (6 frames), 643 HUD passes (54 frames) and 635 cinema passes (2 cutscenes),
+every one 0 or 1 LSB.
+
+The route as installed by default (no `SOTC_VK`), 420 s, forced render, the scripted head, 1024 eyes, head culling at
+15 degrees, 30 gameplay windows each:
+
+| Run | Build | Eye frames a second | Windows under 68 | Lowest window | Draws |
+| --- | --- | --- | --- | --- | --- |
+| rD1 | uploads ahead | 66.6 to 68.7 | 3 | 66.6 (2 191 draws) | 809 to 2 261 |
+| rD2 | uploads ahead | 61.7 to 68.7 | 9 | 61.7 (2 021 draws) | 868 to 2 021 |
+| rD3 | + buffers reused (final) | 67.1 to 68.7 | 2 | 67.1 | 869 to 1 973 |
+| rD4 | final | 67.1 to 68.6 | 2 | 67.1 (2 249 draws) | 858 to 2 249 |
+| rD5 | final | 63.3 to 68.7 | 2 | 63.3 (1 604 draws) | 771 to 1 659 |
+
+rD4 rode across the field for most of its length (23 windows over 1 700 draws, all 67.1 to 68.6). No window under 60
+in any of them. Steadiness (mean / 95th / max, degrees): rD3 still 0.024 / 0.033 / 0.123, turning 0.027 / 0.049 /
+0.460, fast 0.024 / 0.033 / 0.107; rD4 0.026 / 0.037 / 0.148, 0.029 / 0.054 / 0.463, 0.026 / 0.038 / 0.132; rD5 0.027 /
+0.040 / 0.127, 0.031 / 0.052 / 0.457, 0.027 / 0.040 / 0.130, as before.
+
+The final package: `~/build/sotc-frame/package-vk1-final`, celosia md5 208d13035bc487688a37e485176e39a9, built clean
+from c7e4bac, byte for byte the binary rD3 to rD5 and rC6 ran.
 
 ### What's next for the Vulkan path
 

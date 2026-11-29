@@ -284,7 +284,12 @@ heaviest windows a little under the ceiling.
 Third pass: the cinema's bloom mask matches GL too (its texel row at 896 rows rounds differently on GL; worked out
 from GL's own pictures and corrected, docs/VR_ARCHITECTURE.md), so every pass of the stereo eyes, the HUD and the
 cinema reads 0 or 1 LSB against GL. The launcher now sets `SOTC_VK=1` for the VR title; `SOTC_VK=0` in diag.env or the
-environment keeps GL, and a runtime without vulkan_enable2 falls back to GL by itself. The final package is
-`~/build/sotc-frame/package-vk1-final` (celosia md5 ad98043a4b42f9a2fc9ca623cb17532d, built clean from 8d6e270): run
-once as it installs, it averaged 66.9 eye frames a second through the route against GL's 64.7, with one 10 s window at
-31.0 that GL doesn't have (docs/VR_ARCHITECTURE.md).
+environment keeps GL, and a runtime without vulkan_enable2 falls back to GL by itself. That package (celosia md5
+ad98043a4b42f9a2fc9ca623cb17532d, built from 8d6e270) averaged 66.9 eye frames a second through the route against
+GL's 64.7, but had one 10 s window at 31.0 that GL doesn't, so it wasn't installed.
+
+Fourth pass: the dip. Traced on both renderers, the layouts weren't it (UBWC on, LRZ off for both alike). The shadow
+cut passes for uploads and allocated new device memory for the frame's vertex buffers every frame, where Zink uploads
+ahead of the frame and reuses its memory; both now do the same here. Five full-route runs as the default since, none
+under 60 eye frames a second (docs/VR_ARCHITECTURE.md). The final package is `~/build/sotc-frame/package-vk1-final`, celosia md5
+208d13035bc487688a37e485176e39a9, built clean from c7e4bac.
