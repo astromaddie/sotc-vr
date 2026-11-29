@@ -12095,8 +12095,17 @@ void main()
             for (int e = 0; e < 2; ++e)
                 two[e] = r->vrRender(e, Renderer::kVrEye, Gs[e], in, w, h);
             const uint64_t c1 = r->drawStats.calls;
+            // SOTC_VR_STEREO_AB=merge (round 6): the second two-pass picture drawn without the merged draws and runs, so
+            // its comparison with the first is what the merges change (on the same frame, from the same history)
+            static const bool noMerge = std::getenv("SOTC_VR_STEREO_AB") && std::strcmp(std::getenv("SOTC_VR_STEREO_AB"), "merge") == 0;
+            const bool mergeWas = native_renderer::tuning().glMergeDraws;
+            if (noMerge)
+                native_renderer::tuning().glMergeDraws = false;
+            const uint64_t c2 = r->drawStats.calls;
             for (int e = 0; e < 2; ++e)
                 again[e] = r->vrRender(7 + e, Renderer::kVrEye, Gs[e], in, w, h);
+            const uint64_t c3 = r->drawStats.calls;
+            native_renderer::tuning().glMergeDraws = mergeWas;
             if (!dump)
                 return;
             std::vector<uint8_t> a(static_cast<size_t>(w) * h * 4u), b(a.size()), c(a.size());
@@ -12149,14 +12158,20 @@ void main()
                         std::fclose(fp);
                     }
                 }
-                std::fprintf(stderr, "[vr-ab] eye frame %llu game frame %llu eye %d: multiview vs two-pass %llu of %u pixels differ (most %d, %llu over 2); two-pass vs two-pass %llu (most %d, %llu over 2); draw calls multiview %llu, two-pass %llu\n",
+                std::fprintf(stderr, "[vr-ab] eye frame %llu game frame %llu eye %d: multiview vs two-pass %llu of %u pixels differ (most %d, %llu over 2); two-pass vs two-pass%s %llu (most %d, %llu over 2); draw calls multiview %llu, two-pass %llu%s %llu\n",
                              static_cast<unsigned long long>(index), static_cast<unsigned long long>(r->vrCam.gameFrame), e, static_cast<unsigned long long>(n1), w * h, m1,
-                             static_cast<unsigned long long>(o1), static_cast<unsigned long long>(n2), m2, static_cast<unsigned long long>(o2),
-                             static_cast<unsigned long long>(m_mvCalls), static_cast<unsigned long long>(c1 - c0));
+                             static_cast<unsigned long long>(o1), noMerge ? " unmerged" : "", static_cast<unsigned long long>(n2), m2, static_cast<unsigned long long>(o2),
+                             static_cast<unsigned long long>(m_mvCalls), static_cast<unsigned long long>(c1 - c0), noMerge ? ", unmerged" : ", again",
+                             static_cast<unsigned long long>(c3 - c2));
                 vrBindImage(mv[e], w, h);
                 vrDump(e ? "ab-mv-eye1" : "ab-mv-eye0", index, w, h, "(multiview)");
                 vrBindImage(two[e], w, h);
                 vrDump(e ? "ab-two-eye1" : "ab-two-eye0", index, w, h, "(two-pass)");
+                if (noMerge)
+                {
+                    vrBindImage(again[e], w, h);
+                    vrDump(e ? "ab-unmerged-eye1" : "ab-unmerged-eye0", index, w, h, "(two-pass, no merged draws)");
+                }
             }
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             r->boundFbo = r->boundProgram = ~0u;
