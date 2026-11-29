@@ -87,6 +87,7 @@ namespace
         VkBufferView bview = VK_NULL_HANDLE;
         uint64_t gen = 0;
         uint64_t seededPass = ~0ull;
+        bool rt = false; // drawn into (a framebuffer attachment): what a check seeds from GL
         std::vector<std::pair<uint64_t, int>> slots; // the bindless slots made for this name (key, kind)
     };
     struct Buf
@@ -259,7 +260,7 @@ namespace
 
     // ---- the capture ----
     bool g_inPass = false, g_inFrame = false, g_checkFrame = false;
-    const char *g_passWhat = "";
+    const char *g_passWhat = "", *g_frameWhat = "stereo";
     uint64_t g_passIndex = 0, g_frameIndex = 0, g_stereoFrames = 0;
     uint32_t g_passDraws = 0, g_framePasses = 0, g_frameDraws = 0, g_passInFrame = 0;
     // the recording's current Vulkan state
@@ -944,6 +945,12 @@ namespace
         case GL_TEXTURE_BUFFER:
             name = g_bufBind[2];
             break;
+        case GL_COPY_READ_BUFFER:
+            name = g_bufBind[4];
+            break;
+        case GL_COPY_WRITE_BUFFER:
+            name = g_bufBind[5];
+            break;
         default:
             return nullptr;
         }
@@ -1496,34 +1503,39 @@ namespace
     }
 
     // ---- the check: GL's pictures read back ----
-    void glRead(GLuint array, bool depth, std::vector<uint8_t> &out, uint32_t w, uint32_t h, uint32_t layers)
+    GLuint nameOf(const Tex *o)
     {
-        out.resize(static_cast<size_t>(w) * h * layers * (depth ? 8u : 4u));
+        for (auto &[n, t] : g_tex)
+            if (&t == o)
+                return n;
+        return 0;
+    }
+    void glRead(const Tex *o, std::vector<uint8_t> &out)
+    {
+        const bool depth = isDepth(o->fmt), array = o->target == GL_TEXTURE_2D_ARRAY;
+        const GLenum tgt = array ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+        out.resize(static_cast<size_t>(o->w) * o->h * o->layers * (depth ? 8u : 4u));
         ::glActiveTexture(GL_TEXTURE0 + 15);
-        ::glBindTexture(GL_TEXTURE_2D_ARRAY, array);
+        ::glBindTexture(tgt, nameOf(o));
         ::glPixelStorei(GL_PACK_ALIGNMENT, 1);
         if (depth)
-            ::glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, out.data());
+            ::glGetTexImage(tgt, 0, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, out.data());
         else
-            ::glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
-        ::glBindTexture(GL_TEXTURE_2D_ARRAY, g_bound[15][1]);
+            ::glGetTexImage(tgt, 0, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+        ::glBindTexture(tgt, g_bound[15][array ? 1 : 0]);
         ::glActiveTexture(GL_TEXTURE0 + g_unit);
     }
-    // An array image's contents from GL into its Vulkan copy (the check's start of a pass).
+    // A drawn-into image's contents from GL into its Vulkan copy (a checked pass starts from GL's pictures).
     void seed(GLuint name)
     {
         uint32_t layer = 0;
         Tex *o = imageOf(name, layer);
-        if (!o || o->target != GL_TEXTURE_2D_ARRAY || o->seededPass == g_passIndex)
+        if (!o || !o->rt || o->seededPass == g_passIndex)
             return;
         o->seededPass = g_passIndex;
-        GLuint arrayName = 0;
-        for (auto &[n, t] : g_tex)
-            if (&t == o)
-                arrayName = n;
         const bool depth = isDepth(o->fmt);
         std::vector<uint8_t> px;
-        glRead(arrayName, depth, px, o->w, o->h, o->layers);
+        glRead(o, px);
         endRendering();
         const size_t texels = static_cast<size_t>(o->w) * o->h * o->layers;
         VkBuffer sb = VK_NULL_HANDLE;
@@ -1581,20 +1593,29 @@ namespace
         }
         std::fclose(f);
     }
-    // After a checked pass: GL's picture against Vulkan's, eye by eye.
-    void compare()
+    // A pass: the draws into one framebuffer in a row (the check compares each against GL's).
+    struct Scope
     {
-        const Fbo &fb = g_fbo[g_rec.fbo];
+        bool open = false;
+        GLuint fbo = 0;
+        uint32_t draws = 0, index = 0;
+        const char *what = "";
+    } g_scope;
+    // After a checked pass: GL's picture against Vulkan's, layer by layer (both eyes of a multiview pass).
+    void compareScope()
+    {
+        const Scope sc = g_scope;
+        const Fbo &fb = g_fbo[sc.fbo];
+        Tex *t = texOf(fb.color);
         uint32_t layer = 0;
         Tex *o = imageOf(fb.color, layer);
-        if (!o || o->layers < 2)
+        if (!t || !o || isDepth(o->fmt))
             return;
-        GLuint arrayName = 0;
-        for (auto &[n, t] : g_tex)
-            if (&t == o)
-                arrayName = n;
+        uint32_t first = 0, count = o->layers;
+        if (fb.colorViews < 2 && t->view)
+            first = layer, count = 1;
         std::vector<uint8_t> glpx;
-        glRead(arrayName, false, glpx, o->w, o->h, o->layers);
+        glRead(o, glpx);
         endRendering();
         barrier();
         VkBuffer sb = VK_NULL_HANDLE;
@@ -1607,13 +1628,12 @@ namespace
         c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, o->layers};
         c.imageExtent = {o->w, o->h, 1};
         vkCmdCopyImageToBuffer(cmd(), o->image, VK_IMAGE_LAYOUT_GENERAL, sb, 1, &c);
-        Slot *was = &slot();
         submit(true);
-        (void)was;
         const uint8_t *vk = p;
         const size_t per = static_cast<size_t>(o->w) * o->h * 4u;
         std::string line;
-        for (uint32_t e = 0; e < 2; ++e)
+        int worst = 0;
+        for (uint32_t e = first; e < first + count; ++e)
         {
             uint64_t differ = 0, hist[6] = {};
             int maxd = 0;
@@ -1629,28 +1649,36 @@ namespace
                 }
                 maxd = std::max(maxd, d);
             }
+            worst = std::max(worst, maxd);
             char b[256];
-            std::snprintf(b, sizeof b, " eye%u differ %llu of %zu (max %d; by size 1 / 2-3 / 4-7 / 8-15 / 16-63 / 64+: %llu %llu %llu %llu %llu %llu)", e,
+            std::snprintf(b, sizeof b, " layer%u differ %llu of %zu (max %d; 1 / 2-3 / 4-7 / 8-15 / 16-63 / 64+: %llu %llu %llu %llu %llu %llu)", e,
                           static_cast<unsigned long long>(differ), per / 4u, maxd, (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2],
                           (unsigned long long)hist[3], (unsigned long long)hist[4], (unsigned long long)hist[5]);
             line += b;
         }
         ++g_stats.checks;
-        std::fprintf(stderr, "[vk-check] stereo frame %llu pass %u (%s, %u draws, %ux%u):%s\n", static_cast<unsigned long long>(g_stereoFrames), g_passInFrame, g_passWhat,
-                     g_passDraws, o->w, o->h, line.c_str());
+        std::fprintf(stderr, "[vk-check] %s frame %llu pass %u (%s, %u draws, %ux%u%s):%s\n", g_frameWhat, static_cast<unsigned long long>(g_stereoFrames), sc.index, sc.what,
+                     sc.draws, o->w, o->h, fb.colorViews >= 2 ? " multiview" : "", line.c_str());
         static const char *dir = std::getenv("SOTC_VR_DUMP_DIR");
         static const int maxDumps = std::getenv("SOTC_VK_DUMPS") ? std::atoi(std::getenv("SOTC_VK_DUMPS")) : 48;
-        if (dir && g_passDraws >= 100 && g_dumps < maxDumps)
+        if (dir && worst > 1 && g_dumps < maxDumps)
         {
             g_dumps += 3;
+            const uint8_t *gl0 = glpx.data() + first * per, *vk0 = vk + first * per;
             char path[512];
-            std::snprintf(path, sizeof path, "%s/vk-%06llu-p%u-gl.ppm", dir, static_cast<unsigned long long>(g_stereoFrames), g_passInFrame);
-            dumpPpm(path, glpx.data(), o->w, o->h, false, nullptr);
-            std::snprintf(path, sizeof path, "%s/vk-%06llu-p%u-vk.ppm", dir, static_cast<unsigned long long>(g_stereoFrames), g_passInFrame);
-            dumpPpm(path, vk, o->w, o->h, false, nullptr);
-            std::snprintf(path, sizeof path, "%s/vk-%06llu-p%u-diff16.ppm", dir, static_cast<unsigned long long>(g_stereoFrames), g_passInFrame);
-            dumpPpm(path, glpx.data(), o->w, o->h, true, vk);
+            std::snprintf(path, sizeof path, "%s/vk-%s-%06llu-p%02u-gl.ppm", dir, g_frameWhat, static_cast<unsigned long long>(g_stereoFrames), sc.index);
+            dumpPpm(path, gl0, o->w, o->h, false, nullptr);
+            std::snprintf(path, sizeof path, "%s/vk-%s-%06llu-p%02u-vk.ppm", dir, g_frameWhat, static_cast<unsigned long long>(g_stereoFrames), sc.index);
+            dumpPpm(path, vk0, o->w, o->h, false, nullptr);
+            std::snprintf(path, sizeof path, "%s/vk-%s-%06llu-p%02u-diff16.ppm", dir, g_frameWhat, static_cast<unsigned long long>(g_stereoFrames), sc.index);
+            dumpPpm(path, gl0, o->w, o->h, true, vk0);
         }
+    }
+    void scopeEnd()
+    {
+        if (g_scope.open && g_checkFrame)
+            compareScope();
+        g_scope.open = false;
     }
 
     // ---- recording ----
@@ -1690,12 +1718,7 @@ namespace
             // the pass starts from GL's pictures
             for (GLuint n : {fb.color, fb.depth})
                 if (n)
-                {
-                    uint32_t l = 0;
-                    if (Tex *o = imageOf(n, l))
-                        if (o->target == GL_TEXTURE_2D_ARRAY)
-                            seed(n);
-                }
+                    seed(n);
         }
         if (g_rec.rendering && g_rec.fbo == g_curFbo)
         {
@@ -1742,8 +1765,10 @@ namespace
         g_rec.setsBound = false;
         return true;
     }
+    void scopeFor(GLuint fbo);
     void clearNow(GLbitfield mask)
     {
+        scopeFor(g_curFbo);
         uint32_t vm = 0;
         VkFormat cf, df;
         if (!beginRendering(vm, cf, df))
@@ -1786,6 +1811,7 @@ namespace
             skip("not triangles");
             return;
         }
+        scopeFor(g_curFbo);
         Program *p = curProgram();
         if (!p || !build(g_curProgram, *p))
         {
@@ -1802,13 +1828,8 @@ namespace
             const int tgt = s.kind == 1 ? 1 : s.kind == 2 ? 2 : 0;
             const GLuint name = unit >= 0 && unit < 16 ? g_bound[unit][tgt] : 0;
             uint32_t slotIndex = name ? slotFor(name, s.kind) : ~0u;
-            if (slotIndex != ~0u && g_checkFrame && s.kind == 1)
-            {
-                uint32_t l = 0;
-                Tex *o = imageOf(name, l);
-                if (o && o->seededPass != g_passIndex)
-                    seed(name);
-            }
+            if (slotIndex != ~0u && g_checkFrame)
+                seed(name); // (only what's drawn into)
             pc[k] = slotIndex == ~0u ? 0u : slotIndex; // (unbound: slot 0, as GL reads an incomplete texture: nothing the picture keeps)
         }
         uint32_t viewMask = 0;
@@ -1973,9 +1994,28 @@ namespace
         else
             vkCmdDraw(c, count, instances, first, baseInstance);
         ++g_passDraws;
+        ++g_scope.draws;
         ++g_stats.draws;
     }
-    bool capturing() { return g_inPass && g.ready; }
+    bool frameScope()
+    {
+        static const bool world = std::getenv("SOTC_VK_SCOPE") && std::strcmp(std::getenv("SOTC_VK_SCOPE"), "world") == 0;
+        return !world;
+    }
+    bool capturing() { return g.ready && g_inFrame && (g_inPass || frameScope()); }
+    // A new pass when the framebuffer changes (before anything of it is resolved or seeded).
+    void scopeFor(GLuint fbo)
+    {
+        if (g_scope.open && g_scope.fbo == fbo)
+            return;
+        scopeEnd();
+        g_scope.open = true;
+        g_scope.fbo = fbo;
+        g_scope.draws = 0;
+        g_scope.index = ++g_passInFrame;
+        g_scope.what = g_inPass ? g_passWhat : "fx";
+        ++g_passIndex;
+    }
     struct Timed
     {
         double t0;
@@ -2005,15 +2045,22 @@ Mode mode()
     return g_mode;
 }
 
-void frameBegin(uint64_t index)
+void frameBegin(uint64_t index, const char *what)
 {
-    if (!on() || !init())
+    if (!on() || !init() || g_inFrame)
         return;
     g_inFrame = true;
     g_frameIndex = index;
-    ++g_stereoFrames;
+    g_frameWhat = what;
     static const uint64_t every = std::getenv("SOTC_VK_CHECK_EVERY") ? std::strtoull(std::getenv("SOTC_VK_CHECK_EVERY"), nullptr, 10) : 600u;
-    g_checkFrame = mode() == Mode::Check && every && g_stereoFrames % every == 0u;
+    const bool stereo = std::strcmp(what, "stereo") == 0;
+    static uint64_t others = 0;
+    if (stereo)
+        ++g_stereoFrames;
+    else
+        ++others;
+    // (the HUD's and the cinema's renders checked every so often too, counted apart)
+    g_checkFrame = mode() == Mode::Check && every && (stereo ? g_stereoFrames % every == 0u : others % (every / 4u + 1u) == 0u);
     g_framePasses = g_frameDraws = g_passInFrame = 0;
     g_stats.frameCpu = 0;
     Timed t;
@@ -2027,7 +2074,9 @@ void frameEnd()
 {
     if (!g_inFrame)
         return;
+    scopeEnd();
     g_inFrame = false;
+    g_inPass = false;
     {
         Timed t;
         endRendering();
@@ -2059,9 +2108,7 @@ void passEnd()
     g_inPass = false;
     ++g_stats.passes;
     g_frameDraws += g_passDraws;
-    if (g_checkFrame && g_rec.rendering)
-        compare();
-    endRendering();
+    scopeEnd();
 }
 void bufferWrite(GLuint buffer, size_t offset, const void *data, size_t bytes)
 {
@@ -2312,6 +2359,25 @@ void BindBuffer(GLenum target, GLuint b)
         g_vao[g_curVao].elements = b;
     else if (target == GL_TEXTURE_BUFFER)
         g_bufBind[2] = b;
+    else if (target == GL_COPY_READ_BUFFER)
+        g_bufBind[4] = b;
+    else if (target == GL_COPY_WRITE_BUFFER)
+        g_bufBind[5] = b;
+}
+// GL copies between buffers on the GPU (the renderer's run copies and pool moves): the mirrors are mapped, so the same
+// bytes are copied on the CPU, in GL's order.
+void CopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size)
+{
+    ::glCopyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
+    if (!on())
+        return;
+    Buf *from = bufBound(readTarget), *to = bufBound(writeTarget);
+    if (!from || !to || !from->map || !to->map || static_cast<size_t>(readOffset + size) > from->size || static_cast<size_t>(writeOffset + size) > to->size)
+    {
+        skip("a buffer copy not mirrored");
+        return;
+    }
+    std::memmove(to->map + writeOffset, from->map + readOffset, static_cast<size_t>(size));
 }
 void BufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage)
 {
@@ -2374,6 +2440,8 @@ void FramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GL
     if (!on())
         return;
     Fbo &f = g_fbo[g_curFbo];
+    if (Tex *x = texOf(t))
+        (x->view ? g_tex[x->orig] : *x).rt = true;
     if (attachment == GL_COLOR_ATTACHMENT0)
         f.color = t, f.colorViews = 0;
     else if (attachment == GL_DEPTH_STENCIL_ATTACHMENT || attachment == GL_DEPTH_ATTACHMENT)
@@ -2385,6 +2453,8 @@ void FramebufferTextureMultiview(GLenum target, GLenum attachment, GLuint t, GLi
     if (!on())
         return;
     Fbo &f = g_fbo[g_curFbo];
+    if (Tex *x = texOf(t))
+        x->rt = true;
     if (attachment == GL_COLOR_ATTACHMENT0)
         f.color = t, f.colorViews = views;
     else if (attachment == GL_DEPTH_STENCIL_ATTACHMENT || attachment == GL_DEPTH_ATTACHMENT)
@@ -2635,15 +2705,7 @@ void Clear(GLbitfield mask)
     if (capturing())
     {
         Timed t;
-        if (g_checkFrame)
-        {
-            // (seeded before GL clears)
-            const Fbo &fb = g_fbo[g_curFbo];
-            for (GLuint n : {fb.color, fb.depth})
-                if (n)
-                    seed(n);
-        }
-        clearNow(mask);
+        clearNow(mask); // (a checked pass seeds its targets from GL first, before GL clears)
     }
     ::glClear(mask);
 }
@@ -2655,7 +2717,7 @@ void DrawArrays(GLenum mode, GLint first, GLsizei count)
         Timed t;
         drawNow(mode, false, static_cast<uint32_t>(count), static_cast<uint32_t>(first), 1, 0);
     }
-    if (!(capturing() && g_mode == Mode::Timing))
+    if (!(g_inPass && g.ready && g_mode == Mode::Timing))
         ::glDrawArrays(mode, first, count);
 }
 void DrawElements(GLenum mode, GLsizei count, GLenum type, const void *offset)
@@ -2668,7 +2730,7 @@ void DrawElements(GLenum mode, GLsizei count, GLenum type, const void *offset)
         else
             skip("16-bit indices");
     }
-    if (!(capturing() && g_mode == Mode::Timing))
+    if (!(g_inPass && g.ready && g_mode == Mode::Timing))
         ::glDrawElements(mode, count, type, offset);
 }
 void DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint base)
@@ -2678,7 +2740,7 @@ void DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GL
         Timed t;
         drawNow(mode, false, static_cast<uint32_t>(count), static_cast<uint32_t>(first), static_cast<uint32_t>(instances), base);
     }
-    if (!(capturing() && g_mode == Mode::Timing))
+    if (!(g_inPass && g.ready && g_mode == Mode::Timing))
         g_glDrawArraysBI(mode, first, count, instances, base);
 }
 void DrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void *offset, GLsizei instances, GLuint base)
@@ -2691,7 +2753,7 @@ void DrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, 
         else
             skip("16-bit indices");
     }
-    if (!(capturing() && g_mode == Mode::Timing))
+    if (!(g_inPass && g.ready && g_mode == Mode::Timing))
         g_glDrawElementsBI(mode, count, type, offset, instances, base);
 }
 void *proc(const char *name, void *gl)

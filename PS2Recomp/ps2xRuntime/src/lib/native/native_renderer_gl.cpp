@@ -4598,7 +4598,14 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 bloom.enabled = glow.enabled = dof.enabled = false;
                 savedBlurs.swap(blurs);
             }
+#if defined(PS2X_VK)
+            static uint64_t vkOthers = 0;
+            vkgl::frameBegin(++vkOthers, mode == kVrHud ? "hud" : mode == kVrCinema ? "cinema" : "eye");
+#endif
             render(w, h);
+#if defined(PS2X_VK)
+            vkgl::frameEnd();
+#endif
             const GLuint picture = colorPlain.texture;
             if (mode == kVrHud)
             {

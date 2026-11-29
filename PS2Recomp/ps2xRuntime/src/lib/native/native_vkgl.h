@@ -33,7 +33,7 @@ namespace vkgl
     inline bool on() { return mode() != Mode::Off; }
 
     // The renderer's frame bounds and its multiview world passes.
-    void frameBegin(uint64_t index);
+    void frameBegin(uint64_t index, const char *what = "stereo");
     void frameEnd();
     void passBegin(const char *what);
     void passEnd();
@@ -61,6 +61,7 @@ namespace vkgl
     void BufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage);
     void BufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data);
     void BufferStorage(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags);
+    void CopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size);
     void GenFramebuffers(GLsizei n, GLuint *f);
     void DeleteFramebuffers(GLsizei n, const GLuint *f);
     void BindFramebuffer(GLenum target, GLuint f);
@@ -127,6 +128,7 @@ namespace vkgl
 #define glBindBuffer vkgl::BindBuffer
 #define glBufferData vkgl::BufferData
 #define glBufferSubData vkgl::BufferSubData
+#define glCopyBufferSubData vkgl::CopyBufferSubData
 #define glGenFramebuffers vkgl::GenFramebuffers
 #define glDeleteFramebuffers vkgl::DeleteFramebuffers
 #define glBindFramebuffer vkgl::BindFramebuffer
