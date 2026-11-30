@@ -4774,7 +4774,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 allOut[0] &= o[0] < -o[3], allOut[1] &= o[0] > o[3], allOut[2] &= o[1] < -o[3], allOut[3] &= o[1] > o[3], allOut[4] &= o[3] < 0.0f;
                 const float x[3] = {o[0], o[1], o[3]}; // (vr.in: the game camera's own intrinsics)
                 for (int r = 0; r < 3; ++r)
-                    cam[c][r] = vr.in.inv[r * 3] * x[0] + vr.in.inv[r * 3 + 1] * x[1] + vr.in.inv[r * 3 + 2] * x[2];
+                    cam[c][r] = vr.in.inv[r * 3] * x[0] + vr.in.inv[r * 3 + 1] * x[1] + vr.in.inv[r * 3 + 2] * x[2] + vr.in.wideT[r];
             }
             if (!(allOut[0] || allOut[1] || allOut[2] || allOut[3] || allOut[4]))
                 return false; // (some of it in the game's own view)
@@ -12265,7 +12265,7 @@ void main()
                     q[k] = clip[k] * v[0] + clip[4 + k] * v[1] + clip[8 + k] * v[2] + clip[12 + k];
                 float c[3];
                 for (int k = 0; k < 3; ++k) // (the eye path's: inv x the clip's x, y, w)
-                    c[k] = in.inv[k * 3] * q[0] + in.inv[k * 3 + 1] * q[1] + in.inv[k * 3 + 2] * q[3];
+                    c[k] = in.inv[k * 3] * q[0] + in.inv[k * 3 + 1] * q[1] + in.inv[k * 3 + 2] * q[3] + in.wideT[k]; // (near1)
                 for (int k = 0; k < 3; ++k)
                     o[k] = in.level[k * 3] * c[0] + in.level[k * 3 + 1] * c[1] + in.level[k * 3 + 2] * c[2];
             };
@@ -12384,11 +12384,12 @@ void main()
         // edge on a dimmed box), made again only when the text changes. False: nothing to show.
         bool vrScaleLabel(const char *text)
         {
-            static const uint8_t font[12][7] = {
+            static const uint8_t font[13][7] = {
                 {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
                 {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
                 {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
                 {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}, {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11},
+                {0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15}, // near1: 'm' for the near view's distance ("2.0 m")
             };
             if (m_vgl.scaleTex && std::strcmp(text, m_vgl.scaleText) == 0)
                 return true;
@@ -12402,7 +12403,7 @@ void main()
             for (int c = 0; c < n; ++c)
             {
                 const char ch = text[c];
-                const int g = ch >= '0' && ch <= '9' ? ch - '0' : ch == '.' ? 10 : ch == 'x' ? 11 : -1;
+                const int g = ch >= '0' && ch <= '9' ? ch - '0' : ch == '.' ? 10 : ch == 'x' ? 11 : ch == 'm' ? 12 : -1;
                 if (g < 0)
                     continue;
                 for (int y = 0; y < 7; ++y)
@@ -12669,6 +12670,8 @@ void main()
                 n += std::snprintf(line + n, sizeof line - n, " %.7g", cam.clip[i]);
             for (int i = 0; i < 16; ++i)
                 n += std::snprintf(line + n, sizeof line - n, " %.7g", cam.wide ? cam.wideInv[i] : (i % 5 == 0 ? 1.0f : 0.0f));
+            for (int i = 0; i < 3; ++i) // (near1: where the culling camera stood, canonical)
+                n += std::snprintf(line + n, sizeof line - n, " %.7g", cam.wide ? cam.wideT[i] : 0.0f);
             s += line;
             s += "\n";
             // the camera's full inverse (double)
@@ -12702,6 +12705,33 @@ void main()
                             a[rr][k] -= fct * a[cc][k];
                     }
             }
+            // near1: the draws' clip through wideInv is the culling camera's, which stood wideT off the game's: a world
+            // point through the game camera's inverse lands V3^-1 (sign x wideT) off, taken back here
+            double dW[3] = {0, 0, 0};
+            if (cam.wide && (cam.wideT[0] != 0.0f || cam.wideT[1] != 0.0f || cam.wideT[2] != 0.0f))
+            {
+                const native_vr::Intrinsics vin = native_vr::intrinsics(cam);
+                double V3[3][3], tc[3];
+                for (int rr = 0; rr < 3; ++rr)
+                {
+                    tc[rr] = vin.sign[rr] * cam.wideT[rr];
+                    for (int cc = 0; cc < 3; ++cc)
+                        V3[rr][cc] = cam.view[cc * 4 + rr];
+                }
+                const double det = V3[0][0] * (V3[1][1] * V3[2][2] - V3[1][2] * V3[2][1]) - V3[0][1] * (V3[1][0] * V3[2][2] - V3[1][2] * V3[2][0]) +
+                                   V3[0][2] * (V3[1][0] * V3[2][1] - V3[1][1] * V3[2][0]);
+                if (std::fabs(det) > 1e-12)
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        // Cramer: column k of V3 replaced by tc
+                        double M[3][3];
+                        for (int rr = 0; rr < 3; ++rr)
+                            for (int cc = 0; cc < 3; ++cc)
+                                M[rr][cc] = cc == k ? tc[rr] : V3[rr][cc];
+                        dW[k] = (M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
+                                 M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0])) / det;
+                    }
+            }
             if (ok)
             {
                 std::unordered_map<uint64_t, int> seen;
@@ -12727,7 +12757,7 @@ void main()
                     if (std::fabs(wp[3]) < 1e-12 || g[3] <= 0.0)
                         continue;
                     std::snprintf(line, sizeof line, "P %llu %llx %.6f %.6f %.6f %.5f %.5f %.4f\n", static_cast<unsigned long long>(cam.gameFrame),
-                                  static_cast<unsigned long long>(d.mesh), wp[0] / wp[3], wp[1] / wp[3], wp[2] / wp[3], g[0] / g[3], g[1] / g[3], g[3]);
+                                  static_cast<unsigned long long>(d.mesh), wp[0] / wp[3] + dW[0], wp[1] / wp[3] + dW[1], wp[2] / wp[3] + dW[2], g[0] / g[3], g[1] / g[3], g[3]);
                     s += line;
                     ++logged;
                 }

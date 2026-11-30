@@ -4493,6 +4493,10 @@ namespace sotc_native
             native_vr::Shown shown;
             native_vr::CamPose raw;
             bool rawOk = false;
+            bool hasAnchor = false, riding = false;
+            float anchor[3] = {};
+            float wideT[3] = {}; // near1: the culling camera's place (canonical game camera space), 0 at the game camera
+            uint64_t riddenFrames = 0;
             // What the context holds since the last turn (the camera a draw made now gets), and the frame's own: the
             // camera manager runs after the frame's draws, so its turn is for the next frame's, and the frame keeps
             // the camera its draws were made with (vib3). With the calmer camera that includes its step: the shown
@@ -4501,9 +4505,12 @@ namespace sotc_native
             {
                 bool valid = false, wide = false;
                 float clip[16] = {}, view[16] = {}, inv[16] = {};
+                float t[3] = {}; // near1: where the culling camera stood (canonical game camera space)
                 native_vr::Shown shown;
                 native_vr::CamPose raw;
                 bool rawOk = false;
+                bool hasAnchor = false; // near1: the near view's anchor (Wander, or Agro while he rides) as the turn read it
+                float anchor[3] = {};
             };
             Camera cur, drawn;
             bool drawnNoted = false;
@@ -4602,6 +4609,7 @@ namespace sotc_native
             }
             g.wide = false;
             g.ctx = cam;
+            std::memset(g.wideT, 0, sizeof(g.wideT));
             for (int i = 0; i < kN; ++i)
                 load(cam + kFields[i], g.saved[i]);
             ++g.applies;
@@ -4622,7 +4630,28 @@ namespace sotc_native
                 std::memcpy(&dt, g_ram + 0x014657D0u, 4);
                 g.rawOk = native_vr::levelledPose(fc, g.raw);
                 if (step) // (a frame end's turn for a frame the camera manager won't run: the camera stays, so does the shown one)
-                    g.shown = native_vr::smoothCamera(g.key, g.raw, dt, g.rawOk && bars == 0.0f);
+                {
+                    // near1: the near view's anchor, read here with the camera the turn is for: Wander's place (+0x170),
+                    // or Agro's while he rides (his class's +0x950 names the horse; his own place reads 0 then)
+                    g.hasAnchor = g.riding = false;
+                    const uint32_t index = raw32(0x01465900u) & 0xFFFFu;
+                    const uint32_t player = index ? raw32(0x0021B900u + index * 24u) : 0u;
+                    if (player && !(player & 3u) && player < 0x2000000u - 0xA00u)
+                    {
+                        const uint32_t horse = raw32(player + 0x90u + 0x950u);
+                        const bool rides = horse && horse != player && !(horse & 3u) && horse < 0x2000000u - 0x180u;
+                        const uint32_t from = rides ? horse : player;
+                        for (uint32_t j = 0; j < 3u; ++j)
+                            std::memcpy(&g.anchor[j], g_ram + from + 0x170u + j * 4u, 4);
+                        // (not a place yet: the opening's frames read 0 0 0, before he's put in the world)
+                        g.hasAnchor = std::isfinite(g.anchor[0]) && std::isfinite(g.anchor[1]) && std::isfinite(g.anchor[2]) &&
+                                      !(g.anchor[0] == 0.0f && g.anchor[1] == 0.0f && g.anchor[2] == 0.0f);
+                        g.riding = rides;
+                        g.riddenFrames += rides ? 1u : 0u;
+                    }
+                    const native_vr::Shown calm = native_vr::smoothCamera(g.key, g.raw, dt, g.rawOk && bars == 0.0f);
+                    g.shown = native_vr::nearView(g.key, calm, g.raw, g.hasAnchor ? g.anchor : nullptr, g.riding, dt, g.rawOk && bars == 0.0f);
+                }
                 static const bool cullRaw = std::getenv("SOTC_VR_CAMERA_CULL_RAW") != nullptr; // (a test: culled for the game's camera)
                 if (g.shown.on && !cullRaw)
                 {
@@ -4634,6 +4663,9 @@ namespace sotc_native
                 g.cur.shown = g.shown;
                 g.cur.raw = g.raw;
                 g.cur.rawOk = g.rawOk;
+                g.cur.hasAnchor = g.hasAnchor;
+                std::memcpy(g.cur.anchor, g.anchor, sizeof(g.anchor));
+                std::memset(g.cur.t, 0, sizeof(g.cur.t));
             }
             float q[4], t[4]; // tangents left, right, up, down
             if (bars > 0.0f || !native_vr::cullView(q, t))
@@ -4649,6 +4681,10 @@ namespace sotc_native
             // space is the shown camera's (shR, shT from the levelled game camera), so B also carries its turn. Its
             // move (shT) isn't culled for: a translation in Wm would give wideInv a z column the eye path's x, y, w
             // fold can't take; the calmer camera keeps it small (a big jump fades), inside the cull margin.
+            // near1: the near view stands units from the game camera, so there the culling camera stands at the shown
+            // camera too: each matrix M is taken there first (M x T, T the move in its own space: the camera's for a
+            // projection, the world's for one with the view in it), then turned and widened as before. Wm^-1 stays the
+            // turn's alone; the eye path adds the move back after its x, y, w fold (wideT).
             const double x = q[0], y = q[1], z = q[2], w = q[3];
             const double R[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
                                  2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
@@ -4683,7 +4719,61 @@ namespace sotc_native
             mul(tmp, Pi, Wm);
             if (!inv(Wm, Wi))
                 return;
-            // clip-out matrices: Wm x M
+            // near1: the culling camera's place, canonical: the shown camera's origin, c_s = level^T (-shR^T shT); the
+            // move before the turn in the game's camera space, t_c = -sign c_s, and in the world, V3^-1 t_c
+            double cs[3] = {0, 0, 0}, Tc[16] = {}, Tw[16] = {};
+            bool moved = false;
+            if (native_vr::nearOn() && g.shown.on && g.shown.hasCull)
+            {
+                // (the near view's culling place, world, into canonical camera space: sign x (V3 p + t))
+                float vf[16];
+                load(cam + 0x1A0u, vf);
+                for (int r = 0; r < 3; ++r)
+                    cs[r] = in.sign[r] * (vf[r] * g.shown.cull[0] + vf[4 + r] * g.shown.cull[1] + vf[8 + r] * g.shown.cull[2] + vf[12 + r]);
+                moved = std::fabs(cs[0]) + std::fabs(cs[1]) + std::fabs(cs[2]) > 1e-6;
+            }
+            if (moved)
+            {
+                double V[16], Vi[16];
+                float vf[16];
+                load(cam + 0x1A0u, vf);
+                toD(vf, V);
+                if (!inv(V, Vi))
+                    return;
+                Tc[0] = Tc[5] = Tc[10] = Tc[15] = 1.0;
+                for (int r = 0; r < 3; ++r)
+                    Tc[12 + r] = -in.sign[r] * cs[r];
+                mul(Vi, Tc, tmp); // V^-1 Tc V: the move in the world
+                mul(tmp, V, Tw);
+            }
+            // a matrix with the view in it moves by the world's move, a projection alone by the camera's: a projection's
+            // x, y and w rows have no translation column
+            const auto moveOf = [&](const double m[16]) -> const double *
+            {
+                const double s3 = std::max({std::fabs(m[0]), std::fabs(m[5]), std::fabs(m[11]), std::fabs(m[3]), 1e-9});
+                const bool proj = std::fabs(m[12]) + std::fabs(m[13]) + std::fabs(m[15]) < 1e-5 * s3;
+                return proj ? Tc : Tw;
+            };
+            if (moved)
+            {
+                static bool said = false;
+                if (!said)
+                {
+                    said = true;
+                    std::string kinds;
+                    for (int i : {kF40, kF100, kF1E0, kF220, kF260, kF2A0, kF360, kF420, kF5A0, kF5E0})
+                    {
+                        double m[16];
+                        toD(g.saved[i], m);
+                        char b[32];
+                        std::snprintf(b, sizeof b, " +0x%X %s", kFields[i], moveOf(m) == Tc ? "projection" : "view");
+                        kinds += b;
+                    }
+                    std::fprintf(stderr, "[vr-near] the culling camera stands at the near view (%.3f %.3f %.3f units from the game camera):%s\n", cs[0], cs[1], cs[2],
+                                 kinds.c_str());
+                }
+            }
+            // clip-out matrices: Wm x M (near1: Wm x M x T)
             float out[kN][16];
             for (int i = 0; i < kN; ++i)
                 std::memcpy(out[i], g.saved[i], 64);
@@ -4691,6 +4781,8 @@ namespace sotc_native
             {
                 double m[16];
                 toD(g.saved[i], m);
+                if (moved)
+                    mul(m, moveOf(m), m);
                 mul(Wm, m, m);
                 toF(m, out[i]);
             }
@@ -4702,7 +4794,7 @@ namespace sotc_native
                 mul(D, P, m);
                 toF(m, out[kF1E0]);
             }
-            // screen products: X = S x Y made again as S x Y' (S kept): X' = X x Y^-1 x Wm x Y
+            // screen products: X = S x Y made again as S x Y' (S kept): X' = X x Y^-1 x Wm x Y (near1: x T, Y's move)
             const auto again = [&](int xi, int yi)
             {
                 double X[16], Y[16], Yi[16], r[16];
@@ -4713,6 +4805,8 @@ namespace sotc_native
                 mul(X, Yi, r);
                 mul(r, Wm, r);
                 mul(r, Y, r);
+                if (moved)
+                    mul(r, moveOf(Y), r);
                 toF(r, out[xi]);
                 return true;
             };
@@ -4727,13 +4821,18 @@ namespace sotc_native
                 float vf[16];
                 load(cam + 0x1A0u, vf);
                 toD(vf, V);
+                if (moved && std::getenv("SOTC_VR_NEAR_LOD"))
+                    mul(Tc, V, V); // (near1, a test: the depth keys and levels of detail from the near view's place)
                 mul(B, V, V);
                 toF(V, g.headView);
             }
+            for (int r = 0; r < 3; ++r)
+                g.wideT[r] = static_cast<float>(cs[r]);
             g.wide = true;
             ++g.wides;
             g.cur.wide = true;
             std::memcpy(g.cur.inv, g.wideInv, 64);
+            std::memcpy(g.cur.t, g.wideT, sizeof(g.cur.t));
             static int logged = 0;
             if (logged < 2)
             {
@@ -4768,13 +4867,17 @@ namespace sotc_native
         // The frame's end: whether the context the frame was drawn with holds the wide camera (the game's own clip out,
         // and the map back); then, if the camera manager didn't run this frame (a pause), the context turned again for
         // the head now, for the next frame's culling.
-        bool frameEnd(uint32_t ctx, float origClip[16], float view[16], float wideInv[16], native_vr::Shown &shown, native_vr::CamPose &raw, bool &rawOk)
+        bool frameEnd(uint32_t ctx, float origClip[16], float view[16], float wideInv[16], native_vr::Shown &shown, native_vr::CamPose &raw, bool &rawOk,
+                      float wideT[3], bool &hasAnchor, float anchor[3])
         {
             // the calmer camera's step that culled the context now, before any turn for the next (the frame's own when
             // the camera manager didn't turn it after its draws, or with the A/B below)
             shown = g.shown;
             raw = g.raw;
             rawOk = g.rawOk;
+            std::memcpy(wideT, g.wideT, 12);
+            hasAnchor = g.hasAnchor;
+            std::memcpy(anchor, g.anchor, 12);
             bool wide = false;
             // SOTC_VR_CULL_PAIR=turn (an A/B): the frame handed over with the newest turn, as before vib3
             static const bool newest = [] { const char *e = std::getenv("SOTC_VR_CULL_PAIR"); return e && std::strcmp(e, "turn") == 0; }();
@@ -4790,9 +4893,12 @@ namespace sotc_native
                     std::memcpy(view, g.drawn.view, 64);
                     if (g.drawn.wide)
                         std::memcpy(wideInv, g.drawn.inv, 64), wide = true;
+                    std::memcpy(wideT, g.drawn.t, 12);
                     shown = g.drawn.shown;
                     raw = g.drawn.raw;
                     rawOk = g.drawn.rawOk;
+                    hasAnchor = g.drawn.hasAnchor;
+                    std::memcpy(anchor, g.drawn.anchor, 12);
                 }
                 if (g_frameDraws - g_frame2DDraws > g.drawnDraws)
                     ++g.mixed; // some drawn after the turn: they'd want the new one
@@ -4815,9 +4921,9 @@ namespace sotc_native
             g.drawnNoted = false;
             g.ranThisFrame = false;
             if (g_frame % 1800u == 0u)
-                std::fprintf(stderr, "[vr-cull] frame %llu: camera turns %llu, wide %llu, not rebuilt %llu, after the frame's draws %llu, draws after the turn %llu\n",
+                std::fprintf(stderr, "[vr-cull] frame %llu: camera turns %llu, wide %llu, not rebuilt %llu, after the frame's draws %llu, draws after the turn %llu, ridden %llu\n",
                              (unsigned long long)g_frame, (unsigned long long)g.applies, (unsigned long long)g.wides, (unsigned long long)g.rebuiltMiss,
-                             (unsigned long long)g.lateTurns, (unsigned long long)g.mixed);
+                             (unsigned long long)g.lateTurns, (unsigned long long)g.mixed, (unsigned long long)g.riddenFrames);
             return wide;
         }
     }
@@ -5631,7 +5737,8 @@ namespace sotc_native
         {
             // The VR title: the camera this frame was drawn with, handed over with its draws (the eye maths read the
             // game's intrinsics and its up from it), and the cinema bars' amount (*0x1465A68: getDemoBarFade's 1 - x).
-            float clipM[16], viewM[16], wideInv[16];
+            float clipM[16], viewM[16], wideInv[16], wideT[3] = {0, 0, 0}, anchor[3] = {0, 0, 0};
+            bool hasAnchor = false;
             for (uint32_t i = 0; i < 16u; ++i)
             {
                 clipM[i] = real(g_cameraContext + 0x5A0u + i * 4u);
@@ -5641,7 +5748,7 @@ namespace sotc_native
             native_vr::Shown shown;
             native_vr::CamPose rawPose;
             bool rawOk = false;
-            const bool wide = vrwide::frameEnd(g_cameraContext, clipM, viewM, wideInv, shown, rawPose, rawOk);
+            const bool wide = vrwide::frameEnd(g_cameraContext, clipM, viewM, wideInv, shown, rawPose, rawOk, wideT, hasAnchor, anchor);
             if (native_vr::vibCapturing()) // the picture measure (round 10): the context each frame ended with
                 std::fprintf(stderr, "[vr-vib-cam] frame %llu ctx %08x index %u wide %d turned %08x applies %llu draws %u\n", (unsigned long long)g_frame,
                              g_cameraContext, word(0x0118FE4Cu), wide ? 1 : 0, vrwide::g.ctx, (unsigned long long)vrwide::g.applies, g_frameDraws);
@@ -5671,18 +5778,27 @@ namespace sotc_native
                     std::memcpy(fc.view, viewM, 64);
                     fc.valid = true;
                     rawOk = native_vr::levelledPose(fc, rawPose);
-                    shown = native_vr::Shown{};
+                    if (!native_vr::nearOn()) // (near1: the near view's newest step stays: the game camera is units away)
+                        shown = native_vr::Shown{};
                 }
+                // the player's position (the body measure); near1: the anchor the frame's camera turn read (Wander, or
+                // Agro while he rides), carried with its record
                 float player[3] = {0, 0, 0};
-                const uint32_t index = word(0x01465900u) & 0xFFFFu;
-                const uint32_t object = index ? word(0x0021B900u + index * 24u) : 0u;
-                const bool havePlayer = object && object < 0x2000000u - 0x180u;
-                if (havePlayer) // the player character (type 9): its position at +0x170 (as SOTC_POS_LOG)
-                    for (uint32_t j = 0; j < 3u; ++j)
-                        player[j] = real(object + 0x170u + j * 4u);
+                bool havePlayer = hasAnchor;
+                if (havePlayer)
+                    std::memcpy(player, anchor, sizeof(player));
+                else
+                {
+                    const uint32_t index = word(0x01465900u) & 0xFFFFu;
+                    const uint32_t object = index ? word(0x0021B900u + index * 24u) : 0u;
+                    havePlayer = object && object < 0x2000000u - 0x180u;
+                    if (havePlayer) // the player character (type 9): its position at +0x170 (as SOTC_POS_LOG)
+                        for (uint32_t j = 0; j < 3u; ++j)
+                            player[j] = real(object + 0x170u + j * 4u);
+                }
                 native_vr::noteShown(shown, rawPose, havePlayer ? player : nullptr);
             }
-            native_vr::noteFrameCamera(clipM, viewM, bars, g_frame, wide ? wideInv : nullptr, real(0x014657D0u)); // (the step: GAMECORE +0x180)
+            native_vr::noteFrameCamera(clipM, viewM, bars, g_frame, wide ? wideInv : nullptr, real(0x014657D0u), wideT); // (the step: GAMECORE +0x180)
         }
 #endif
         {
