@@ -18,7 +18,8 @@ namespace native_vr
     // wideInv: the frame was drawn and culled through the head's wide camera (the camera context's projections turned
     // to where the head looks and widened, cullView below): the clip-space map back from those matrices to the game's
     // own (clip_game = wideInv x clip_wide); clip and view stay the game's own camera.
-    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv = nullptr);
+    // dt: the game's step for this frame (seconds, GAMECORE's +0x180), for the cadence log.
+    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv = nullptr, float dt = 0.0f);
     struct FrameCamera
     {
         float clip[16] = {};
@@ -28,6 +29,8 @@ namespace native_vr
         bool valid = false;
         bool wide = false;       // the frame's draws went through the head's wide camera
         float wideInv[16] = {};  // their clip back to the game camera's (see noteFrameCamera)
+        float dt = 0.0f;         // the game's step for this frame (s)
+        double gameTime = 0.0;   // the game's steps summed (s)
     };
     // The game's view for culling and level of detail (game thread, once a game frame): the newest head orientation
     // (play space) and the tangents of the angles the culling camera must cover left, right, up and down (the two eyes'
@@ -36,6 +39,23 @@ namespace native_vr
     // The game thread's CPU over its last frame and whether that frame used the wide camera ([vr-perf]).
     void noteGameFrame(double cpuMs, bool wide);
     FrameCamera takeFrameCamera(); // the GL backend's endFrame: what was noted for the frame it hands over
+
+    // ---- the game's pace (SOTC_VR_PACE, round 8) ----
+    // The game makes a frame per guest VBlank at most (its GP thread releases the next one at a VBlank once the last has
+    // ended). With pacing on, the eye loop posts a guest VBlank at every display frame (beginFrame, right after the
+    // wait), so the game releases one frame per display frame; the 60 Hz VBlank stands by while those come. The game's
+    // VBlank thread still does its 60 Hz work (the VBlank count the cutscenes run on, the sound engine's tick) 60 times
+    // a second: takeSlowTick says which of its turns do it.
+    bool paceOn(); // SOTC_VR_PACE (and VR on)
+    // The EE scheduler's: how a display frame posts its guest VBlank (called on the render thread).
+    void setVBlankPoster(void (*post)(void *arg, uint64_t hostNs), void *arg);
+    bool displayDrivesVBlank(); // a display VBlank came within the last 50 ms: the 60 Hz one stands by
+    // At each guest VBlank (EE thread): a display one or the 60 Hz one, and the host time it stands for (steady clock ns).
+    void noteVBlank(bool display, uint64_t hostNs);
+    // The VBlank thread's turn (tickProcSound's hook): how many 60 Hz ticks' work this turn does (0, 1, or 2 after a
+    // long display frame); giveBackSlowTick: one taken but not done (the turn switched threads first).
+    int takeSlowTicks();
+    void giveBackSlowTick();
     // Focus pause: while a session runs unfocused (standby, the system menu, a Steam launch before the headset is in
     // view) the game thread waits here; forced test runs never wait. Called by the GL backend's endFrame.
     void holdWhileUnfocused();
@@ -176,6 +196,7 @@ namespace native_vr
         bool gazeFoveation = true;   // gaze_foveation: the full region follows the eyes (XR_EXT_eye_gaze_interaction)
         int foveationEyes = 3;       // foveation_eyes (a test): left / right foveates that eye only
         bool sameEyes = false;       // same_eyes (a test): both eyes the left eye's view (an exact A/B with foveation_eyes)
+        bool pace = true;            // pace: a game frame per display frame (paceOn above); 0 the game's own 60 Hz VBlanks
     };
     const Settings &settings();
     // A forced run's head path is on and this is a test run: the [vr] SAFETY rule (a run that sees the session go
@@ -184,6 +205,11 @@ namespace native_vr
     // A forced run's SOTC_VR_DIAG_YAW_LIST: the turn it's on now (counting from 0 over the whole run) and the seconds
     // into it; -1 without a list (SOTC_VR_DUMP_TURNS: the eye pictures once per turn, 3 s into it).
     long diagTurn(double now, double &into);
+    // The cadence log (round 8, in the steadiness file as "C" lines): the shown world's pose for one displayed frame.
+    // The head (the eyes' middle) and the levelled game camera in the game's world, as the eyes show the world: the
+    // head's play-space pose taken back through the levelling, the camera's own sense and its view. pos 3, then the
+    // forward (-z) and up (+y) directions, both for the head and for the camera. False when the camera can't be read.
+    bool shownPose(const Intrinsics &in, const FrameCamera &cam, const View &head, float headOut[9], float camOut[9]);
     // The steadiness measure's line for one displayed frame (render thread).
     void steadyLine(const char *line);
     // [vr-perf] parts the eye loop times (render thread).

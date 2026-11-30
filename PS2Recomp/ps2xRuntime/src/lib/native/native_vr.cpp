@@ -198,6 +198,7 @@ namespace native_vr
             if (const char *e = env("SOTC_VR_FOVEATION_EYES"))
                 v.foveationEyes = std::strcmp(e, "left") == 0 ? 1 : std::strcmp(e, "right") == 0 ? 2 : 3;
             v.sameEyes = v.forceRender && envB("SOTC_VR_SAME_EYES", false);
+            v.pace = envB("SOTC_VR_PACE", true);
             return v;
         }();
         return s;
@@ -226,7 +227,7 @@ namespace native_vr
         std::mutex g_camMutex;
         FrameCamera g_cam;
     }
-    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv)
+    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv, float dt)
     {
         std::lock_guard<std::mutex> lock(g_camMutex);
         std::memcpy(g_cam.clip, clip, sizeof(g_cam.clip));
@@ -237,7 +238,78 @@ namespace native_vr
         g_cam.wide = wideInv != nullptr;
         if (wideInv)
             std::memcpy(g_cam.wideInv, wideInv, sizeof(g_cam.wideInv));
+        g_cam.dt = dt;
+        g_cam.gameTime += dt > 0.0f && dt < 1.0f ? dt : 0.0f;
     }
+
+    // ---------------------------------------------------------------- the game's pace (round 8)
+    namespace
+    {
+        void (*g_vblankPost)(void *, uint64_t) = nullptr;
+        void *g_vblankPostArg = nullptr;
+        std::atomic<uint64_t> g_lastDisplayVBlankNs{0}; // the host time of the newest display VBlank posted
+        std::atomic<uint64_t> g_displayPeriodNs{0};     // the eye loop's frame interval, smoothed
+        std::atomic<int> g_slowDue{0};                  // 60 Hz turns of the VBlank thread owed
+        double g_next60 = -1.0;                          // (EE thread) the next 60 Hz tick's time, s
+        std::atomic<uint64_t> g_paceVBlanks{0}, g_paceStandby{0}, g_paceSlowDone{0}, g_paceSlowSkipped{0};
+        uint64_t steadyNs()
+        {
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+    }
+    bool paceOn()
+    {
+        static const bool on = enabled() && settings().pace;
+        return on;
+    }
+    void setVBlankPoster(void (*post)(void *, uint64_t), void *arg)
+    {
+        g_vblankPostArg = arg;
+        g_vblankPost = post;
+    }
+    bool displayDrivesVBlank()
+    {
+        const uint64_t last = g_lastDisplayVBlankNs.load(std::memory_order_relaxed);
+        const uint64_t period = g_displayPeriodNs.load(std::memory_order_relaxed);
+        // Only while the display runs faster than the game's own 60 Hz (the 60 Hz work takes one turn at most).
+        const bool drives = last != 0 && period > 0 && period < 16000000u && steadyNs() < last + 50000000u;
+        if (drives)
+            g_paceStandby.fetch_add(1, std::memory_order_relaxed);
+        return drives;
+    }
+    void noteVBlank(bool display, uint64_t hostNs)
+    {
+        // One 60 Hz grid for every guest VBlank, the display's and the 60 Hz one alike: each owes the 60 Hz work of every
+        // tick due by then (a display VBlank: by half a display period after it, so each tick is done at the display
+        // VBlank nearest it). After a long display frame several are owed; the VBlank thread pays two a turn until
+        // they're done, so the count keeps 60 a second over any stretch.
+        if (display)
+            g_paceVBlanks.fetch_add(1, std::memory_order_relaxed);
+        const double t = static_cast<double>(hostNs) * 1e-9;
+        const double half = display ? 0.5 * static_cast<double>(g_displayPeriodNs.load(std::memory_order_relaxed)) * 1e-9 : 0.0;
+        if (g_next60 < 0.0 || g_next60 < t - 1.0 || g_next60 > t + 0.1)
+            g_next60 = std::ceil((t - half) * 60.0) / 60.0; // start, or a gap over a second (a hold): from here
+        int due = g_slowDue.load(std::memory_order_relaxed);
+        while (g_next60 < t + half)
+        {
+            due = std::min(90, due + 1);
+            g_next60 += 1.0 / 60.0;
+        }
+        g_slowDue.store(due, std::memory_order_relaxed);
+    }
+    int takeSlowTicks()
+    {
+        // at most 2 in one turn: the turn's own and one more (a turn with more owed carries the rest to the next)
+        const int d = g_slowDue.load(std::memory_order_relaxed);
+        const int take = std::min(d, 2);
+        g_slowDue.store(d - take, std::memory_order_relaxed);
+        if (take)
+            g_paceSlowDone.fetch_add(static_cast<uint64_t>(take), std::memory_order_relaxed);
+        else
+            g_paceSlowSkipped.fetch_add(1, std::memory_order_relaxed);
+        return take;
+    }
+    void giveBackSlowTick() { g_slowDue.fetch_add(1, std::memory_order_relaxed), g_paceSlowDone.fetch_sub(1, std::memory_order_relaxed); }
 
     // ---------------------------------------------------------------- the culling view (render thread -> game thread)
     namespace
@@ -545,6 +617,55 @@ namespace native_vr
         }
     }
 
+    bool shownPose(const Intrinsics &in, const FrameCamera &cam, const View &head, float headOut[9], float camOut[9])
+    {
+        // play = s x level x sign x (V3 w + t): back to the world, w = V3^-1 (sign x level^T x play / s - t)
+        if (!in.ok)
+            return false;
+        float V3[9], Vi[9];
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                V3[r * 3 + c] = cam.view[c * 4 + r];
+        if (!invert3(V3, Vi))
+            return false;
+        const float s = settings().worldScale;
+        auto dirToWorld = [&](const float p[3], float out[3])
+        {
+            float q[3];
+            for (int r = 0; r < 3; ++r)
+                q[r] = in.sign[r] * (in.level[0 * 3 + r] * p[0] + in.level[1 * 3 + r] * p[1] + in.level[2 * 3 + r] * p[2]) / s;
+            for (int r = 0; r < 3; ++r)
+                out[r] = Vi[r * 3] * q[0] + Vi[r * 3 + 1] * q[1] + Vi[r * 3 + 2] * q[2];
+        };
+        auto pointToWorld = [&](const float p[3], float out[3])
+        {
+            float q[3];
+            for (int r = 0; r < 3; ++r)
+                q[r] = in.sign[r] * (in.level[0 * 3 + r] * p[0] + in.level[1 * 3 + r] * p[1] + in.level[2 * 3 + r] * p[2]) / s - cam.view[12 + r];
+            for (int r = 0; r < 3; ++r)
+                out[r] = Vi[r * 3] * q[0] + Vi[r * 3 + 1] * q[1] + Vi[r * 3 + 2] * q[2];
+        };
+        auto unit = [](float v[3])
+        {
+            const float n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (n > 1e-12f)
+                v[0] /= n, v[1] /= n, v[2] /= n;
+        };
+        const float zero[3] = {0, 0, 0}, fwd[3] = {0, 0, -1}, up[3] = {0, 1, 0};
+        pointToWorld(zero, camOut);
+        dirToWorld(fwd, camOut + 3);
+        dirToWorld(up, camOut + 6);
+        unit(camOut + 3), unit(camOut + 6);
+        float hf[3], hu[3];
+        quatRotate(head.quat, fwd, hf);
+        quatRotate(head.quat, up, hu);
+        pointToWorld(head.pos, headOut);
+        dirToWorld(hf, headOut + 3);
+        dirToWorld(hu, headOut + 6);
+        unit(headOut + 3), unit(headOut + 6);
+        return true;
+    }
+
     void cinemaCorners(float yaw, float height, float aspect, float out[4][3])
     {
         const Settings &s = settings();
@@ -756,6 +877,7 @@ namespace native_vr
             bool safety = false;
             FILE *steady = nullptr;
             double steadyFlush = 0;
+            bool paceSaid = false; // round 8: the [vr-pace] note once
         } x;
 
         bool ok(XrResult r, const char *what)
@@ -1250,6 +1372,16 @@ namespace native_vr
                          static_cast<unsigned long long>(x.paced), static_cast<unsigned long long>(x.scenes[0]), static_cast<unsigned long long>(x.scenes[1]),
                          static_cast<unsigned long long>(x.scenes[2]), x.cpuS / n * 1e3, x.drawFrames ? static_cast<double>(x.worldDraws) / x.drawFrames : 0.0,
                          gf ? (gc - x.gameCpuUs0) / 1e3 / gf : 0.0, gf ? static_cast<double>(gw - x.gameWide0) / gf : 0.0);
+            if (paceOn())
+            {
+                // round 8: the display's guest VBlanks, the 60 Hz ones that stood by, the VBlank thread's turns that did
+                // the 60 Hz work and the ones that didn't, over the window
+                const uint64_t v = g_paceVBlanks.exchange(0), sb = g_paceStandby.exchange(0), sd = g_paceSlowDone.exchange(0),
+                               ss = g_paceSlowSkipped.exchange(0);
+                std::fprintf(stderr, "[vr-pace] %.1f s: display VBlanks %.1f/s, 60 Hz ones standing by %.1f/s, the 60 Hz work %.1f/s (turns without it %.1f/s), "
+                                     "the display's interval %.2f ms\n",
+                             span, v / span, sb / span, sd / span, ss / span, g_displayPeriodNs.load() / 1e6);
+            }
             x.gameFrames0 = gAll, x.gameWide0 = gw, x.gameCpuUs0 = gc;
             x.worldDraws = x.drawFrames = 0;
             x.perfSince = now;
@@ -2029,6 +2161,26 @@ namespace native_vr
                 x.nextPaced = nowS() + 1.0 / s.forceHz;
             }
         }
+        // The game's pace (round 8): this display frame's guest VBlank, so the game starts its next frame now and it's
+        // there for the next display frame's pick-up. The interval is the eye loop's own, smoothed (a forced run's
+        // own clock can run under its rate).
+        if (g_vblankPost && paceOn())
+        {
+            const uint64_t t = steadyNs();
+            const uint64_t last = g_lastDisplayVBlankNs.load(std::memory_order_relaxed);
+            if (last && t > last && t - last < 100000000u)
+            {
+                const uint64_t p = g_displayPeriodNs.load(std::memory_order_relaxed);
+                g_displayPeriodNs.store(p ? (p * 15u + (t - last)) / 16u : t - last, std::memory_order_relaxed);
+            }
+            g_lastDisplayVBlankNs.store(t, std::memory_order_relaxed);
+            g_vblankPost(g_vblankPostArg, t);
+            if (!x.paceSaid)
+            {
+                x.paceSaid = true;
+                std::fprintf(stderr, "[vr-pace] the game's frames released at the display's rate (a guest VBlank each display frame)\n");
+            }
+        }
         // Focus.
         const int state = x.state.load();
         x.focused = state == XR_SESSION_STATE_FOCUSED;
@@ -2378,7 +2530,8 @@ namespace native_vr
 namespace native_vr
 {
     bool enabled() { return false; }
-    void noteFrameCamera(const float *, const float *, float, uint64_t, const float *) {}
+    void noteFrameCamera(const float *, const float *, float, uint64_t, const float *, float) {}
+    bool paceOn() { return false; }
     bool cullView(float *, float *) { return false; }
     void noteGameFrame(double, bool) {}
     FrameCamera takeFrameCamera() { return {}; }

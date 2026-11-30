@@ -12677,6 +12677,22 @@ void main()
                         static const bool ab = std::getenv("SOTC_VR_STEREO_AB") != nullptr;
                         for (int e = 0; e < 2; ++e)
                             native_vr::eyeMatrix(in, f.eye[e], e, EyeMode::Gameplay, Gs[e]);
+                        if (s.steady)
+                        {
+                            // Round 8, the cadence log: the head and the game camera in the game's world as these eyes
+                            // show it (tools/steam_frame/vr_cadence.py), with the game frame shown and its step.
+                            float hp[9], cp[9];
+                            if (native_vr::shownPose(in, r->vrCam, f.head, hp, cp))
+                            {
+                                char line[640];
+                                std::snprintf(line, sizeof line,
+                                              "C %llu %.6f %lld %llu %d %.3f %.6f %.5f %.5f %.5f %.7f %.7f %.7f %.7f %.7f %.7f %.5f %.5f %.5f %.7f %.7f %.7f %.7f %.7f %.7f\n",
+                                              static_cast<unsigned long long>(f.index), f.now, static_cast<long long>(f.period),
+                                              static_cast<unsigned long long>(r->vrCam.gameFrame), fresh ? 1 : 0, r->vrCam.dt * 1e3, r->vrCam.gameTime, hp[0], hp[1],
+                                              hp[2], hp[3], hp[4], hp[5], hp[6], hp[7], hp[8], cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], cp[6], cp[7], cp[8]);
+                                native_vr::steadyLine(line);
+                            }
+                        }
                         // The A/B (a test run): the two-pass slots start the dump frames from the stereo slot's state (its
                         // targets' contents, the history among them, and its flags), so all three draw from the same
                         // history; drawn only then, so the game runs at its usual pace (the ride is reached).
