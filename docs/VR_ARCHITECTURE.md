@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-30, rounds 1 to 13. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-30, rounds 1 to 14. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -85,9 +85,9 @@ game units, 0.136 m in the play space at 1.36.
   looking steeply up or down could pick another axis and stand the world on its side round the wearer: the worn ring
   logs have it six times in one session (a 90 degree "turn" with no travel, and back).
 
-- Third person: the game camera stays the game's. The play space's origin is the game camera, levelled; recentring
-  puts the head there, facing the camera's heading. So the wearer stands where the game camera is and looks around
-  from it; the game's own camera moves the world as on the flat screen.
+- Third person: the game camera stays the game's. Since round 14 (near1) the play space's origin is the near view, 2 m
+  behind Wander at the wearer's own eye height over his ground, facing the calmer camera's heading; recentring puts
+  the head there. `SOTC_VR_VIEW=camera` puts it at the game camera, levelled, as rounds 1 to 13 had it.
 - IPD and the eye offsets come from the runtime only. `head_translation` scales the head centre's movement.
 - A forced run's scripted head has a neck: the eyes 11 cm above and 8 cm in front of a pivot 1.5 m up.
 
@@ -217,6 +217,7 @@ reads (`ps2_pad.cpp`), each stick whichever is further from rest. The face butto
 | Menu (right) | Start |
 | View (left) | Select. Held 1 s: recentre, with a buzz on both hands |
 | Left grip held, right stick up / down | the world scale, 0.1 a step from 1.0 to 4.0 (int1, below) |
+| Right grip held, right stick up / down | the near view's distance behind Wander, 0.25 m a step from 0.5 to 8 m; up is closer (near1) |
 
 The world scale (int1): with the left grip held (`squeeze/value` over 0.7, let go under 0.4) the right stick doesn't
 reach the game; pushed up or down past 0.6 it steps the scale by 0.1 onto the tenths, again every 0.2 s after 0.45 s
@@ -246,6 +247,11 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR` | 1 in SotCFrameVR | VR on |
 | `SOTC_VR_WORLD_SCALE` | 1.36 (launcher; 1.0 without it) | apparent size: 1.36 makes Wander 1.7 m (cam1) |
 | `SOTC_VR_CAMERA` | calm | the calmer camera (cam1); `game` puts the eyes at the game's camera exactly |
+| `SOTC_VR_VIEW` | near (launcher) | near1: the eyes near Wander; `camera` at the (calmer) game camera |
+| `SOTC_VR_NEAR_DISTANCE`, `SOTC_VR_EYE_HEIGHT` | 2.0 m, the headset's | the near view's distance to start with; the wearer's eye height (0: over the STAGE floor at a recentre, 1.6 m if that's unknown) |
+| `SOTC_VR_RIDE_GROUND`, `SOTC_VR_RIDE_BACK` | 1.9, 1.2 units | riding: Agro's place over his ground; how much further back the view stands |
+| `SOTC_VR_NEAR_HZ`, `_BETA`, `_FLOOR_HZ` | 3 Hz, 1 per unit/s, 1.2 Hz | the anchor's low-pass across the ground, and the floor's |
+| `SOTC_VR_DIAG_NEAR`, `SOTC_VR_NEAR_LOG` | off, 1800 | a forced run: `<s>:<metres>,...` the distance set at those seconds; the `[vr-near]` line every n game frames |
 | `SOTC_VR_CUT_GLIDE`, `SOTC_VR_CUT_FADE` | 0.25 s, 0.25 s | a small cut's glide; a big cut's fade up from black |
 | `SOTC_VR_CAMERA_MIN_HZ`, `_BETA`, `_BETA_YAW` | 4 Hz, 3 per unit/s, 0.15 per deg/s | the low-pass on the camera's own motion: cutoff min + beta x speed |
 | `SOTC_VR_CAMERA_OFFSET`, `SOTC_VR_CAMERA_CULL_RAW` | off | tests: the shown camera held `x,y,z,yaw` off the game's; the culling left on the game's camera |
@@ -1819,6 +1825,83 @@ Forced runs can't press the grip, so the control's own input path is checked onl
 the binding (`21 bindings, with the stick clicks and the left grip: XR_SUCCESS` in every run); `SOTC_VR_DIAG_SCALE`
 goes through the same step code.
 
+## Standing near Wander (round 14, near1, 2026-11-30)
+
+The user: Wander looks tiny, so the colossi do too; they want them to feel like five-storey giants from where they
+stand. Round 13's scale works about the eyes, which can't change how big anything looks from where you are, and you
+were at the game camera, 2 to 5 units behind Wander and up to 3 over his feet: a small figure down there. So the eyes
+now stand near him instead, at your own eye height, and the game camera only gives the heading.
+
+### Where the view stands (`native_vr::nearView`)
+
+- The anchor: each camera turn (vrwide's apply, right after the camera manager) reads the player's object
+  (`*0x21B900[index]`, +0x170). While he rides, his class's +0x950 names the horse and his own +0x170 reads 0, so the
+  anchor is Agro's +0x170. It goes in the turn's record with the clip, view, `Wm^-1` and the calmer camera's step, so
+  a frame is handed over with the anchor its view was placed from (vib3's rule). The opening's frames read 0 0 0 and
+  don't count. A value over 3 units off its last is held for up to 8 frames (the place reads near the world's origin
+  now and then); one that stays is taken under a fade. No anchor for half a second, or one over 40 units from the
+  game camera, and the view goes back to the camera under a fade.
+- The floor: his soles, 0.75 units under his place (cam1's body measure); riding, 1.9 units under Agro's (his place
+  over Wander's soles next to him at the shrine, and over the flat ground draws under him in the body measure).
+  Across the ground the anchor goes through a one-euro low-pass (3 Hz + 1 per unit a second); the floor through a
+  plain 1.2 Hz one, so a jump barely lifts you and slopes and stairs still carry you. Mounting, dismounting and a
+  short jump of the anchor glide over 0.5 s.
+- The view: D metres (2 to start with) over the world scale behind the anchor along the calmer camera's levelled
+  heading, your eye height over the floor. So at 1.36 Wander is 1.7 m tall, 2 m in front of you, his head at your eye
+  line, and a colossus its own height over you. The calmer camera's fades and glides stay; a heading swing carries
+  you round him. Riding, the view stands 1.2 units further back (half of Agro), eased over about half a second, so
+  you're behind the horse and not in him.
+- Your eye height: the headset over the STAGE floor at a recentre when that reads 0.9 to 2.2 m, else 1.6 m;
+  `SOTC_VR_EYE_HEIGHT` sets it (`[vr-near] eye height 1.62 m (...)`). Forced runs take the synthetic head's 1.6 m.
+- The scale: the view is placed for the scale every frame and the frame carries the scale it was placed with, so in
+  the near view the scale control scales about the floor under you: Wander stays D metres off and grows or shrinks.
+- Walls: never further back than the game camera is behind the anchor along the heading. The game keeps its camera
+  out of walls, so the line between them is clear. Pulled in at 8 Hz, let out at 1.5 Hz.
+- Climbing: the anchor follows him (the floor at his soles through the slow floor low-pass), so a colossus' sway
+  reaches you through his place, damped across the ground and more so up and down. The forced route has no colossus,
+  so that's unchecked.
+- The distance is live: right grip held with the right stick up (closer) or down (further) steps it by 0.25 m between
+  0.5 and 8 m, with the scale control's timing and buzz; the value shows where the scale's does ("2.0 m") and each
+  change is logged (`[vr-near] 2.00`). Session only. The left grip still does the scale; the game has no use for
+  either grip, and the Frame profile takes both (`22 bindings, with the stick clicks and both grips: XR_SUCCESS`).
+- Cutscenes on the cinema screen, the HUD and menus are as before.
+
+### Culling from the near view
+
+Turned about the game camera, the head's frustum leaves out what lies between you and the camera when you look back,
+and that's units now. So the culling camera moves too: each context matrix M becomes `Wm x M x T`, T the move in M's
+own space (the camera's for a projection on its own, the world's for one with the view in it; told apart by the x, y,
+w rows' translation column and logged once: +0x5A0 and +0x5E0 carry the view, the rest are projections), and the
+screen products the same way. `Wm^-1` stays the turn's alone; the frame carries the move (`wideT`) and the eye path
+adds it back after its x, y, w fold, so the inverse, the move and the view all come from the record the draws were
+made with. The steadiness measure, the body measure and the picture measure's static draws take it too. Levels of
+detail and depth keys stay the game camera's.
+
+The culling place is on the line from the anchor through the view, at least 1.2 units back on foot and at the game
+camera's own distance while he rides. I moved it back for riding because Agro's body was missing in the first ride
+run and I took it for the culling camera standing in his bounding sphere; R4, the same ride with
+`SOTC_VR_VIEW=camera`, misses it too, so that wasn't it (Known limits). The riding place still covers everything
+ahead; looking back from a galloping horse may miss near ground.
+
+### Evidence (forced, 1600 eyes, world scale 1.36)
+
+- N1, still at the altar, the turns 0, 45, 90, 135, 180, 0 down 55 and 0 up 50, a dump 3 s into each: Wander 2 m
+  ahead with his head at the eye line, about 30% of the picture's height (what 1.7 m at 2 m is in the Frame's
+  view). Floor, walls and pillars whole at every turn, behind and up and down included. 68.5 to 68.6 eye frames a
+  second in every window, as int1's H1 at the same turns, steadiness 0.027 degrees mean still.
+- M1, vib3's repro (swaying head, fov alternating, still at the altar): period-2 0.272 and 0.296 degrees, static draws
+  1.5 and 9.0 mm, the step 0.000002 with the frame's own inverse against 0.082 with the one before. int1's M1:
+  0.269 / 0.296, 2.9 / 6.0 mm, 0.000007 / 0.082.
+- R2 and R3, the route with the ride and a still head turned in steps: the distance at 4, 0.5 and 2 m shows on the
+  HUD and in the log; the ride windows 68.5 to 68.6 mean, nothing missed.
+- F2, the final package as it installs (the route, the scripted head, 330 s): 68.6 eye frames a second mean over 18
+  windows, the lowest 67.9, nothing missed, GPU 12.6 ms mean. F3, the same package with `SOTC_VR_VIEW=camera` the
+  same day: 68.5 mean, the lowest 67.3. Steadiness 0.029 / 0.034 / 0.031 degrees mean still, turning and fast
+  against F3's 0.024 / 0.029 / 0.025; I think that's the world being nearer (the same small error in game units is a
+  bigger angle closer up), but I haven't shown it.
+- `vr_camera.py`'s lag and offset lines compare the shown camera with the game's, so in the near view they measure
+  how far the view stands from the camera, not a lag.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1827,7 +1910,11 @@ goes through the same step code.
 - Reflections and the characters' off-screen update rate (ViewIntervalClip) still follow the game camera: game logic.
 - The motion trail is off in VR, and the screen blur (impact zooms) runs in each eye as on the flat screen.
 - The game's own camera moves the world: riding and the camera's follow swing are game camera motion the wearer sees,
-  through the calmer camera's light low-pass (cam1). Comfort with that is for the wear test.
+  through the calmer camera's light low-pass (cam1). Comfort with that is for the wear test. In the near view (near1)
+  a heading swing carries you round Wander at the view's distance.
+- Agro's body isn't drawn while he's ridden, only his mane and tail, in the near view and with `SOTC_VR_VIEW=camera`
+  alike (near1's R3 and R4); not looked into yet.
+- Climbing a colossus isn't on the forced route, so the near view while climbing isn't checked.
 - The culling follows the calmer camera's turn, not its move (cam1): a glide's move is kept under a unit.
 - No VR settings page; every setting is an environment variable.
 - The game's rumble goes to both controllers (scePadSetActDirect), unchecked on a real head: forced runs never buzz.
@@ -1868,4 +1955,5 @@ goes through the same step code.
 | The calmer camera (`SOTC_VR_CAMERA`) | cam1 | the route's one cut faded, lag 13 ms mean / 20 ms 95th, steadiness and the ride unchanged (R1); whole pictures at every head turn with the shown camera held 0.7 units and 15 degrees off (R2a) |  |
 | The live world scale (left grip + right stick) | int1 | each change logged and shown, the head's place in the world kept, the picture at 4.0 with the same fog and nothing clipped (S1); the grip binding accepted with the Frame profile (every run) | |
 | The calmer camera on the handover (the merge) | int1 | vib3's repro reads as its fixed run with the calmer camera on, off and held off the game's (M1, M2, M3) | |
+| The near view (`SOTC_VR_VIEW=near`, the right grip's distance) | near1 | Wander 2 m ahead at the eye line, whole pictures at every head turn at the shrine (N1); vib3's repro as int1's (M1); the route at 68.6 mean, nothing missed (F2); the distance's label and log (R2, R3) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

@@ -434,3 +434,14 @@ The scale is live now: hold the left grip and push the right stick up or down to
 It scales about your eyes, so the view doesn't jump, shows the value on the HUD for a second, and logs each change
 (`[vr-scale] 1.80`). It lasts the session; the launcher still starts at 1.36. The user wore 1.0 and felt under a metre
 tall, so this is for picking the value by feel, standing and riding. Details: docs/VR_ARCHITECTURE.md (round 13).
+
+## VR round 14: standing near Wander (near1, 2026-11-30)
+
+Wander looked tiny worn, and so the colossi did too. Scaling about the eyes can't fix that from the game camera, so
+the eyes now stand 2 m behind him at your own eye height, his ground as your floor, facing the calmer camera's
+heading. At 1.36 he's 1.7 m tall right in front of you. Riding, you stand behind Agro. The view never goes further
+back than the game camera (that's the walls), and the game culls from the view's place too, so looking back at the
+shrine is whole. Right grip with the right stick moves you closer or further (0.25 m steps, 0.5 to 8 m), shown like
+the scale. vib3's repro reads as before, and the route holds 68.6 eye frames a second with nothing missed. Agro's
+body isn't drawn while he's ridden, in the old camera view too; I haven't looked into that yet. `SOTC_VR_VIEW=camera`
+goes back to the camera. Details: docs/VR_ARCHITECTURE.md (round 14).
