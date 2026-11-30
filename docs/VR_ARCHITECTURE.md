@@ -1531,6 +1531,12 @@ sets `DISABLE_VULKAN_FDM_INJECTION_LAYER=1` (the manifest's own disable switch) 
 in diag.env keeps the layer for an A/B. We don't use SteamVR's foveation (our own, `SOTC_VR_FOVEATION`, is off by
 default) and we don't submit depth, so nothing we rely on goes with it. The worn test decides.
 
+The final package as it installs (F1, 1600 eyes, the scripted head, the route with the ride, 330 s, `FDM_DEBUG=1`):
+no `fdm_injection` line in run.log, 68.6 to 68.7 eye frames a second in every window (the ride's 5 included), nothing
+missed, GPU 11.9 ms mean and 12.4 at most, steadiness 0.024 / 0.029 / 0.024 degrees mean still, turning and fast
+(round 9's final package read 0.025 to 0.029), and the picture's period-2 jump 0.001 px standing and 0.62 +- 0.46 and
+0.66 +- 0.37 px on the ride (0.07 degrees: the scripted head's motion, inside the noise).
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
