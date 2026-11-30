@@ -4466,7 +4466,10 @@ namespace sotc_native
     // view (+0x1A0), the eye (+0x140), the lens factor (+0xC) and +0x80 / +0xC0 stay the game's: they're what the
     // game's logic reads from the context (GetScreenRadius for ViewIntervalClip and AI_OptFloatFrameSample, the camera
     // finalizer); the AI's own view tests read the camera object, which isn't touched. The frame's draws then carry
-    // the wide camera's clip; the eye path maps them back with Wm^-1 (native_vr intrinsics). Not while the cinema bars
+    // the wide camera's clip; the eye path maps them back with Wm^-1 (native_vr intrinsics). The camera manager runs
+    // after a frame's draws, so the frame hands over the Wm^-1 (and the game camera) its draws were made with, the
+    // turn before; the one made after them is the next frame's (vib3: a worn head moves every frame, and pairing a
+    // frame's draws with the newer turn moved the picture by the head's step each frame). Not while the cinema bars
     // are up, in the identity gate or with SOTC_VR_CULL=game.
     namespace vrwide
     {
@@ -4482,7 +4485,18 @@ namespace sotc_native
             float written[16] = {};     // our +0x1E0 (to tell a context the game rebuilt from ours)
             alignas(16) float headView[16] = {}; // B x the view: depth keys and levels of detail along the head's look
             float wideInv[16] = {};
-            uint64_t applies = 0, wides = 0, rebuiltMiss = 0;
+            uint64_t applies = 0, wides = 0, rebuiltMiss = 0, lateTurns = 0, mixed = 0;
+            // What the context holds since the last turn (the camera a draw made now gets), and the frame's own: the
+            // camera manager runs after the frame's draws, so its turn is for the next frame's, and the frame keeps
+            // the camera its draws were made with (vib3).
+            struct Camera
+            {
+                bool valid = false, wide = false;
+                float clip[16] = {}, view[16] = {}, inv[16] = {};
+            };
+            Camera cur, drawn;
+            bool drawnNoted = false;
+            uint32_t drawnDraws = 0;
         };
         State g;
         inline void load(uint32_t a, float m[16]) { std::memcpy(m, g_ram + (a & 0x1FFFFFCu), 64); }
@@ -4550,6 +4564,15 @@ namespace sotc_native
         void apply()
         {
             g.ranThisFrame = true;
+            if (g_frameDraws > 0u && !g.drawnNoted)
+            {
+                // this frame's draws so far were made with what the context held before the camera manager ran
+                g.drawn = g.cur;
+                g.drawnNoted = true;
+                g.drawnDraws = g_frameDraws;
+                ++g.lateTurns;
+            }
+            g.cur.valid = false;
             const uint32_t cam = raw32(0x0122A8F0u + (raw32(0x0118FE4Cu) << 2));
             if (!cam || (cam & 0xFu) != 0u || cam + 0x6A0u > PS2_RAM_SIZE)
             {
@@ -4570,6 +4593,11 @@ namespace sotc_native
             for (int i = 0; i < kN; ++i)
                 load(cam + kFields[i], g.saved[i]);
             ++g.applies;
+            // the game's own camera, as the context holds it unless turned below
+            g.cur.valid = true;
+            g.cur.wide = false;
+            std::memcpy(g.cur.clip, g.saved[kF5A0], 64);
+            load(cam + 0x1A0u, g.cur.view);
             float bars;
             std::memcpy(&bars, g_ram + 0x01465A68u, 4);
             float q[4], t[4]; // tangents left, right, up, down
@@ -4666,6 +4694,8 @@ namespace sotc_native
             }
             g.wide = true;
             ++g.wides;
+            g.cur.wide = true;
+            std::memcpy(g.cur.inv, g.wideInv, 64);
             static int logged = 0;
             if (logged < 2)
             {
@@ -4700,10 +4730,25 @@ namespace sotc_native
         // The frame's end: whether the context the frame was drawn with holds the wide camera (the game's own clip out,
         // and the map back); then, if the camera manager didn't run this frame (a pause), the context turned again for
         // the head now, for the next frame's culling.
-        bool frameEnd(uint32_t ctx, float origClip[16], float wideInv[16])
+        bool frameEnd(uint32_t ctx, float origClip[16], float view[16], float wideInv[16])
         {
             bool wide = false;
-            if (g.wide && g.ctx == ctx)
+            // SOTC_VR_CULL_PAIR=turn (an A/B): the frame handed over with the newest turn, as before vib3
+            static const bool newest = [] { const char *e = std::getenv("SOTC_VR_CULL_PAIR"); return e && std::strcmp(e, "turn") == 0; }();
+            if (g.drawnNoted && !newest)
+            {
+                // the camera the frame's draws were made with (the context turned again after them, for the next frame)
+                if (g.drawn.valid && g.ctx == ctx)
+                {
+                    std::memcpy(origClip, g.drawn.clip, 64);
+                    std::memcpy(view, g.drawn.view, 64);
+                    if (g.drawn.wide)
+                        std::memcpy(wideInv, g.drawn.inv, 64), wide = true;
+                }
+                if (g_frameDraws > g.drawnDraws)
+                    ++g.mixed; // some drawn after the turn: they'd want the new one
+            }
+            else if (g.wide && g.ctx == ctx)
             {
                 float cur[16];
                 load(ctx + 0x1E0u, cur);
@@ -4714,12 +4759,15 @@ namespace sotc_native
                     wide = true;
                 }
             }
+            g.drawnNoted = true; // (the turn below is for the next frame's draws: nothing to keep from it)
             if (!g.ranThisFrame && g.wide)
                 apply();
+            g.drawnNoted = false;
             g.ranThisFrame = false;
             if (g_frame % 1800u == 0u)
-                std::fprintf(stderr, "[vr-cull] frame %llu: camera turns %llu, wide %llu, not rebuilt %llu\n", (unsigned long long)g_frame,
-                             (unsigned long long)g.applies, (unsigned long long)g.wides, (unsigned long long)g.rebuiltMiss);
+                std::fprintf(stderr, "[vr-cull] frame %llu: camera turns %llu, wide %llu, not rebuilt %llu, after the frame's draws %llu, draws after the turn %llu\n",
+                             (unsigned long long)g_frame, (unsigned long long)g.applies, (unsigned long long)g.wides, (unsigned long long)g.rebuiltMiss,
+                             (unsigned long long)g.lateTurns, (unsigned long long)g.mixed);
             return wide;
         }
     }
@@ -5540,7 +5588,7 @@ namespace sotc_native
                 viewM[i] = real(g_cameraContext + 0x1A0u + i * 4u);
             }
             // drawn through the head's wide camera: the game's own clip, and the way back (vrwide)
-            const bool wide = vrwide::frameEnd(g_cameraContext, clipM, wideInv);
+            const bool wide = vrwide::frameEnd(g_cameraContext, clipM, viewM, wideInv);
             if (native_vr::vibCapturing()) // the picture measure (round 10): the context each frame ended with
                 std::fprintf(stderr, "[vr-vib-cam] frame %llu ctx %08x index %u wide %d turned %08x applies %llu draws %u\n", (unsigned long long)g_frame,
                              g_cameraContext, word(0x0118FE4Cu), wide ? 1 : 0, vrwide::g.ctx, (unsigned long long)vrwide::g.applies, g_frameDraws);
