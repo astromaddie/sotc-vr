@@ -386,6 +386,7 @@ namespace sotc_native
     bool g_s4SkipZFog = false; // S4: zFog's hook with the guest zFog left out (s4_disp.cpp)
     uint64_t g_frame = 0;
     uint32_t g_frameDraws = 0;
+    uint32_t g_frame2DDraws = 0; // (of them, flush2D's: screen space, no camera)
     uint32_t g_modelDraws = 0; // 3D draws this frame
 
     // The frame timing log (Debug 'Frame timing log', SOTC_FRAME_LOG): the
@@ -4564,12 +4565,12 @@ namespace sotc_native
         void apply()
         {
             g.ranThisFrame = true;
-            if (g_frameDraws > 0u && !g.drawnNoted)
+            if (g_frameDraws > g_frame2DDraws && !g.drawnNoted)
             {
                 // this frame's draws so far were made with what the context held before the camera manager ran
                 g.drawn = g.cur;
                 g.drawnNoted = true;
-                g.drawnDraws = g_frameDraws;
+                g.drawnDraws = g_frameDraws - g_frame2DDraws;
                 ++g.lateTurns;
             }
             g.cur.valid = false;
@@ -4745,7 +4746,7 @@ namespace sotc_native
                     if (g.drawn.wide)
                         std::memcpy(wideInv, g.drawn.inv, 64), wide = true;
                 }
-                if (g_frameDraws > g.drawnDraws)
+                if (g_frameDraws - g_frame2DDraws > g.drawnDraws)
                     ++g.mixed; // some drawn after the turn: they'd want the new one
             }
             else if (g.wide && g.ctx == ctx)
@@ -8649,6 +8650,7 @@ namespace sotc_native
             const z4sync::Part z4StC(z4sync::id(z4sync::bStC));
             gcovDump(frame);
             g_frameDraws = 0;
+            g_frame2DDraws = 0;
             g_skinnedDraws = 0;
             // A packet's id hashes its content: another area loaded in its
             // place makes new ids, the old ones never come back (the title's
@@ -8854,7 +8856,7 @@ namespace sotc_native
         const uint64_t mesh = (1ull << 62) | g_skinnedDraws++;
         native_renderer::uploadMesh(mesh, a.batch.data(), static_cast<uint32_t>(a.batch.size()), true);
         native_renderer::draw(mesh, state.screenDepthTest ? fromDepth : identity, state);
-        ++g_frameDraws;
+        ++g_frameDraws, ++g_frame2DDraws;
         a.batch.clear();
         a.batchKey = ~0ull;
     }
@@ -8877,7 +8879,7 @@ namespace sotc_native
         const uint64_t mesh = (1ull << 62) | g_skinnedDraws++;
         native_renderer::uploadMesh(mesh, job.batch.data(), static_cast<uint32_t>(job.batch.size()), true);
         native_renderer::draw(mesh, job.state.screenDepthTest ? fromDepth : identity, job.state);
-        ++g_frameDraws;
+        ++g_frameDraws, ++g_frame2DDraws;
         job.batch.clear();
     }
 
