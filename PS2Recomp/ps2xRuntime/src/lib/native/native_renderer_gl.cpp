@@ -12383,6 +12383,180 @@ void main()
             std::fprintf(stderr, "[vr-dump] %s: %ux%u, black %.1f%% %s\n", path, w, h, 100.0 * black / (static_cast<double>(w) * h), note ? note : "");
         }
 
+        // SOTC_VR_VIB_MEASURE=<s>[,<s>...] (round 10, a forced run with a still head): from each of those times (seconds
+        // into the eye loop), SOTC_VR_VIB_FRAMES (144) display frames in a row: a centred crop (SOTC_VR_VIB_CROP, 384)
+        // of the left eye image as it goes out, as luma, with the game frame it shows. Per game frame drawn, the
+        // frame's camera and where it puts the static draws in the world (draws and camera disagreeing shows there).
+        // In the identity gate (SOTC_VR_EYE=identity) the crop is the left cinema picture: the game's own camera
+        // and projection, the flat picture. Written to the dump directory as vib-<k>.raw and vib-<k>.txt;
+        // tools/steam_frame/vr_vib.py phase-correlates the crops and reads the period-2 part.
+        struct VibCap
+        {
+            std::vector<double> starts;
+            int frames = 144, crop = 384;
+            size_t next = 0;
+            int k = -1; // the window being captured
+            int got = 0;
+            double t0 = -1;
+            uint64_t lastLogged = ~0ull;
+            std::vector<uint8_t> px;
+            std::string meta;
+        } m_vib;
+        void vibInit()
+        {
+            if (const char *e = std::getenv("SOTC_VR_VIB_MEASURE"))
+                for (const char *p = e; *p;)
+                {
+                    char *end = nullptr;
+                    const double v = std::strtod(p, &end);
+                    if (end == p)
+                        break;
+                    m_vib.starts.push_back(v);
+                    p = *end == ',' ? end + 1 : end;
+                }
+            if (const char *e = std::getenv("SOTC_VR_VIB_FRAMES"))
+                m_vib.frames = std::clamp(std::atoi(e), 8, 2000);
+            if (const char *e = std::getenv("SOTC_VR_VIB_CROP"))
+                m_vib.crop = std::clamp(std::atoi(e), 64, 1024);
+        }
+        // the turn's start: whether a window opens now
+        void vibTurn(double now, bool sceneOk)
+        {
+            if (m_vib.starts.empty())
+                return;
+            if (m_vib.t0 < 0)
+                m_vib.t0 = now;
+            if (m_vib.k < 0 && m_vib.next < m_vib.starts.size() && sceneOk && now - m_vib.t0 >= m_vib.starts[m_vib.next])
+            {
+                m_vib.k = static_cast<int>(m_vib.next++);
+                m_vib.got = 0;
+                m_vib.px.clear();
+                m_vib.meta.clear();
+                m_vib.lastLogged = ~0ull;
+                native_vr::setVibCapturing(true);
+                std::fprintf(stderr, "[vr-vib] window %d from %.1f s: %d frames, crop %d\n", m_vib.k, now - m_vib.t0, m_vib.frames, m_vib.crop);
+            }
+        }
+        // the picture bound for reading (w x h): its centred crop, as luma
+        void vibGrab(uint32_t w, uint32_t h, uint64_t index, double now, uint64_t gameFrame, bool fresh, float headYawDeg, const char *what, double degPerPx)
+        {
+            if (m_vib.k < 0)
+                return;
+            const int c = std::min<int>(m_vib.crop, static_cast<int>(std::min(w, h)));
+            if (m_vib.px.empty())
+                m_vib.crop = c;
+            else if (c != m_vib.crop)
+                return;
+            std::vector<uint8_t> rgba(static_cast<size_t>(c) * c * 4u);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(static_cast<GLint>((w - c) / 2u), static_cast<GLint>((h - c) / 2u), c, c, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            const size_t base = m_vib.px.size();
+            m_vib.px.resize(base + static_cast<size_t>(c) * c);
+            for (size_t i = 0; i < static_cast<size_t>(c) * c; ++i)
+                m_vib.px[base + i] = static_cast<uint8_t>((77u * rgba[i * 4] + 150u * rgba[i * 4 + 1] + 29u * rgba[i * 4 + 2]) >> 8);
+            char line[256];
+            std::snprintf(line, sizeof line, "F %d %llu %.6f %llu %d %.3f %s %ux%u %.6f\n", m_vib.got, static_cast<unsigned long long>(index), now,
+                          static_cast<unsigned long long>(gameFrame), fresh ? 1 : 0, headYawDeg, what, w, h, degPerPx);
+            m_vib.meta += line;
+            if (++m_vib.got < m_vib.frames)
+                return;
+            const char *dir = native_vr::settings().dumpDir ? native_vr::settings().dumpDir : "vr-dumps";
+            mkdir(dir, 0755);
+            char path[512];
+            std::snprintf(path, sizeof path, "%s/vib-%d.raw", dir, m_vib.k);
+            if (FILE *f = std::fopen(path, "wb"))
+                std::fwrite(m_vib.px.data(), 1, m_vib.px.size(), f), std::fclose(f);
+            std::snprintf(path, sizeof path, "%s/vib-%d.txt", dir, m_vib.k);
+            if (FILE *f = std::fopen(path, "wb"))
+            {
+                std::fprintf(f, "VIB crop %d frames %d\n", m_vib.crop, m_vib.got);
+                std::fwrite(m_vib.meta.data(), 1, m_vib.meta.size(), f);
+                std::fclose(f);
+            }
+            std::fprintf(stderr, "[vr-vib] window %d written: %s (%d frames)\n", m_vib.k, path, m_vib.got);
+            m_vib.k = -1;
+            native_vr::setVibCapturing(false);
+        }
+        // a game frame's draws as drawn now: its camera, and the static draws' box centres in the world through it
+        void vibDraws()
+        {
+            if (m_vib.k < 0 || r->vrCam.gameFrame == m_vib.lastLogged)
+                return;
+            m_vib.lastLogged = r->vrCam.gameFrame;
+            const native_vr::FrameCamera &cam = r->vrCam;
+            std::string s;
+            char line[1024];
+            int n = std::snprintf(line, sizeof line, "C %llu %d", static_cast<unsigned long long>(cam.gameFrame), cam.wide ? 1 : 0);
+            for (int i = 0; i < 16; ++i)
+                n += std::snprintf(line + n, sizeof line - n, " %.7g", cam.clip[i]);
+            for (int i = 0; i < 16; ++i)
+                n += std::snprintf(line + n, sizeof line - n, " %.7g", cam.wide ? cam.wideInv[i] : (i % 5 == 0 ? 1.0f : 0.0f));
+            s += line;
+            s += "\n";
+            // the camera's full inverse (double)
+            double a[4][8];
+            for (int rr = 0; rr < 4; ++rr)
+                for (int cc = 0; cc < 4; ++cc)
+                    a[rr][cc] = cam.clip[cc * 4 + rr], a[rr][cc + 4] = rr == cc ? 1.0 : 0.0;
+            bool ok = true;
+            for (int cc = 0; cc < 4 && ok; ++cc)
+            {
+                int p = cc;
+                for (int rr = cc + 1; rr < 4; ++rr)
+                    if (std::fabs(a[rr][cc]) > std::fabs(a[p][cc]))
+                        p = rr;
+                if (std::fabs(a[p][cc]) < 1e-12)
+                {
+                    ok = false;
+                    break;
+                }
+                if (p != cc)
+                    for (int k = 0; k < 8; ++k)
+                        std::swap(a[p][k], a[cc][k]);
+                const double d = 1.0 / a[cc][cc];
+                for (int k = 0; k < 8; ++k)
+                    a[cc][k] *= d;
+                for (int rr = 0; rr < 4; ++rr)
+                    if (rr != cc)
+                    {
+                        const double fct = a[rr][cc];
+                        for (int k = 0; k < 8; ++k)
+                            a[rr][k] -= fct * a[cc][k];
+                    }
+            }
+            if (ok)
+            {
+                std::unordered_map<uint64_t, int> seen;
+                int logged = 0;
+                for (size_t i = 0; i < r->draws.size() && logged < 48; ++i)
+                {
+                    const Draw &d = r->draws[i];
+                    if (d.state.screen || d.state.background || d.state.shadowVolume || d.state.reflectionSource || d.state.order < 2u || d.state.order > 7u)
+                        continue;
+                    const Mesh *m = r->meshes.find(d.mesh);
+                    if (!m || m->dynamic || m->skinned || !m->box)
+                        continue;
+                    if (seen[d.mesh]++)
+                        continue;
+                    const double v[4] = {0.5 * (m->lo[0] + m->hi[0]), 0.5 * (m->lo[1] + m->hi[1]), 0.5 * (m->lo[2] + m->hi[2]), 1.0};
+                    double q[4], g[4], wp[4];
+                    for (int rr = 0; rr < 4; ++rr)
+                        q[rr] = d.clip[rr] * v[0] + d.clip[4 + rr] * v[1] + d.clip[8 + rr] * v[2] + d.clip[12 + rr] * v[3];
+                    for (int rr = 0; rr < 4; ++rr)
+                        g[rr] = cam.wide ? cam.wideInv[rr] * q[0] + cam.wideInv[4 + rr] * q[1] + cam.wideInv[8 + rr] * q[2] + cam.wideInv[12 + rr] * q[3] : q[rr];
+                    for (int rr = 0; rr < 4; ++rr)
+                        wp[rr] = a[rr][4] * g[0] + a[rr][5] * g[1] + a[rr][6] * g[2] + a[rr][7] * g[3];
+                    if (std::fabs(wp[3]) < 1e-12 || g[3] <= 0.0)
+                        continue;
+                    std::snprintf(line, sizeof line, "P %llu %llx %.6f %.6f %.6f %.5f %.5f %.4f\n", static_cast<unsigned long long>(cam.gameFrame),
+                                  static_cast<unsigned long long>(d.mesh), wp[0] / wp[3], wp[1] / wp[3], wp[2] / wp[3], g[0] / g[3], g[1] / g[3], g[3]);
+                    s += line;
+                    ++logged;
+                }
+            }
+            m_vib.meta += s;
+        }
+
         // SOTC_VR_STEREO_AB (a test run): every gameplay frame drawn the two-pass way too (slots 0 / 1) and again
         // (slots 7 / 8: the run-to-run floor); at the dump frames, the pixels compared and the pictures dumped.
         uint64_t m_mvCalls = 0; // the last stereo render's draw calls
@@ -12490,6 +12664,7 @@ void main()
             const native_vr::Settings &s = native_vr::settings();
             if (s.dumpEvery && s.dumpDir)
                 mkdir(s.dumpDir, 0755);
+            vibInit();
             using native_vr::EyeMode;
             int scene = -1;          // shown: 0 gameplay, 1 cinema (cutscenes, menus without the world)
             int wantCinema = 0;      // fresh frames in a row that want the other scene
@@ -12586,6 +12761,7 @@ void main()
                 {
                     const float fade = (switchAt < 0 ? 1.0f : static_cast<float>(std::clamp((f.now - switchAt - 0.25) / 0.35, 0.0, 1.0))) *
                                        native_vr::benchBlink(f.now); // (the vibration bench's blinks at each segment's start)
+                    vibTurn(f.now, s.eyeMode == EyeMode::Identity ? scene == 1 : scene == 0); // (the picture measure)
                     // GPU timestamps around the frame's work, read 3 frames later
                     const int slot = qi & 3;
                     if (m_vgl.queryUsed[slot])
@@ -12635,6 +12811,15 @@ void main()
                             // at most 2x (1024 x 896): the screen is about 60 degrees of an eye image
                             const uint32_t cw = std::min<uint32_t>(m_width, 1024u), ch = std::min<uint32_t>(m_height, 896u);
                             cinemaPic[e] = r->vrRender(3 + e, Renderer::kVrCinema, G, in, cw, ch);
+                        }
+                        if (s.eyeMode == EyeMode::Identity && m_vib.k >= 0 && cinemaPic[0])
+                        {
+                            // the picture measure in the identity gate: the game's own picture
+                            const uint32_t cw = std::min<uint32_t>(m_width, 1024u), ch = std::min<uint32_t>(m_height, 896u);
+                            vibDraws();
+                            vrBindImage(cinemaPic[0], cw, ch);
+                            vibGrab(cw, ch, f.index, f.now, r->vrCam.gameFrame, fresh, native_vr::headYaw(f.head) * 57.29578f, "identity",
+                                    std::fabs(in.fx) > 1e-6f ? 2.0 / (std::fabs(in.fx) * cw) * 57.29578 : 0.0);
                         }
                         if (s.eyeMode == EyeMode::Identity && s.dumpEvery && f.index % static_cast<uint64_t>(s.dumpEvery) == 0u)
                         {
@@ -12756,6 +12941,7 @@ void main()
                         }
                         else
                             glFlush();
+                        vibDraws(); // (the picture measure: this game frame's camera and static draws)
                         if (mv && ab && (dumpNow || !m_abReady))
                         {
                             vrStereoAB(Gs, in, ew, eh, pics, dumpNow && m_abReady, f.index);
@@ -12850,6 +13036,13 @@ void main()
                                 vrBindImage(m_vgl.hud.texture, m_vgl.hud.width, m_vgl.hud.height);
                                 vrDump("vr-hud", f.index, m_vgl.hud.width, m_vgl.hud.height, "(premultiplied colour)");
                             }
+                        }
+                        if (e == 0 && scene == 0 && haveOut && m_vib.k >= 0 && s.eyeMode != EyeMode::Identity)
+                        {
+                            // the picture measure: the left eye image as it goes out
+                            vrBindImage(image[0], ew, eh);
+                            vibGrab(ew, eh, f.index, f.now, ahead ? m_pendShown.gameFrame : drawnShown.gameFrame, fresh, native_vr::headYaw(outF.head) * 57.29578f, "eye",
+                                    (std::tan(outF.eye[0].fov[1]) - std::tan(outF.eye[0].fov[0])) / ew * 57.29578);
                         }
                         glFlush(); // each eye handed to the GPU as soon as it's drawn
                     }

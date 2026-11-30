@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-30, rounds 1 to 9. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-30, rounds 1 to 10. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -1479,6 +1479,64 @@ At 1600 the worn GPU span was 14 to 15 ms against 11 to 12 forced on the same ro
 being live (the compositor composing, SteamVR's layer and image processing above); 1600 doesn't fit 72 Hz worn. The eye
 size is the user's call; the default stays 1600.
 
+## The vibration on video (round 10, 2026-11-30)
+
+The user's Steam recording of the worn bench (the compositor's mirror, 60 fps) has the whole world jumping between
+two places every display frame: about 8 to 10 recorder pixels, x and y alike, in every bench segment and with the
+camera and head nearly still. Phase correlation on a 6 x 4 grid of 256-pixel tiles gives the same shift on the far
+cliffs and the near ground, so it's an angle, not parallax. The sky tiles and the sword light's marker (a 2D sprite)
+don't move while the world under them does.
+
+### The measure (`SOTC_VR_VIB_MEASURE=<s>[,<s>...]`, `tools/steam_frame/vr_vib.py`)
+
+A forced run reads back a centred crop (`SOTC_VR_VIB_CROP`, 384) of the left eye image as it goes out, for
+`SOTC_VR_VIB_FRAMES` (144) display frames in a row from each listed time, with the game frame it shows, and writes
+`vib-<k>.raw` and `vib-<k>.txt` to the dump directory. `vr_vib.py <dir>` phase-correlates consecutive crops and fits
+the shifts, smooth motion taken out, against +-1 by the game frame's parity and by the display frame's: the jump from
+one place to the other in eye pixels and degrees, with its noise. Per game frame it also logs the frame's camera and
+where up to 48 static draws land in the world through it (`P` lines), which would show draws and camera disagreeing
+on alternate frames, and the game thread logs the camera context each frame ended with (`[vr-vib-cam]`). In the
+identity gate (`SOTC_VR_EYE=identity`) the crop is the game's own picture.
+
+| Run | Head, scene | Period-2 jump |
+| --- | --- | --- |
+| R1 | still, Wander at the altar, 1280 | 0.002 eye px or less in 3 windows |
+| R2 | still, turned 25 deg and down 12 (the wide camera's turn not identity) | 0.005 px or less |
+| R4 | the scripted head, the ride | 0.26 +- 0.27, 0.01 +- 0.01, 0.15 +- 0.35 px (0.03 deg at most) |
+| R6 | still, `FDM_DEBUG=1 FOVE_LEVEL=3` | 0.001 px or less |
+
+The worn recording's jump is about 0.8 degrees, some 6 eye pixels at 1280 (7.7 arcmin a pixel). Nothing near that is
+in our own picture in any forced run: the eye loop, the wide camera and every pass draw the same place every frame.
+The context index never changed and every frame was wide in the windows logged.
+
+### SteamVR's FDM injection layer
+
+SteamVR on the Frame loads an implicit OpenXR API layer, `XR_APILAYER_VALVE_fdm_injection`
+(`/usr/share/openxr/1/api_layers/implicit.d/`, the library `libVkLayer_VALVE_fdm_injection.so`), into every OpenXR
+app. With `FDM_DEBUG=1` our run.log says `fdm_injection: XR layer loaded` and `added swapchain size 1280 (1 total
+sizes)`. Its strings show what it does: it hooks `vkCmdBeginRendering` and render pass creation, adds a fragment
+density map to passes the size of a swapchain, takes the foveation centres from SteamVR
+(`fdm_injection_SetFoveationCenters`), works out per-frame offsets (`calc_offset[%d] %d, %d (renderarea %dx%d)`,
+with a `disable_offsets` switch), and looks for a depth target to go with the colour (`GetDepthForColor`) for
+SteamVR's "advanced image processing of scene textures", which xrclient turns on only in worn sessions.
+
+Our picture-sized passes are the eye size, which is the swapchain size, so the layer can't tell them from the copy
+into the swapchain. A density map with an offset on a pass we then read with an ordinary sampler moves what that pass
+drew; passes at other sizes (the 1024 sky, the HUD at 1024 x 896) aren't touched, which fits the sky and the 2D
+marker staying put. Forced runs never get foveation centres, so the layer never injects anything there (R6: no
+`CmdBeginRendering` lines even with its debug on), which fits forced runs never showing it.
+
+I couldn't make it inject without a wearer, so this is the likely cause rather than a proven one. The launcher now
+sets `DISABLE_VULKAN_FDM_INJECTION_LAYER=1` (the manifest's own disable switch) for the VR title; `SOTC_VR_STEAM_FDM=1`
+in diag.env keeps the layer for an A/B. We don't use SteamVR's foveation (our own, `SOTC_VR_FOVEATION`, is off by
+default) and we don't submit depth, so nothing we rely on goes with it. The worn test decides.
+
+The final package as it installs (F1, 1600 eyes, the scripted head, the route with the ride, 330 s, `FDM_DEBUG=1`):
+no `fdm_injection` line in run.log, 68.6 to 68.7 eye frames a second in every window (the ride's 5 included), nothing
+missed, GPU 11.9 ms mean and 12.4 at most, steadiness 0.024 / 0.029 / 0.024 degrees mean still, turning and fast
+(round 9's final package read 0.025 to 0.029), and the picture's period-2 jump 0.001 px standing and 0.62 +- 0.46 and
+0.66 +- 0.37 px on the ride (0.07 degrees: the scripted head's motion, inside the noise).
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1519,4 +1577,6 @@ size is the user's call; the default stays 1600.
 | The sharper sky (`SOTC_VR_SKY`, off) | sharp1 | A/B crops at the eye size, 1024 and 512 (A2, A3, A4); 1600 holds the ride with 1024 (E2, E3) | |
 | The game paced to the display (`SOTC_VR_PACE`, on) | judder1 | 99.4% of display frames a new game frame, the 95th percentile jump with the camera moving 0.98 to 0.09 degrees, the 60 Hz work at 60.0/s, cutscenes at the same times (A0, B2) | |
 | The display-frame ring log (`[vr-ring]`, vr-ring.txt) and the vibration bench | vib1 | every segment switched in a forced run, the pace off brought its repeats back, drawn and submitted poses identical outside segment 2 (R1, R3) | |
+| The picture measure (`SOTC_VR_VIB_MEASURE`, vr_vib.py) | vib2 | finds a 3-pixel alternation in made-up frames; our eye picture's period-2 jump 0.005 px or less still and 0.03 degrees at most on the ride (R1, R2, R4) | |
+| SteamVR's FDM injection layer off (`DISABLE_VULKAN_FDM_INJECTION_LAYER`) | vib2 | the layer's `XR layer loaded` line gone from run.log, the ride at the default eye size (F1) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

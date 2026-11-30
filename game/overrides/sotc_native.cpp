@@ -5538,6 +5538,9 @@ namespace sotc_native
             }
             // drawn through the head's wide camera: the game's own clip, and the way back (vrwide)
             const bool wide = vrwide::frameEnd(g_cameraContext, clipM, wideInv);
+            if (native_vr::vibCapturing()) // the picture measure (round 10): the context each frame ended with
+                std::fprintf(stderr, "[vr-vib-cam] frame %llu ctx %08x index %u wide %d turned %08x\n", (unsigned long long)g_frame, g_cameraContext,
+                             word(0x0118FE4Cu), wide ? 1 : 0, vrwide::g.ctx);
             {
                 timespec ts{};
                 clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);

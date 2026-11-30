@@ -374,3 +374,18 @@ xrWaitFrame's return. SteamVR also logs `Enable advanced image processing of sce
 in no forced run. None of that proves the cause, so there's a worn bench (`SOTC_VR_VIB_BENCH=<seconds>` in diag.env,
 with `SOTC_VR_EYE_SIZE=1280`) that cycles as shipped, render-ahead off, the newest views, the pace off and an early
 release, each opened by 1 to 5 black blinks. Details: docs/VR_ARCHITECTURE.md (round 9).
+
+## VR round 10: the vibration on video (2026-11-30)
+
+The user's Steam recording of the worn bench finally shows it: the world jumps between two places every display
+frame, about 0.8 degrees diagonally, in every bench segment, with the head and camera still. The sky and a 2D sprite
+over it stay put. I added a picture measure (`SOTC_VR_VIB_MEASURE`, `tools/steam_frame/vr_vib.py`): a forced run reads
+back the left eye image for a run of consecutive display frames and phase-correlates them. Our own picture doesn't
+alternate in any forced run, still head, turned head or the scripted head on the ride (0.03 degrees at most, inside
+the noise).
+
+What's left is SteamVR's implicit FDM injection layer (`XR_APILAYER_VALVE_fdm_injection`), which every OpenXR app on
+the Frame gets. Worn, it puts a fragment density map with gaze offsets on every Vulkan pass the size of the swapchain,
+and our eye-sized passes are that size. The launcher now turns it off for the VR title
+(`DISABLE_VULKAN_FDM_INJECTION_LAYER=1`, `SOTC_VR_STEAM_FDM=1` in diag.env keeps it). I couldn't make the layer inject
+without a wearer, so it's the likely cause, not a proven one. Details: docs/VR_ARCHITECTURE.md (round 10).
