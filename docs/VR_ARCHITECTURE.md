@@ -1465,6 +1465,14 @@ segment 2 (5.6 degrees at most, as designed), the pace off brought back the repe
 held the same rates with no repeats. So the bench switches cleanly and the ring sees the 60 on 72 beat. Whether any
 segment is free of the vibration is the wear test's to say.
 
+The final package as it installs (F1, 1600 eyes, 300 s): 67.7 to 68.6 eye frames a second (mean 68.5, one window under
+68), nothing missed, GPU 12.7 ms mean and 13.9 at most, a new game frame in 99% of display frames, no period-2 part
+over 0.7 mm anywhere, drawn and submitted poses identical. Its GPU check backs up point 2 above: at 1600 the submission
+that released a frame's images was done by the next frame's wait in only 76 to 81% of frames (95 to 100% at 1280), so
+even forced, a quarter of the frames would reach a compositor late. Round 8's final package read 68.1 to 68.7 and
+12.2 / 13.5 ms on the same route; the ring log costs the eye loop a struct copy, so the gap is run to run (the GPU ran
+up to 73 C here).
+
 ### The GPU worn
 
 At 1600 the worn GPU span was 14 to 15 ms against 11 to 12 forced on the same route. The difference is the session
