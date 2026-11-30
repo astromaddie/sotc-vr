@@ -1661,6 +1661,17 @@ Steadiness (R1, the scripted head, 1600 eyes): 0.024 / 0.032 / 0.098 degrees sti
 0.024 / 0.030 / 0.085 fast (round 10's final package 0.024 / 0.029 / 0.024 means). 21 windows at 68.6 to 68.7 eye
 frames a second, nothing missed, GPU 11.6 ms mean, 13.3 at most, mute untouched.
 
+The final package as it installs (`package-cam1-final`, celosia md5 c754ca2619ce14875d65d5a141d8902a, built clean
+from 5abd6a6, the tree of 3a4577a before a commit message fix; F1, the route with the ride, the scripted head, 330 s): world_scale 1.36 and the calmer camera from the
+launcher, the world's up locked at once. This run's route didn't reach the camera cut R1 had (the walk differs run to
+run); its jumps are all stalls, the same 11 or 12 for both cameras. Per display frame, the game's against the shown:
+step jerk 1.9 / 9.1 mm at the 95th / 99th against 1.3 / 7.8, turn jerk 0.042 / 0.070 degrees against 0.010 / 0.046,
+step and turn otherwise the same (0.024 units and 0.18 degrees at the 95th). Lag 11 ms mean and 19 ms at the 95th
+moving, 13 and 18 ms turning, 28 ms at most. Steadiness 0.025 / 0.032 / 0.098 still, 0.029 / 0.061 / 0.386 turning,
+0.025 / 0.031 / 0.089 fast; 21 windows at 68.6 to 68.7 eye frames a second (the heaviest, 1 466 draws, at 68.6),
+nothing missed, GPU 11.9 ms mean and 12.7 at most. (The settings line prints world_scale 1.35: the game thread's
+rounding mode, I think; the value is 1.36 read with it.)
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
