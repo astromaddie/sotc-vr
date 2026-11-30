@@ -1358,6 +1358,16 @@ its hand-over and the VBlank thread ticks on at 60 as before.
 The pixel check, paced (K1, `SOTC_VK=check` every 900th stereo frame with the launcher's defaults): 2 273 passes in
 61 frames (623 stereo passes, 631 HUD, 1 019 cinema), each 0 (2 145) or 1 LSB (128), none over.
 
+The final package (`package-judder1-final`, celosia md5 257bc99c3e15d01fddecfa2ea1fe27c3, built clean from ad9e865)
+as it installs, no settings in diag.env (F1): 68.1 to 68.7 eye frames a second, mean 68.7, GPU 12.2 / 13.5 ms, a new
+game frame in 99.5% of display frames, head still with the camera moving 0.10 degrees at the 95th, the VBlank count
+59.9 to 60.1 a second, steadiness 0.024 / 0.031 / 0.101 still, 0.029 / 0.063 / 0.430 turning, 0.024 / 0.032 / 0.094
+fast. The route only reached one 1 500-draw ride window in this run (68.6); B2 had six, all at 68.6.
+
+What's left: the forced runs pace at 68.6, not 72. At 72 it's the same mechanism (one game frame per display frame),
+but the wear test is the check that the vibration is gone. Characters still move at the game's rate, which is now the
+display's.
+
 
 ## Known limits
 

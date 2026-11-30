@@ -355,5 +355,6 @@ jumped 0.98 degrees at the 95th percentile.
 The fix paces the game to the display. The eye loop posts a guest VBlank every display frame (`SOTC_VR_PACE`, on in
 the launcher, 0 in diag.env for the old 60), so the game releases a frame per display frame, and the VBlank thread's
 60 Hz work (the cutscenes' clock, the sound engine's tick) stays at 60 a second. Paced, 99.4% of display frames show
-a new game frame and the 95th percentile jump is 0.09 degrees. The ride still holds the ceiling at 1600. Numbers and
-checks: docs/VR_ARCHITECTURE.md (round 8).
+a new game frame and the 95th percentile jump is 0.09 degrees. The ride still holds the ceiling at 1600. The final package is
+`~/build/sotc-frame/package-judder1-final`, celosia md5 257bc99c3e15d01fddecfa2ea1fe27c3, built clean from ad9e865.
+Numbers and checks: docs/VR_ARCHITECTURE.md (round 8).
