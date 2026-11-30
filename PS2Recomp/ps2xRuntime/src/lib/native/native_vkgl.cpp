@@ -49,7 +49,7 @@ namespace
     X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceImageFormatProperties)
 #define VKGL_DFNS(X)                                                                                                                      \
     X(vkGetDeviceQueue) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                \
-    X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkResetCommandBuffer) X(vkCreateBuffer) X(vkDestroyBuffer)  \
+    X(vkQueueSubmit) X(vkCreateFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkResetCommandBuffer) X(vkCreateBuffer) X(vkDestroyBuffer)  \
     X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateImage)          \
     X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView)                   \
     X(vkCreateSampler) X(vkCreateBufferView) X(vkDestroyBufferView) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool)            \
@@ -4040,6 +4040,19 @@ void swapchainUse(GLuint name, bool acquired)
     vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     if (!acquired)
         submit(false);
+}
+// The ring log (round 9): the newest submission's serial, and whether one is done on the GPU (1, 0; -1 unknown).
+uint64_t lastSubmitted() { return g.ready ? g.serial : 0; }
+int submissionDone(uint64_t serial)
+{
+    if (!g.ready || !serial)
+        return -1;
+    if (serial <= g.completed)
+        return 1;
+    for (Slot &sl : g.slots)
+        if (sl.serial == serial)
+            return !sl.submitted ? -1 : vkGetFenceStatus(g.dev, sl.fence) == VK_SUCCESS ? 1 : 0;
+    return -1;
 }
 GLuint swapchainImage(uint64_t vkImage, uint32_t w, uint32_t h)
 {

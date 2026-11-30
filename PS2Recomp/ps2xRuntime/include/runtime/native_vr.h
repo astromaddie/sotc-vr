@@ -122,6 +122,59 @@ namespace native_vr
     void endFrame(const Frame &f, bool drawn, uint32_t width, uint32_t height);
     void stop();
 
+    // ---- the display-frame ring (round 9) ----
+    // Always on: one record per display frame, filled by beginFrame, the eye loop and endFrame. Every 10 s a writer
+    // thread prints a [vr-ring] summary (period-2 patterns, drawn against submitted, repeated game frames) and appends
+    // the raw records to SOTC_VR_RING (default <data>/SotCFrameVR/vr-ring.txt, 0 for none; tools/steam_frame/vr_ring.py
+    // reads it). The eye loop fills `shown` from the picture that goes out this turn.
+    struct RingShown
+    {
+        bool valid = false;       // a gameplay picture with a readable camera
+        uint64_t gameFrame = 0;   // the game frame it shows
+        float dt = 0;             // that frame's game step (s)
+        double gameTime = 0;      // the game's steps summed (s)
+        float cam[6] = {};        // the levelled game camera as the eyes show it: position, forward (shownPose)
+        float q[4] = {0, 0, 0, 1}, p[3] = {}; // the head pose the picture was drawn with (play space)
+        int64_t locatedFor = 0;   // the display time those views were located for
+        bool xrTime = false;      // on XR time (a real frame); false: the steady clock (a forced run's own-clock frame)
+    };
+    struct RingRec
+    {
+        uint64_t index = 0;
+        int seg = -1;             // the vibration bench's segment (SOTC_VR_VIB_BENCH), -1 without it
+        int scene = -1;           // 0 gameplay, 1 cinema, -1 nothing drawn
+        bool submit = false, render = false, focused = false, paced = false, ahead = false, drawn = false, fresh = false;
+        int64_t tWait = 0;        // steady clock (ns) when the frame's wait returned
+        int64_t displayTime = 0, period = 0, nowXr = 0; // xrWaitFrame's, and the XR time at the wait's return (0: unknown)
+        int64_t locatedFor = 0;   // the display time this turn located the views for
+        float locQ[4] = {0, 0, 0, 1}, locP[3] = {}; // this turn's located head (play space)
+        uint64_t picked = 0;      // the newest game frame the eye loop holds this turn
+        RingShown shown;
+        int64_t subDisplayTime = 0; // what xrEndFrame was given
+        float subQ[4] = {0, 0, 0, 1}, subP[3] = {}; // the submitted views' middle (play space)
+        uint32_t image[2] = {0, 0}; // the swapchain images used
+        int64_t tRelease = 0, tEnd = 0, nowXrEnd = 0; // steady ns at the release and after xrEndFrame; XR time after it
+        float fenceMs = 0;        // the eye loop's wait before the release
+        int ready = -1;           // the frame's GPU work done by the next frame's wait (Vulkan): 1, 0, -1 unknown
+        uint64_t serial = 0;      // (the Vulkan submission that released the images)
+    };
+    RingRec &ringNow(); // this turn's record (render thread, between beginFrame and endFrame)
+    void ringRelease(uint64_t vkSerial); // the images are being released now (the Vulkan submission's serial, 0 on GL)
+
+    // ---- the vibration bench (SOTC_VR_VIB_BENCH=<seconds>, round 9) ----
+    // Segments in turn, each that long, each starting with as many short black blinks as its number (1, 2, ...):
+    // 0 as shipped, 1 render-ahead off, 2 the layer with the newest located views, 3 the game's pace off,
+    // 4 render-ahead with the images released and the frame ended before the next pictures are recorded (Vulkan).
+    enum BenchSeg : int
+    {
+        kSegShipped = 0, kSegAheadOff = 1, kSegNewestViews = 2, kSegPaceOff = 3, kSegEarlyRelease = 4, kSegCount = 5
+    };
+    int benchSegment();           // this display frame's segment, -1 without the bench
+    float benchBlink(double now); // 0 during a segment's opening blinks, else 1
+    bool aheadNow();              // render-ahead for this display frame (SOTC_VR_AHEAD, the bench)
+    bool earlyReleaseNow();       // the images released and the frame ended before the next pictures (SOTC_VR_EARLY_RELEASE, segment 4)
+    bool newestViewsNow();        // the layer with this turn's views instead of the drawn ones (segment 2)
+
     // ---- the eye maths ----
     // From a frame's camera: the game's intrinsics (clip x, y, w rows over camera space) inverted, with the camera
     // space turned into the play space's sense (x right, y up, z back); false when the camera can't be read.

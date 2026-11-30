@@ -12389,6 +12389,7 @@ void main()
         bool m_pend = false;         // SOTC_VR_AHEAD: pictures drawn last turn, waiting to go out
         GLuint m_pendPics[2] = {0, 0};
         native_vr::Frame m_pendF;    // the views they were drawn for
+        native_vr::RingShown m_pendShown; // and what they show (the ring log, round 9)
         double m_fenceWaitS = 0;
         uint64_t m_fenceWaits = 0, m_aheadFrames = 0;
         bool m_abReady = false;  // the A/B's two-pass slots have their targets
@@ -12552,6 +12553,13 @@ void main()
                 }
                 if (f.recentred)
                     cinemaYaw = 0.0f, cinemaHeight = f.head.pos[1];
+                if (began)
+                {
+                    native_vr::RingRec &rr = native_vr::ringNow();
+                    rr.fresh = fresh;
+                    rr.picked = haveFrame ? r->vrCam.gameFrame : 0;
+                }
+                bool endedEarly = false; // (SOTC_VR_EARLY_RELEASE: the frame ended before the next pictures were recorded)
                 bool drawn = false;
                 native_vr::Frame submitF;
                 bool useSubmit = false;
@@ -12576,7 +12584,8 @@ void main()
                 }
                 if (began && f.render && haveFrame && in.ok)
                 {
-                    const float fade = switchAt < 0 ? 1.0f : static_cast<float>(std::clamp((f.now - switchAt - 0.25) / 0.35, 0.0, 1.0));
+                    const float fade = (switchAt < 0 ? 1.0f : static_cast<float>(std::clamp((f.now - switchAt - 0.25) / 0.35, 0.0, 1.0))) *
+                                       native_vr::benchBlink(f.now); // (the vibration bench's blinks at each segment's start)
                     // GPU timestamps around the frame's work, read 3 frames later
                     const int slot = qi & 3;
                     if (m_vgl.queryUsed[slot])
@@ -12665,8 +12674,8 @@ void main()
                     // SOTC_VR_AHEAD (round 3): the gameplay eyes drawn one display frame ahead. Each turn copies out the
                     // pictures drawn last turn (for this display time) and then records the next ones, so Zink records
                     // frame N+1 while the GPU finishes N; the wait before the release only covers the copies.
-                    static const bool aheadOn = !std::getenv("SOTC_VR_AHEAD") || std::atoi(std::getenv("SOTC_VR_AHEAD")) != 0;
-                    const bool ahead = aheadOn && scene == 0;
+                    const bool ahead = native_vr::aheadNow() && scene == 0; // (SOTC_VR_AHEAD, the vibration bench)
+                    native_vr::RingShown drawnShown; // what this turn's pictures show (the ring log)
                     if (!ahead)
                         m_pend = false;
                     auto renderPics = [&]
@@ -12677,12 +12686,25 @@ void main()
                         static const bool ab = std::getenv("SOTC_VR_STEREO_AB") != nullptr;
                         for (int e = 0; e < 2; ++e)
                             native_vr::eyeMatrix(in, f.eye[e], e, EyeMode::Gameplay, Gs[e]);
+                        float hp[9], cp[9];
+                        const bool shownOk = native_vr::shownPose(in, r->vrCam, f.head, hp, cp);
+                        if (shownOk)
+                        {
+                            drawnShown.valid = true;
+                            drawnShown.gameFrame = r->vrCam.gameFrame;
+                            drawnShown.dt = r->vrCam.dt;
+                            drawnShown.gameTime = r->vrCam.gameTime;
+                            std::memcpy(drawnShown.cam, cp, sizeof(drawnShown.cam));
+                            std::memcpy(drawnShown.q, f.head.quat, sizeof(drawnShown.q));
+                            std::memcpy(drawnShown.p, f.head.pos, sizeof(drawnShown.p));
+                            drawnShown.locatedFor = native_vr::ringNow().locatedFor;
+                            drawnShown.xrTime = f.submit && !s.forceRender;
+                        }
                         if (s.steady)
                         {
                             // Round 8, the cadence log: the head and the game camera in the game's world as these eyes
                             // show it (tools/steam_frame/vr_cadence.py), with the game frame shown and its step.
-                            float hp[9], cp[9];
-                            if (native_vr::shownPose(in, r->vrCam, f.head, hp, cp))
+                            if (shownOk)
                             {
                                 char line[640];
                                 std::snprintf(line, sizeof line,
@@ -12831,7 +12853,39 @@ void main()
                         }
                         glFlush(); // each eye handed to the GPU as soon as it's drawn
                     }
-                    if (ahead)
+                    if (ahead && native_vr::earlyReleaseNow())
+                    {
+                        // SOTC_VR_EARLY_RELEASE (Vulkan, round 9): the copies submitted, the images released and the frame
+                        // ended at once, so the runtime's own work on the queue comes before the next pictures' rather
+                        // than after them; then the next pictures recorded. No wait: Vulkan's release only needs the work
+                        // submitted.
+                        glFlush();
+                        native_vr::release(0);
+                        native_vr::release(1);
+                        drawn = image[0] && image[1] && haveOut;
+                        submitF = f;
+                        if (!native_vr::newestViewsNow())
+                        {
+                            for (int e = 0; e < 2; ++e)
+                                submitF.eye[e] = m_pendF.eye[e];
+                            submitF.head = m_pendF.head;
+                        }
+                        {
+                            native_vr::RingRec &rr = native_vr::ringNow();
+                            rr.scene = scene;
+                            rr.shown = m_pendShown;
+                        }
+                        if (began)
+                            native_vr::endFrame(submitF, drawn, ew, eh);
+                        endedEarly = true;
+                        renderPics();
+                        glQueryCounter(m_vgl.queries[slot * 2 + 1], GL_TIMESTAMP);
+                        m_vgl.queryUsed[slot] = true;
+                        ++qi;
+                        glFlush();
+                        ++m_fenceWaits;
+                    }
+                    else if (ahead)
                     {
                         // The copies fenced and handed over; the next pictures recorded while the GPU works through the
                         // last ones and the copies; then the wait, for the copies only (and so all before them).
@@ -12845,7 +12899,9 @@ void main()
                         const double w0 = [] { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }();
                         glClientWaitSync(copied, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
                         glDeleteSync(copied);
-                        m_fenceWaitS += [] { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }() - w0;
+                        const double waited = [] { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }() - w0;
+                        m_fenceWaitS += waited;
+                        native_vr::ringNow().fenceMs = static_cast<float>(waited * 1e3);
                         ++m_fenceWaits;
                     }
                     else
@@ -12855,21 +12911,39 @@ void main()
                         ++qi;
                         glFinish(); // SteamVR's GL path doesn't wait for our GL work itself (performance-and-graphics.md)
                     }
-                    native_vr::release(0);
-                    native_vr::release(1);
+                    if (!endedEarly)
+                    {
+                        native_vr::release(0);
+                        native_vr::release(1);
+                    }
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     glBindVertexArray(r->vao);
                     r->boundFbo = r->boundProgram = ~0u;
-                    drawn = image[0] && image[1] && haveOut;
+                    if (!endedEarly)
+                        drawn = image[0] && image[1] && haveOut;
+                    {
+                        native_vr::RingRec &rr = native_vr::ringNow();
+                        rr.scene = scene;
+                        if (!endedEarly)
+                            rr.shown = ahead ? m_pendShown : drawnShown;
+                    }
                     if (ahead)
                     {
-                        // what goes out now: last turn's views; this turn's pictures wait for the next one
-                        submitF = f;
-                        for (int e = 0; e < 2; ++e)
-                            submitF.eye[e] = m_pendF.eye[e];
-                        submitF.head = m_pendF.head;
+                        // what goes out now: last turn's views (the bench's segment 2: this turn's, against the pictures);
+                        // this turn's pictures wait for the next one
+                        if (!endedEarly)
+                        {
+                            submitF = f;
+                            if (!native_vr::newestViewsNow())
+                            {
+                                for (int e = 0; e < 2; ++e)
+                                    submitF.eye[e] = m_pendF.eye[e];
+                                submitF.head = m_pendF.head;
+                            }
+                        }
                         useSubmit = true;
                         m_pendF = f;
+                        m_pendShown = drawnShown;
                         m_pendPics[0] = pics[0], m_pendPics[1] = pics[1];
                         m_pend = pics[0] && pics[1];
                         m_aheadFrames += 1;
@@ -12898,7 +12972,7 @@ void main()
                     lastGameFrame = r->vrCam.gameFrame;
                 }
                 vrIdle();
-                if (began)
+                if (began && !endedEarly)
                     native_vr::endFrame(useSubmit ? submitF : f, drawn, ew, eh);
                 if (m_fenceWaits >= 600)
                 {

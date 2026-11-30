@@ -24,6 +24,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1870,11 +1872,12 @@ namespace native_vr
             x.hasGaze = offeredGaze && settings().foveation > 0 && settings().gazeFoveation;
             if (x.hasGaze)
                 on.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
-            x.hasTimespec = x.hasGaze && offered("XR_KHR_convert_timespec_time");
+            x.hasTimespec = offered("XR_KHR_convert_timespec_time"); // (the ring's margins too, round 9)
             if (x.hasTimespec)
                 on.push_back("XR_KHR_convert_timespec_time");
             std::fprintf(stderr, "[openxr] %s %s%s\n", XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME, offeredGaze ? "offered" : "not offered",
                          x.hasGaze ? (x.hasTimespec ? ", enabled (with XR_KHR_convert_timespec_time)" : ", enabled") : offeredGaze ? ", not enabled (foveation or gaze_foveation off)" : "");
+            std::fprintf(stderr, "[openxr] XR_KHR_convert_timespec_time %s\n", x.hasTimespec ? "enabled" : "not offered");
         }
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
         std::snprintf(ci.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "SotC Frame VR");
@@ -2091,13 +2094,345 @@ namespace native_vr
     bool running() { return x.exists; }
     bool quit() { return x.quit.load(); }
 
+    // ---------------------------------------------------------------- the display-frame ring (round 9)
+    namespace
+    {
+        constexpr size_t kRing = 4096;
+        RingRec g_ring[kRing];
+        uint64_t g_ringFlushed = 0; // records before this one have gone to the writer
+        int64_t steadyNsNow()
+        {
+            return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+        XrTime xrNow()
+        {
+            timespec ts{};
+            XrTime t = 0;
+            if (a.convertTimespec && clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && XR_SUCCEEDED(a.convertTimespec(x.instance, &ts, &t)))
+                return t;
+            return 0;
+        }
+        void fwdOf(const float q[4], float out[3])
+        {
+            const float f[3] = {0, 0, -1};
+            quatRotate(q, f, out);
+        }
+        double quatDeg(const float a4[4], const float b4[4])
+        {
+            // 2 asin(|a - b| / 2) for unit quaternions on the same side, exactly 0 for the same numbers
+            double d = 0, e = 0;
+            for (int i = 0; i < 4; ++i)
+                d += (static_cast<double>(a4[i]) - b4[i]) * (static_cast<double>(a4[i]) - b4[i]),
+                    e += (static_cast<double>(a4[i]) + b4[i]) * (static_cast<double>(a4[i]) + b4[i]);
+            return 4.0 * std::asin(std::min(1.0, 0.5 * std::sqrt(std::min(d, e)))) * 180.0 / kPi;
+        }
+
+        // A window's patterns: what alternates from one display frame to the next (the period-2 part: the mean of the
+        // series against (-1)^index, so a steady +-a alternation reads a, noise about its spread / sqrt(n)), what the
+        // picture shown jumps by against its neighbours, drawn against submitted, repeated and skipped game frames.
+        struct P2
+        {
+            double sum = 0, sum2 = 0, alt = 0;
+            double v3[3] = {0, 0, 0};
+            uint64_t n = 0;
+            void add(double v, uint64_t index)
+            {
+                sum += v, sum2 += v * v, ++n;
+                alt += (index & 1u) ? -v : v;
+            }
+            void add3(const double e[3], uint64_t index)
+            {
+                const double s = (index & 1u) ? -1.0 : 1.0;
+                const double m = std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+                sum += m, sum2 += m * m, ++n;
+                for (int i = 0; i < 3; ++i)
+                    v3[i] += s * e[i];
+            }
+            double mean() const { return n ? sum / n : 0.0; }
+            double sd() const { return n > 1 ? std::sqrt(std::max(0.0, sum2 / n - mean() * mean())) : 0.0; }
+            double p2() const { return n ? std::fabs(alt) / n : 0.0; }
+            double p2v() const { return n ? std::sqrt(v3[0] * v3[0] + v3[1] * v3[1] + v3[2] * v3[2]) / n : 0.0; }
+        };
+        std::string ringSummary(const std::vector<RingRec> &v)
+        {
+            P2 camPos, camTurn, subPos, subTurn, wait, dstep, margin, ahead, gdt, gtime, lag;
+            uint64_t play = 0, repeats = 0, skips = 0, missed = 0, readyN = 0, readyY = 0, mism = 0, cuts = 0;
+            double drawnSubDeg = 0, drawnSubMs = 0;
+            for (size_t i = 0; i < v.size(); ++i)
+            {
+                const RingRec &r = v[i];
+                if (r.ready >= 0)
+                    ++readyN, readyY += r.ready ? 1u : 0u;
+                const RingRec *p = i > 0 && v[i - 1].index + 1 == r.index ? &v[i - 1] : nullptr;
+                const RingRec *n = i + 1 < v.size() && v[i + 1].index == r.index + 1 ? &v[i + 1] : nullptr;
+                if (p && r.tWait && p->tWait)
+                {
+                    // (a stall over 1.5 periods is a missed frame or a forced run's standby frame, not part of the pattern)
+                    if (r.period > 0 && r.tWait - p->tWait < r.period * 3 / 2)
+                        wait.add((r.tWait - p->tWait) * 1e-6, r.index);
+                    if (r.displayTime && p->displayTime && r.period)
+                    {
+                        if (r.displayTime - p->displayTime > r.period * 3 / 2)
+                            ++missed;
+                        else
+                            dstep.add((r.displayTime - p->displayTime - r.period) * 1e-6, r.index);
+                    }
+                }
+                if (r.submit && r.subDisplayTime && r.nowXrEnd)
+                    margin.add((r.subDisplayTime - r.nowXrEnd) * 1e-6, r.index);
+                if (r.submit && !r.paced && r.locatedFor && r.nowXr)
+                    ahead.add((r.locatedFor - r.nowXr) * 1e-6, r.index);
+                if (r.scene != 0 || !r.drawn || !r.shown.valid)
+                    continue;
+                ++play;
+                gdt.add(r.shown.dt * 1e3, r.index);
+                lag.add(static_cast<double>(r.picked) - static_cast<double>(r.shown.gameFrame), r.index);
+                {
+                    const double d = quatDeg(r.shown.q, r.subQ);
+                    drawnSubDeg = std::max(drawnSubDeg, d);
+                    // (times on the same clock only: a forced run's own-clock frames are on the steady clock)
+                    const double ms = r.subDisplayTime && r.shown.locatedFor && r.shown.xrTime == r.submit ? std::fabs((r.subDisplayTime - r.shown.locatedFor) * 1e-6) : 0.0;
+                    drawnSubMs = std::max(drawnSubMs, ms);
+                    mism += d > 0.01 || ms > 0.5 ? 1u : 0u;
+                }
+                if (p && p->scene == 0 && p->drawn && p->shown.valid)
+                {
+                    if (r.shown.gameFrame == p->shown.gameFrame)
+                        ++repeats;
+                    else if (r.shown.gameFrame > p->shown.gameFrame + 1)
+                        ++skips;
+                    // the shown game time's step against the display's: what the picture's world moves by, in time
+                    if (r.subDisplayTime && p->subDisplayTime && r.submit == p->submit)
+                        gtime.add(((r.shown.gameTime - p->shown.gameTime) - (r.subDisplayTime - p->subDisplayTime) * 1e-9) * 1e3, r.index);
+                }
+                if (!p || !n || p->scene != 0 || n->scene != 0 || !p->shown.valid || !n->shown.valid || !p->drawn || !n->drawn)
+                    continue;
+                double e[3], t[3], se[3], st[3];
+                float f0[3], f1[3], f2[3];
+                fwdOf(p->subQ, f0), fwdOf(r.subQ, f1), fwdOf(n->subQ, f2);
+                for (int k = 0; k < 3; ++k)
+                {
+                    e[k] = (r.shown.cam[k] - 0.5 * (p->shown.cam[k] + n->shown.cam[k])) * 1e3;                     // mm
+                    t[k] = (r.shown.cam[3 + k] - 0.5 * (p->shown.cam[3 + k] + n->shown.cam[3 + k])) * 180.0 / kPi; // deg
+                    se[k] = (r.subP[k] - 0.5 * (p->subP[k] + n->subP[k])) * 1e3;
+                    st[k] = (f1[k] - 0.5 * (f0[k] + f2[k])) * 180.0 / kPi;
+                }
+                // a camera cut (a jump over 20 cm or 5 degrees) is counted apart, not as a jump
+                const double em = std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]), tm = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+                if (em > 200.0 || tm > 5.0)
+                {
+                    ++cuts;
+                    continue;
+                }
+                camPos.add3(e, r.index), camTurn.add3(t, r.index), subPos.add3(se, r.index), subTurn.add3(st, r.index);
+            }
+            char line[1600];
+            std::snprintf(line, sizeof line,
+                          "%zu frames (gameplay %llu, camera cuts %llu): camera jump %.2f mm mean, period-2 %.2f mm (%.3f deg at 3 m); camera turn jump %.3f deg, period-2 %.3f; "
+                          "submitted head jump %.2f mm / %.3f deg, period-2 %.2f mm / %.3f deg; wait interval %.2f ms sd %.2f period-2 %.2f; display step off %.3f ms "
+                          "period-2 %.3f, missed %llu; end margin %.2f ms sd %.2f period-2 %.2f; located %.2f ms ahead of the wait, period-2 %.2f; game step %.2f ms "
+                          "sd %.2f period-2 %.2f, against the display %.2f ms sd %.2f period-2 %.2f; held minus shown %.2f period-2 %.2f; repeats %llu skips %llu; "
+                          "drawn vs submitted %llu off (max %.3f deg, %.2f ms); GPU done by the next wait %s%.1f%%",
+                          v.size(), static_cast<unsigned long long>(play), static_cast<unsigned long long>(cuts), camPos.mean(), camPos.p2v(), std::atan(camPos.p2v() / 3000.0) * 180.0 / kPi,
+                          camTurn.mean(), camTurn.p2v(), subPos.mean(), subTurn.mean(), subPos.p2v(), subTurn.p2v(), wait.mean(), wait.sd(), wait.p2(),
+                          dstep.mean(), dstep.p2(), static_cast<unsigned long long>(missed), margin.mean(), margin.sd(), margin.p2(), ahead.mean(), ahead.p2(),
+                          gdt.mean(), gdt.sd(), gdt.p2(), gtime.mean(), gtime.sd(), gtime.p2(), lag.mean(), lag.p2(),
+                          static_cast<unsigned long long>(repeats), static_cast<unsigned long long>(skips),
+                          static_cast<unsigned long long>(mism), drawnSubDeg, drawnSubMs, readyN ? "" : "(unknown) ", readyN ? 100.0 * readyY / readyN : 0.0);
+            return line;
+        }
+
+        // The writer: raw records to the file, the summaries to the log, off the eye thread.
+        struct RingWriter
+        {
+            std::mutex m;
+            std::condition_variable cv;
+            std::deque<std::vector<RingRec>> q;
+            std::thread th;
+            bool started = false;
+            FILE *f = nullptr;
+            size_t bytes = 0;
+            std::string path;
+            std::vector<RingRec> seg;
+            int segNow = -2;
+            void line(const RingRec &r)
+            {
+                if (!f)
+                    return;
+                const int n = std::fprintf(
+                    f,
+                    "R %llu %d %d %d%d%d%d%d%d%d %lld %lld %lld %lld %lld %.5f %.5f %.5f %.5f %.4f %.4f %.4f %llu %d %llu %.3f %.6f %.4f %.4f %.4f %.5f %.5f %.5f "
+                    "%.7f %.7f %.7f %.7f %.5f %.5f %.5f %lld %lld %.7f %.7f %.7f %.7f %.5f %.5f %.5f %u %u %lld %lld %lld %.3f %d %d\n",
+                    static_cast<unsigned long long>(r.index), r.seg, r.scene, r.submit, r.render, r.focused, r.paced, r.ahead, r.drawn, r.fresh,
+                    static_cast<long long>(r.tWait), static_cast<long long>(r.displayTime), static_cast<long long>(r.period), static_cast<long long>(r.nowXr),
+                    static_cast<long long>(r.locatedFor), r.locQ[0], r.locQ[1], r.locQ[2], r.locQ[3], r.locP[0], r.locP[1], r.locP[2],
+                    static_cast<unsigned long long>(r.picked), r.shown.valid ? 1 : 0, static_cast<unsigned long long>(r.shown.gameFrame), r.shown.dt * 1e3,
+                    r.shown.gameTime, r.shown.cam[0], r.shown.cam[1], r.shown.cam[2], r.shown.cam[3], r.shown.cam[4], r.shown.cam[5], r.shown.q[0], r.shown.q[1],
+                    r.shown.q[2], r.shown.q[3], r.shown.p[0], r.shown.p[1], r.shown.p[2], static_cast<long long>(r.shown.locatedFor),
+                    static_cast<long long>(r.subDisplayTime), r.subQ[0], r.subQ[1], r.subQ[2], r.subQ[3], r.subP[0], r.subP[1], r.subP[2], r.image[0], r.image[1],
+                    static_cast<long long>(r.tRelease), static_cast<long long>(r.tEnd), static_cast<long long>(r.nowXrEnd), r.fenceMs, r.ready,
+                    r.shown.xrTime ? 1 : 0);
+                bytes += n > 0 ? static_cast<size_t>(n) : 0u;
+            }
+            void run()
+            {
+                for (;;)
+                {
+                    std::vector<RingRec> v;
+                    {
+                        std::unique_lock<std::mutex> lock(m);
+                        cv.wait(lock, [&] { return !q.empty(); });
+                        v = std::move(q.front());
+                        q.pop_front();
+                    }
+                    if (v.empty())
+                        break; // (the last batch)
+                    if (f)
+                    {
+                        for (const RingRec &r : v)
+                            line(r);
+                        std::fflush(f);
+                        if (bytes > (64u << 20))
+                        {
+                            std::fprintf(stderr, "[vr-ring] %s is 64 MB: the raw records stop, the summaries go on\n", path.c_str());
+                            std::fclose(f), f = nullptr;
+                        }
+                    }
+                    std::fprintf(stderr, "[vr-ring] %s\n", ringSummary(v).c_str());
+                    // the bench: a summary per finished segment
+                    for (const RingRec &r : v)
+                    {
+                        if (r.seg != segNow)
+                        {
+                            if (segNow >= 0 && seg.size() > 72)
+                            {
+                                static const char *names[kSegCount] = {"as shipped", "render-ahead off", "the newest views", "pace off", "early release"};
+                                std::fprintf(stderr, "[vr-bench] vibration segment %d (%s, %d blinks): %s\n", segNow, names[segNow], segNow + 1,
+                                             ringSummary(seg).c_str());
+                            }
+                            seg.clear();
+                            segNow = r.seg;
+                        }
+                        if (r.seg >= 0)
+                            seg.push_back(r);
+                    }
+                }
+                if (f)
+                    std::fclose(f), f = nullptr;
+            }
+            void push(std::vector<RingRec> &&v)
+            {
+                if (!started)
+                {
+                    started = true;
+                    const char *e = std::getenv("SOTC_VR_RING");
+                    if (e && *e)
+                        path = std::strcmp(e, "0") ? e : "";
+                    else
+                    {
+                        const char *data = std::getenv("XDG_DATA_HOME"), *home = std::getenv("HOME");
+                        path = data && *data ? std::string(data) + "/SotCFrameVR/vr-ring.txt" : home ? std::string(home) + "/.local/share/SotCFrameVR/vr-ring.txt" : "";
+                    }
+                    if (!path.empty() && (f = std::fopen(path.c_str(), "w")))
+                        std::fprintf(f, "#ring 1 index seg scene flags(submit render focused paced ahead drawn fresh) tWait displayTime period nowXr locatedFor locQ4 "
+                                        "locP3 picked shownValid shownFrame dtMs gameTime cam6 drawnQ4 drawnP3 drawnFor subDisplayTime subQ4 subP3 img0 img1 tRelease "
+                                        "tEnd nowXrEnd fenceMs ready drawnXr\n");
+                    std::fprintf(stderr, "[vr-ring] a record per display frame: summaries here every 10 s, the records %s%s\n", f ? "in " : "not kept",
+                                 f ? path.c_str() : "");
+                    th = std::thread([this] { run(); });
+                }
+                if (v.empty() && !th.joinable())
+                    return;
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    q.push_back(std::move(v));
+                }
+                cv.notify_one();
+            }
+            void finish()
+            {
+                if (!started || !th.joinable())
+                    return;
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    q.push_back(std::vector<RingRec>{});
+                }
+                cv.notify_one();
+                th.join();
+            }
+        } g_ringWriter;
+
+        // Hand the finished records to the writer: every one before `upTo` (a record is finished once the next frame's
+        // wait has said whether its GPU work was done).
+        void ringFlush(uint64_t upTo)
+        {
+            if (upTo <= g_ringFlushed)
+                return;
+            if (upTo - g_ringFlushed > kRing)
+                g_ringFlushed = upTo - kRing;
+            std::vector<RingRec> v;
+            v.reserve(static_cast<size_t>(upTo - g_ringFlushed));
+            for (uint64_t i = g_ringFlushed; i < upTo; ++i)
+            {
+                const RingRec &r = g_ring[i % kRing];
+                if (r.index == i && (r.submit || r.paced))
+                    v.push_back(r);
+            }
+            g_ringFlushed = upTo;
+            if (!v.empty())
+                g_ringWriter.push(std::move(v));
+        }
+
+        // ---- the vibration bench
+        int g_benchSeg = -1;
+        double g_benchT0 = -1;
+        float benchLen()
+        {
+            static const float len = std::max(0.0f, envF("SOTC_VR_VIB_BENCH", 0.0f));
+            return len;
+        }
+        void benchStep(double now)
+        {
+            const float len = benchLen();
+            if (len <= 0)
+                return;
+            if (g_benchT0 < 0)
+                g_benchT0 = now;
+            const int seg = static_cast<int>(static_cast<long>((now - g_benchT0) / len) % kSegCount);
+            if (seg != g_benchSeg)
+            {
+                std::fprintf(stderr, "[vr-bench] vibration segment %d from %.1f s (%d blinks)\n", seg, now - g_benchT0, seg + 1);
+                g_benchSeg = seg;
+            }
+        }
+    }
+    RingRec &ringNow() { return g_ring[(x.index + kRing - 1) % kRing]; } // (beginFrame has counted this turn's frame)
+    int benchSegment() { return g_benchSeg; }
+    float benchBlink(double now)
+    {
+        const float len = benchLen();
+        if (len <= 0 || g_benchSeg < 0)
+            return 1.0f;
+        const double into = std::fmod(now - g_benchT0, static_cast<double>(len));
+        // segment k opens with k + 1 blinks, 0.12 s of black every 0.4 s
+        const int k = static_cast<int>(into / 0.4);
+        return k <= g_benchSeg && into - k * 0.4 < 0.12 ? 0.0f : 1.0f;
+    }
     // SOTC_VR_AHEAD (default on): the GL backend draws the gameplay eyes one display frame ahead, so the views are
-    // located for the frame after this one's display time.
-    static bool aheadOn()
+    // located for the frame after this one's display time. The bench's segment 1 turns it off.
+    bool aheadNow()
     {
         static const bool on = !std::getenv("SOTC_VR_AHEAD") || std::atoi(std::getenv("SOTC_VR_AHEAD")) != 0;
-        return on;
+        return on && g_benchSeg != kSegAheadOff;
     }
+    bool earlyReleaseNow()
+    {
+        static const bool on = std::getenv("SOTC_VR_EARLY_RELEASE") && std::atoi(std::getenv("SOTC_VR_EARLY_RELEASE")) != 0;
+        return x.vulkan && aheadNow() && (on || g_benchSeg == kSegEarlyRelease);
+    }
+    bool newestViewsNow() { return g_benchSeg == kSegNewestViews; }
+
+    static bool aheadOn() { return aheadNow(); }
     bool beginFrame(Frame &f)
     {
         f = Frame{};
@@ -2115,6 +2450,13 @@ namespace native_vr
             return false;
         }
         perfLine(now);
+        benchStep(now);
+        if (x.index >= 2 && (x.index - g_ringFlushed) >= 720u)
+            ringFlush(x.index - 1); // (every 10 s at 72 Hz; the newest one waits for its GPU check below)
+        RingRec &rr = g_ring[x.index % kRing];
+        rr = RingRec{};
+        rr.index = x.index;
+        rr.seg = g_benchSeg;
         // A forced run in standby: own-clock frames for force_hz between the runtime's (about 10 a second there).
         if (s.forceRender && s.forceHz > 0 && now < x.pacedUntil)
         {
@@ -2131,6 +2473,7 @@ namespace native_vr
             f.focused = false;
             f.period = static_cast<int64_t>(period * 1e9);
             ++x.paced;
+            rr.paced = true;
         }
         else
         {
@@ -2161,10 +2504,21 @@ namespace native_vr
                 x.nextPaced = nowS() + 1.0 / s.forceHz;
             }
         }
+        rr.tWait = steadyNsNow();
+        rr.nowXr = xrNow();
+        rr.submit = f.submit, rr.render = f.render, rr.displayTime = f.displayTime, rr.period = f.period;
+        {
+            // the last frame's GPU work: done by this wait? (its picture was due at its display time, before now)
+            RingRec &prev = g_ring[(x.index + kRing - 1) % kRing];
+#if defined(PS2X_VK)
+            if (prev.index + 1 == x.index && prev.serial && x.vulkan)
+                prev.ready = vkgl::submissionDone(prev.serial);
+#endif
+        }
         // The game's pace (round 8): this display frame's guest VBlank, so the game starts its next frame now and it's
         // there for the next display frame's pick-up. The interval is the eye loop's own, smoothed (a forced run's
         // own clock can run under its rate).
-        if (g_vblankPost && paceOn())
+        if (g_vblankPost && paceOn() && g_benchSeg != kSegPaceOff)
         {
             const uint64_t t = steadyNs();
             const uint64_t last = g_lastDisplayVBlankNs.load(std::memory_order_relaxed);
@@ -2194,6 +2548,7 @@ namespace native_vr
             XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
             li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
             li.displayTime = f.displayTime + (aheadOn() ? f.period : 0); // (drawn one frame ahead: located for the frame it goes out in)
+            rr.locatedFor = li.displayTime;
             li.space = x.local;
             XrViewState vs{XR_TYPE_VIEW_STATE};
             uint32_t vn = 0;
@@ -2335,6 +2690,12 @@ namespace native_vr
             if (seg == 0)
                 f.fovea.level = 0;
         }
+        rr.focused = f.focused;
+        rr.ahead = aheadOn();
+        std::memcpy(rr.locQ, f.head.quat, sizeof(rr.locQ));
+        std::memcpy(rr.locP, f.head.pos, sizeof(rr.locP));
+        if (s.forceRender)
+            rr.locatedFor = static_cast<int64_t>((now + (aheadOn() ? f.period / 1e9 : 0.0)) * 1e9); // (forced: the steady clock's)
         f.index = x.index++;
         return true;
     }
@@ -2354,6 +2715,7 @@ namespace native_vr
         if (x.vulkan && c.index < c.images.size())
             vkgl::swapchainUse(c.images[c.index], true);
 #endif
+        g_ring[(x.index + kRing - 1) % kRing].image[eye & 1] = c.index;
         return c.index < c.images.size() ? c.images[c.index] : 0;
     }
 
@@ -2366,6 +2728,14 @@ namespace native_vr
         if (x.vulkan && c.index < c.images.size())
             vkgl::swapchainUse(c.images[c.index], false);
 #endif
+        {
+            RingRec &rr = g_ring[(x.index + kRing - 1) % kRing];
+            rr.tRelease = steadyNsNow();
+#if defined(PS2X_VK)
+            if (x.vulkan)
+                rr.serial = vkgl::lastSubmitted();
+#endif
+        }
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         a.xrReleaseSwapchainImage(c.chain, &ri);
         c.acquired = false;
@@ -2374,8 +2744,20 @@ namespace native_vr
     void endFrame(const Frame &f, bool drawn, uint32_t w, uint32_t h)
     {
         ++x.frames;
+        RingRec &rr = g_ring[f.index % kRing];
+        if (rr.index == f.index)
+        {
+            rr.drawn = drawn;
+            std::memcpy(rr.subQ, f.head.quat, sizeof(rr.subQ));
+            std::memcpy(rr.subP, f.head.pos, sizeof(rr.subP));
+            rr.subDisplayTime = f.submit ? f.displayTime : static_cast<int64_t>(f.now * 1e9); // (forced: this turn's own clock)
+        }
         if (!f.submit)
+        {
+            if (rr.index == f.index)
+                rr.tEnd = steadyNsNow();
             return;
+        }
         XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
         XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         const XrCompositionLayerBaseHeader *layers[1] = {reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer)};
@@ -2407,6 +2789,8 @@ namespace native_vr
             ++x.submitted;
         }
         ok(a.xrEndFrame(x.session, &ei), "xrEndFrame");
+        if (rr.index == f.index)
+            rr.tEnd = steadyNsNow(), rr.nowXrEnd = xrNow();
     }
 
     void notePerf(double cpuMs, double gpuMs, double waitMs, bool fresh, uint32_t, uint32_t, const char *scene, uint32_t worldDraws)
@@ -2453,6 +2837,8 @@ namespace native_vr
     {
         if (x.steady)
             std::fclose(x.steady), x.steady = nullptr;
+        ringFlush(x.index);
+        g_ringWriter.finish();
         if (x.session && x.running)
         {
             a.xrRequestExitSession(x.session);

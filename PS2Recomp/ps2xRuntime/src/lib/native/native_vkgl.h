@@ -147,6 +147,8 @@ namespace vkgl
     // A swapchain image as a GL texture name the renderer draws into (RGBA8 views of an sRGB image, rows top down).
     GLuint swapchainImage(uint64_t vkImage, uint32_t w, uint32_t h);
     void swapchainUse(GLuint name, bool acquired); // after xrWaitSwapchainImage (true), before xrReleaseSwapchainImage (false)
+    uint64_t lastSubmitted();            // the ring log (round 9): the newest submission's serial
+    int submissionDone(uint64_t serial); // 1 done on the GPU, 0 not yet, -1 unknown
 
     GLsync FenceSync(GLenum condition, GLbitfield flags);
     GLenum ClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout);

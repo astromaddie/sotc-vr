@@ -358,3 +358,19 @@ the launcher, 0 in diag.env for the old 60), so the game releases a frame per di
 a new game frame and the 95th percentile jump is 0.09 degrees. The ride still holds the ceiling at 1600. The final package is
 `~/build/sotc-frame/package-judder1-final`, celosia md5 257bc99c3e15d01fddecfa2ea1fe27c3, built clean from ad9e865.
 Numbers and checks: docs/VR_ARCHITECTURE.md (round 8).
+
+## VR round 9: the vibration that only shows worn (2026-11-30)
+
+The vibration was still there worn after the pace, so it isn't only the 60 on 72 beat, and forced runs can't see it.
+Every display frame now keeps a record (when the wait came back, the display time, what the views were located for,
+the game frame shown with its camera, the pose and time it was drawn for, what xrEndFrame got, the release, and the
+GPU check), summarised in the log as `[vr-ring]` every 10 s and kept in `~/.local/share/SotCFrameVR/vr-ring.txt`
+(`tools/steam_frame/vr_ring.py` reads it). Forced runs show no frame-to-frame alternation anywhere in it.
+
+Reading the loop against Trespasser's and God Hand's turned up three things worn timing could make alternate: the
+render-ahead submits the next frame's whole render before releasing this frame's images, so on Vulkan's one queue the
+compositor gets each frame a GPU frame late; the views are located two periods ahead; and the pace's VBlank follows
+xrWaitFrame's return. SteamVR also logs `Enable advanced image processing of scene textures` in both worn sessions and
+in no forced run. None of that proves the cause, so there's a worn bench (`SOTC_VR_VIB_BENCH=<seconds>` in diag.env,
+with `SOTC_VR_EYE_SIZE=1280`) that cycles as shipped, render-ahead off, the newest views, the pace off and an early
+release, each opened by 1 to 5 black blinks. Details: docs/VR_ARCHITECTURE.md (round 9).
