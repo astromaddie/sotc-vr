@@ -407,3 +407,17 @@ world jumped back and forth. Now each frame keeps the turn its draws were made w
 static draws hold to a few millimetres and the picture moves only by the forced fov's own alternation, the same as
 with head culling off. Head culling stays on by default and culls what it did. Details: docs/VR_ARCHITECTURE.md
 (round 11).
+
+## VR round 12: true scale and a calmer camera (cam1, 2026-11-30)
+
+Wander read small worn. I measured him from the drawn frames (`SOTC_VR_BODY`, `tools/steam_frame/vr_body.py`): the
+skinned meshes posed with the frame's own palettes come to 1.25 game units standing, so a unit isn't a metre. The
+launcher now sets `SOTC_VR_WORLD_SCALE=1.36`, which makes him 1.7 m. The user guessed about 3x; 3 would make him 3.7 m.
+The eye clip is divided by the scale so the renderer's fog, LOD and near cuts still read the game's own depth.
+
+The calmer camera (`SOTC_VR_CAMERA=calm`, `game` turns it off) keeps the game's camera but glides small jumps in over
+0.25 s, hides big ones under a quick fade, and runs the camera's own motion through a light low-pass (13 ms mean, 20 ms
+at the 95th). The head never goes through it. On the forced route the game camera has one real cut in gameplay; the
+rest of what the ring log counted as jumps is stalls, where the whole world skips. While reading the worn ring logs I
+found the levelling could flip the world 90 degrees when the game camera looked steeply up or down (it picked another
+world axis as up); the up axis is now locked once seen. Details: docs/VR_ARCHITECTURE.md (round 12).

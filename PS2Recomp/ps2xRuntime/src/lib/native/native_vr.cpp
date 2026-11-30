@@ -201,6 +201,16 @@ namespace native_vr
                 v.foveationEyes = std::strcmp(e, "left") == 0 ? 1 : std::strcmp(e, "right") == 0 ? 2 : 3;
             v.sameEyes = v.forceRender && envB("SOTC_VR_SAME_EYES", false);
             v.pace = envB("SOTC_VR_PACE", true);
+            if (const char *c = env("SOTC_VR_CAMERA"))
+                v.calmCamera = std::strcmp(c, "game") != 0 && std::strcmp(c, "0") != 0;
+            v.cutGlide = std::clamp(envF("SOTC_VR_CUT_GLIDE", 0.25f), 0.0f, 2.0f);
+            v.cutFade = std::clamp(envF("SOTC_VR_CUT_FADE", 0.25f), 0.0f, 2.0f);
+            v.camMinHz = std::clamp(envF("SOTC_VR_CAMERA_MIN_HZ", 4.0f), 0.1f, 1000.0f);
+            v.camBeta = std::clamp(envF("SOTC_VR_CAMERA_BETA", 3.0f), 0.0f, 1000.0f);
+            v.camBetaYaw = std::clamp(envF("SOTC_VR_CAMERA_BETA_YAW", 0.15f), 0.0f, 1000.0f);
+            v.bodyEvery = std::max(0, std::atoi(env("SOTC_VR_BODY") ? env("SOTC_VR_BODY") : "0"));
+            if (const char *c = env("SOTC_VR_CAMERA_OFFSET"))
+                std::sscanf(c, "%f,%f,%f,%f", &v.camOffset[0], &v.camOffset[1], &v.camOffset[2], &v.camOffset[3]);
             return v;
         }();
         return s;
@@ -360,6 +370,28 @@ namespace native_vr
     }
 
     // ---------------------------------------------------------------- the eye maths
+    namespace
+    {
+        // cam1: the world's vertical axis, -1 not yet locked; else axis * 2 + (1: it points down in the picture when level)
+        std::atomic<int> g_upAxis{-1};
+        // The world (game sense) from the canonical camera frame: w = V3^-1 (sign x c - t)
+        bool camToWorld(const FrameCamera &cam, const Intrinsics &in, const float c[3], bool point, float out[3])
+        {
+            float V3[9], Vi[9];
+            for (int r = 0; r < 3; ++r)
+                for (int k = 0; k < 3; ++k)
+                    V3[r * 3 + k] = cam.view[k * 4 + r];
+            if (!invert3(V3, Vi))
+                return false;
+            float q[3];
+            for (int r = 0; r < 3; ++r)
+                q[r] = in.sign[r] * c[r] - (point ? cam.view[12 + r] : 0.0f);
+            for (int r = 0; r < 3; ++r)
+                out[r] = Vi[r * 3] * q[0] + Vi[r * 3 + 1] * q[1] + Vi[r * 3 + 2] * q[2];
+            return true;
+        }
+        void shownShift(const FrameCamera &cam, Intrinsics &in);
+    }
     Intrinsics intrinsics(const FrameCamera &cam)
     {
         Intrinsics in;
@@ -389,20 +421,32 @@ namespace native_vr
         in.fy = LS[4];
         in.cy = -LS[5];
         // World up in camera space: the view matrix's column of the world axis that's most vertical in the picture.
+        // cam1: locked (axis and sign) once one is seen within 18 degrees of level; before, a camera looking steeply up
+        // or down could pick another axis and turn the world 90 degrees round the wearer.
         float best = -1.0f;
         float up[3] = {0, 1, 0};
+        const int locked = g_upAxis.load(std::memory_order_relaxed);
+        int bestAxis = -1;
+        float bestSign = 1.0f;
         for (int axis = 0; axis < 3; ++axis)
         {
             const float c[3] = {cam.view[axis * 4 + 0] * sx, cam.view[axis * 4 + 1] * sy, cam.view[axis * 4 + 2] * sz};
             const float n = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
             if (n < 1e-6f)
                 continue;
-            if (std::fabs(c[1] / n) > best)
+            if (locked >= 0 ? axis == locked / 2 : std::fabs(c[1] / n) > best)
             {
                 best = std::fabs(c[1] / n);
-                const float s = c[1] >= 0 ? 1.0f : -1.0f;
+                const float s = locked >= 0 ? ((locked & 1) ? -1.0f : 1.0f) : (c[1] >= 0 ? 1.0f : -1.0f);
+                bestAxis = axis, bestSign = s;
                 up[0] = s * c[0] / n, up[1] = s * c[1] / n, up[2] = s * c[2] / n;
             }
+        }
+        if (locked < 0 && bestAxis >= 0 && best > 0.95f)
+        {
+            int want = -1;
+            if (g_upAxis.compare_exchange_strong(want, bestAxis * 2 + (bestSign < 0 ? 1 : 0)))
+                std::fprintf(stderr, "[vr] the world's up: axis %d%s (locked)\n", bestAxis, bestSign < 0 ? " down" : "");
         }
         static int logged = 0;
         if (logged < 1 || (trans > 1e-3f * scale && logged < 3))
@@ -413,10 +457,11 @@ namespace native_vr
                          in.fx, in.fy, in.cx, in.cy, 2.0 * std::atan(1.0 / std::fabs(in.fx)) * 180.0 / kPi, 2.0 * std::atan(1.0 / std::fabs(in.fy)) * 180.0 / kPi,
                          LS[6], LS[7], LS[8], trans, scale, up[0], up[1], up[2]);
         }
-        // The levelled frame: up, and the forward (-z) laid flat.
-        float f[3] = {0, 0, -1};
-        const float fu = f[0] * up[0] + f[1] * up[1] + f[2] * up[2];
-        float fl[3] = {f[0] - fu * up[0], f[1] - fu * up[1], f[2] - fu * up[2]};
+        // The levelled frame: up, and the heading laid flat. cam1: h = (u . up) f - (f . up) u with f = (0, 0, -1) and
+        // u = (0, 1, 0) the camera's forward and up: the heading at any pitch (the forward laid flat alone has none
+        // looking straight up or down), the same as the forward laid flat when there's no roll.
+        const float fu = -up[2];
+        float fl[3] = {0.0f, up[2], -up[1]};
         float n = std::sqrt(fl[0] * fl[0] + fl[1] * fl[1] + fl[2] * fl[2]);
         if (n < 1e-3f || !settings().levelPitch)
         {
@@ -450,7 +495,282 @@ namespace native_vr
             std::memcpy(in.inv, iq, sizeof(iq));
         }
         in.ok = true;
+        if (cam.smoothed)
+            shownShift(cam, in); // cam1: the eyes stand at the calmer camera
         return in;
+    }
+
+
+    bool levelledPose(const FrameCamera &cam, CamPose &out)
+    {
+        FrameCamera c = cam;
+        c.smoothed = false;
+        const Intrinsics in = intrinsics(c);
+        if (!in.ok)
+            return false;
+        const float zero[3] = {0, 0, 0}, f[3] = {-in.level[6], -in.level[7], -in.level[8]}; // the levelled forward (-back) in camera space
+        if (!camToWorld(cam, in, zero, true, out.pos) || !camToWorld(cam, in, f, false, out.fwd))
+            return false;
+        const float n = std::sqrt(out.fwd[0] * out.fwd[0] + out.fwd[1] * out.fwd[1] + out.fwd[2] * out.fwd[2]);
+        if (n < 1e-6f)
+            return false;
+        for (float &v : out.fwd)
+            v /= n;
+        return true;
+    }
+
+    namespace
+    {
+    void shownShift(const FrameCamera &cam, Intrinsics &in)
+    {
+        // cam1: the eyes stand at the shown camera. Both levelled frames in the world (right, up, back as columns),
+        // then shown = Ls^T (Lg x levelled + pg - ps).
+        CamPose g;
+        float upW[3];
+        const float upC[3] = {in.level[3], in.level[4], in.level[5]};
+        if (!levelledPose(cam, g) || !camToWorld(cam, in, upC, false, upW))
+            return;
+        const float un = std::sqrt(upW[0] * upW[0] + upW[1] * upW[1] + upW[2] * upW[2]);
+        if (un < 1e-6f)
+            return;
+        for (float &v : upW)
+            v /= un;
+        // the world's handedness against the camera's (the game's sense may flip an axis): right = hand x (fwd x up)
+        float rg[3];
+        const float rc[3] = {in.level[0], in.level[1], in.level[2]};
+        if (!camToWorld(cam, in, rc, false, rg))
+            return;
+        const float cx[3] = {g.fwd[1] * upW[2] - g.fwd[2] * upW[1], g.fwd[2] * upW[0] - g.fwd[0] * upW[2], g.fwd[0] * upW[1] - g.fwd[1] * upW[0]};
+        const float hand = rg[0] * cx[0] + rg[1] * cx[1] + rg[2] * cx[2] >= 0.0f ? 1.0f : -1.0f;
+        auto frame = [&](const float fwd[3], float L[9]) // rows: right, up, back (world)
+        {
+            float f[3] = {fwd[0], fwd[1], fwd[2]};
+            const float d = f[0] * upW[0] + f[1] * upW[1] + f[2] * upW[2];
+            for (int k = 0; k < 3; ++k)
+                f[k] -= d * upW[k];
+            const float n = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+            if (n < 1e-6f)
+                return false;
+            for (float &v : f)
+                v /= n;
+            const float r[3] = {hand * (f[1] * upW[2] - f[2] * upW[1]), hand * (f[2] * upW[0] - f[0] * upW[2]), hand * (f[0] * upW[1] - f[1] * upW[0])};
+            const float l[9] = {r[0], r[1], r[2], upW[0], upW[1], upW[2], -f[0], -f[1], -f[2]};
+            std::memcpy(L, l, sizeof(l));
+            return true;
+        };
+        float Lg[9], Ls[9];
+        if (!frame(g.fwd, Lg) || !frame(cam.shownFwd, Ls))
+            return;
+        // shR = Ls Lg^T (rows of Ls, columns of Lg^T: the frames' rows are their axes in the world)
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                in.shR[r * 3 + c] = Ls[r * 3] * Lg[c * 3] + Ls[r * 3 + 1] * Lg[c * 3 + 1] + Ls[r * 3 + 2] * Lg[c * 3 + 2];
+        const float d[3] = {g.pos[0] - cam.shownPos[0], g.pos[1] - cam.shownPos[1], g.pos[2] - cam.shownPos[2]};
+        for (int r = 0; r < 3; ++r)
+            in.shT[r] = Ls[r * 3] * d[0] + Ls[r * 3 + 1] * d[1] + Ls[r * 3 + 2] * d[2];
+        return;
+    }
+    }
+
+    void noteShown(const Shown &shown, const CamPose &raw, const float *player)
+    {
+        std::lock_guard<std::mutex> lock(g_camMutex);
+        g_cam.smoothed = shown.on;
+        std::memcpy(g_cam.shownPos, shown.on ? shown.pose.pos : raw.pos, sizeof(g_cam.shownPos));
+        std::memcpy(g_cam.shownFwd, shown.on ? shown.pose.fwd : raw.fwd, sizeof(g_cam.shownFwd));
+        std::memcpy(g_cam.rawPos, raw.pos, sizeof(g_cam.rawPos));
+        std::memcpy(g_cam.rawFwd, raw.fwd, sizeof(g_cam.rawFwd));
+        g_cam.cut = shown.on ? shown.cut : kCutNone;
+        g_cam.hasPlayer = player != nullptr;
+        if (player)
+            std::memcpy(g_cam.player, player, sizeof(g_cam.player));
+    }
+
+    // ---------------------------------------------------------------- the calmer camera (cam1, game thread)
+    namespace
+    {
+        struct Smoother
+        {
+            bool valid = false;
+            uint64_t key = ~0ull;
+            Shown last;
+            float rawP[3] = {}, rawY = 0; // the game camera's last position and heading (radians)
+            float rawV[3] = {}, rawW = 0; // its velocity (units/s, rad/s) over the last step
+            float fP[3] = {}, fY = 0;     // the low-passed camera
+            float fV[3] = {}, fW = 0;     // the low-pass's speed estimate
+            float oP[3] = {}, oY = 0;     // a glide's offset (shown - low-passed) at its start
+            float glideT = -1.0f;         // into the glide (s), -1 none
+        };
+        Smoother g_sm;
+        uint64_t g_smGlides = 0, g_smFades = 0, g_smSteps = 0;
+        float wrapPi(float a)
+        {
+            while (a > static_cast<float>(kPi))
+                a -= static_cast<float>(2.0 * kPi);
+            while (a < -static_cast<float>(kPi))
+                a += static_cast<float>(2.0 * kPi);
+            return a;
+        }
+        // The heading about the world's up: the forward's two horizontal components.
+        void horizAxes(int &e1, int &e2)
+        {
+            const int locked = g_upAxis.load(std::memory_order_relaxed);
+            const int a = locked >= 0 ? locked / 2 : 1;
+            e1 = (a + 1) % 3, e2 = (a + 2) % 3;
+        }
+        float lowpassAlpha(float hz, float dt)
+        {
+            const float tau = 1.0f / (2.0f * static_cast<float>(kPi) * hz);
+            return 1.0f / (1.0f + tau / dt);
+        }
+        float glideLeft(const Smoother &m, float glide) // the glide's offset left: 1 at its start, 0 at its end (smoothstep)
+        {
+            if (m.glideT < 0.0f || glide <= 0.0f)
+                return 0.0f;
+            const float u = std::min(1.0f, m.glideT / glide);
+            return 1.0f - u * u * (3.0f - 2.0f * u);
+        }
+    }
+
+    Shown smoothCamera(uint64_t key, const CamPose &raw, float dt, bool gameplay)
+    {
+        Smoother &m = g_sm;
+        const Settings &s = settings();
+        if (!s.calmCamera || !gameplay)
+        {
+            m = Smoother{};
+            m.key = key;
+            return m.last;
+        }
+        if (m.valid && key == m.key)
+            return m.last;
+        m.key = key;
+        int e1, e2;
+        horizAxes(e1, e2);
+        const float y = std::atan2(raw.fwd[e1], raw.fwd[e2]);
+        if (!(dt > 0.001f && dt < 0.25f))
+            dt = 1.0f / 60.0f;
+        Shown out;
+        out.on = true;
+        if (!m.valid)
+        {
+            m.valid = true;
+            std::memcpy(m.rawP, raw.pos, sizeof(m.rawP));
+            std::memcpy(m.fP, raw.pos, sizeof(m.fP));
+            m.rawY = m.fY = y;
+            out.pose = raw;
+            m.last = out;
+            return out;
+        }
+        ++g_smSteps;
+        // A cut: the camera off its own motion (its last velocity carried over this step) by more than a frame's
+        // worth of anything the game's camera does by itself.
+        float ep = 0.0f;
+        for (int k = 0; k < 3; ++k)
+        {
+            const float d = raw.pos[k] - (m.rawP[k] + m.rawV[k] * dt);
+            ep += d * d;
+        }
+        ep = std::sqrt(ep);
+        const float ey = std::fabs(wrapPi(y - (m.rawY + m.rawW * dt))) * static_cast<float>(180.0 / kPi);
+        int cut = kCutNone;
+        if (ep > 0.2f || ey > 4.0f)
+            cut = (ep > 1.0f || ey > 20.0f || s.cutGlide <= 0.0f) ? kCutFade : kCutGlide; // (a glide's move isn't culled for: kept under 1 unit)
+        // what's on show now (the low-passed camera and any glide), before this step
+        const float k0 = glideLeft(m, s.cutGlide);
+        float shownP[3];
+        for (int j = 0; j < 3; ++j)
+            shownP[j] = m.fP[j] + m.oP[j] * k0;
+        const float shownY = m.fY + m.oY * k0;
+        if (cut != kCutNone)
+        {
+            // the low-pass starts again from the game's camera; a glide carries what was on show in as an offset
+            std::memcpy(m.fP, raw.pos, sizeof(m.fP));
+            m.fY = y;
+            std::memset(m.fV, 0, sizeof(m.fV));
+            m.fW = 0.0f;
+            std::memset(m.rawV, 0, sizeof(m.rawV));
+            m.rawW = 0.0f;
+            if (cut == kCutGlide)
+            {
+                for (int j = 0; j < 3; ++j)
+                    m.oP[j] = shownP[j] - raw.pos[j];
+                m.oY = wrapPi(shownY - y);
+                m.glideT = 0.0f;
+                ++g_smGlides;
+            }
+            else
+            {
+                std::memset(m.oP, 0, sizeof(m.oP));
+                m.oY = 0.0f;
+                m.glideT = -1.0f;
+                ++g_smFades;
+            }
+            static int logged = 0;
+            if (logged < 60)
+                ++logged, std::fprintf(stderr, "[vr-cam] cut (%s): %.2f units and %.1f deg off the camera's own motion, frame key %llu\n",
+                                       cut == kCutGlide ? "glide" : "fade", ep, ey, static_cast<unsigned long long>(key));
+        }
+        else
+        {
+            for (int k = 0; k < 3; ++k)
+                m.rawV[k] = (raw.pos[k] - m.rawP[k]) / dt;
+            m.rawW = wrapPi(y - m.rawY) / dt;
+            // the speed-adaptive low-pass (a "one euro" filter): its cutoff rises with the camera's speed, so slow
+            // swings are damped and travel isn't held back
+            const float ad = lowpassAlpha(1.0f, dt);
+            float sp = 0.0f;
+            for (int k = 0; k < 3; ++k)
+            {
+                m.fV[k] += ad * ((raw.pos[k] - m.fP[k]) / dt - m.fV[k]);
+                sp += m.fV[k] * m.fV[k];
+            }
+            sp = std::sqrt(sp);
+            const float a = lowpassAlpha(s.camMinHz + s.camBeta * sp, dt);
+            for (int k = 0; k < 3; ++k)
+                m.fP[k] += a * (raw.pos[k] - m.fP[k]);
+            m.fW += ad * (wrapPi(y - m.fY) / dt - m.fW);
+            const float ay = lowpassAlpha(s.camMinHz + s.camBetaYaw * std::fabs(m.fW) * static_cast<float>(180.0 / kPi), dt);
+            m.fY = wrapPi(m.fY + ay * wrapPi(y - m.fY));
+            if (m.glideT >= 0.0f)
+            {
+                m.glideT += dt;
+                if (m.glideT >= s.cutGlide)
+                    m.glideT = -1.0f;
+            }
+        }
+        std::memcpy(m.rawP, raw.pos, sizeof(m.rawP));
+        m.rawY = y;
+        const float k1 = glideLeft(m, s.cutGlide);
+        const float sy = m.fY + m.oY * k1;
+        for (int j = 0; j < 3; ++j)
+            out.pose.pos[j] = m.fP[j] + m.oP[j] * k1;
+        // the forward from the heading (levelled: nothing along up)
+        out.pose.fwd[e1] = std::sin(sy), out.pose.fwd[e2] = std::cos(sy);
+        out.pose.fwd[3 - e1 - e2] = 0.0f;
+        out.cut = cut;
+        m.last = out;
+        if (s.camOffset[0] != 0.0f || s.camOffset[1] != 0.0f || s.camOffset[2] != 0.0f || s.camOffset[3] != 0.0f)
+        {
+            // the culling check (a test): the shown camera held off the game's, in its levelled frame
+            const int a = 3 - e1 - e2;
+            const float up = (g_upAxis.load(std::memory_order_relaxed) & 1) ? -1.0f : 1.0f;
+            float f[3] = {}, rt[3] = {};
+            f[e1] = std::sin(sy), f[e2] = std::cos(sy);
+            // right = forward x up, with up = up x e_a
+            float u[3] = {};
+            u[a] = up;
+            rt[0] = f[1] * u[2] - f[2] * u[1], rt[1] = f[2] * u[0] - f[0] * u[2], rt[2] = f[0] * u[1] - f[1] * u[0];
+            for (int j = 0; j < 3; ++j)
+                out.pose.pos[j] += rt[j] * s.camOffset[0] + u[j] * s.camOffset[1] - f[j] * s.camOffset[2];
+            const float y2 = sy + s.camOffset[3] * static_cast<float>(kPi / 180.0);
+            out.pose.fwd[e1] = std::sin(y2), out.pose.fwd[e2] = std::cos(y2);
+            m.last = out;
+        }
+        if (g_smSteps % 3600u == 0u)
+            std::fprintf(stderr, "[vr-cam] %llu steps: cuts glided %llu, faded %llu\n", static_cast<unsigned long long>(g_smSteps),
+                         static_cast<unsigned long long>(g_smGlides), static_cast<unsigned long long>(g_smFades));
+        return out;
     }
 
     void eyeMatrix(const Intrinsics &in, const View &eye, int side, EyeMode mode, float G[16])
@@ -486,18 +806,24 @@ namespace native_vr
             const float r[9] = {ax[0], ax[1], ax[2], ay[0], ay[1], ay[2], az[0], az[1], az[2]};
             std::memcpy(R, r, sizeof(r));
         }
-        float M[9]; // R x level x scale
+        // cam1: the levelled game camera frame to the shown camera's first (shR, shT; identity without smoothing)
+        float SL[9];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                SL[i * 3 + j] = in.shR[i * 3] * in.level[j] + in.shR[i * 3 + 1] * in.level[3 + j] + in.shR[i * 3 + 2] * in.level[6 + j];
+        float M[9]; // R x shR x level x scale
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 3; ++j)
             {
                 float sum = 0.0f;
                 for (int k = 0; k < 3; ++k)
-                    sum += R[i * 3 + k] * in.level[k * 3 + j];
+                    sum += R[i * 3 + k] * SL[k * 3 + j];
                 M[i * 3 + j] = sum * s.worldScale;
             }
         float t[3];
         for (int i = 0; i < 3; ++i)
-            t[i] = -(R[i * 3 + 0] * eye.pos[0] + R[i * 3 + 1] * eye.pos[1] + R[i * 3 + 2] * eye.pos[2]);
+            t[i] = -(R[i * 3 + 0] * eye.pos[0] + R[i * 3 + 1] * eye.pos[1] + R[i * 3 + 2] * eye.pos[2]) +
+                   s.worldScale * (R[i * 3 + 0] * in.shT[0] + R[i * 3 + 1] * in.shT[1] + R[i * 3 + 2] * in.shT[2]);
         for (int c = 0; c < 3; ++c)
             for (int r = 0; r < 3; ++r)
                 T[c * 4 + r] = M[r * 3 + c];
@@ -505,6 +831,12 @@ namespace native_vr
         float P[16];
         fovProjection(eye.fov, P);
         mul4(P, T, G);
+        // cam1: the clip over world_scale, the same picture (x / w, y / w) with w the depth in game units, as at scale 1:
+        // the backend's fog, texture LOD, layer 1's near cut (170) and the near plane (0.1) all read w as the game's
+        // own depth. (The near plane is then 0.1 game units, 0.1 x world_scale m in the play space.)
+        if (s.worldScale != 1.0f)
+            for (int i = 0; i < 16; ++i)
+                G[i] /= s.worldScale;
     }
 
     void eyeClip(const float G[16], const Intrinsics &in, const float clip[16], float out[16])
@@ -578,9 +910,11 @@ namespace native_vr
             float pc[3];
             for (int r = 0; r < 3; ++r)
                 pc[r] = (cam.view[r] * wp[0] + cam.view[4 + r] * wp[1] + cam.view[8 + r] * wp[2] + cam.view[12 + r]) * in.sign[r];
-            float pp[3];
+            float pl[3], pp[3];
             for (int r = 0; r < 3; ++r)
-                pp[r] = s.worldScale * (in.level[r * 3] * pc[0] + in.level[r * 3 + 1] * pc[1] + in.level[r * 3 + 2] * pc[2]);
+                pl[r] = in.level[r * 3] * pc[0] + in.level[r * 3 + 1] * pc[1] + in.level[r * 3 + 2] * pc[2];
+            for (int r = 0; r < 3; ++r) // (cam1: into the shown camera's frame, on its own path: the frame's camera fields)
+                pp[r] = s.worldScale * (in.shR[r * 3] * pl[0] + in.shR[r * 3 + 1] * pl[1] + in.shR[r * 3 + 2] * pl[2] + in.shT[r]);
             const float d[3] = {pp[0] - eye.pos[0], pp[1] - eye.pos[1], pp[2] - eye.pos[2]};
             float want[3];
             quatRotate(qi, d, want);
@@ -631,16 +965,29 @@ namespace native_vr
         if (!invert3(V3, Vi))
             return false;
         const float s = settings().worldScale;
-        auto dirToWorld = [&](const float p[3], float out[3])
+        // (cam1: out of the shown camera's frame first: levelled = shR^T (play / s - shT))
+        auto unshift = [&](const float p[3], bool point, float o[3])
         {
+            float q[3];
+            for (int r = 0; r < 3; ++r)
+                q[r] = p[r] / s - (point ? in.shT[r] : 0.0f);
+            for (int r = 0; r < 3; ++r)
+                o[r] = (in.shR[r] * q[0] + in.shR[3 + r] * q[1] + in.shR[6 + r] * q[2]) * s;
+        };
+        auto dirToWorld = [&](const float p0[3], float out[3])
+        {
+            float p[3];
+            unshift(p0, false, p);
             float q[3];
             for (int r = 0; r < 3; ++r)
                 q[r] = in.sign[r] * (in.level[0 * 3 + r] * p[0] + in.level[1 * 3 + r] * p[1] + in.level[2 * 3 + r] * p[2]) / s;
             for (int r = 0; r < 3; ++r)
                 out[r] = Vi[r * 3] * q[0] + Vi[r * 3 + 1] * q[1] + Vi[r * 3 + 2] * q[2];
         };
-        auto pointToWorld = [&](const float p[3], float out[3])
+        auto pointToWorld = [&](const float p0[3], float out[3])
         {
+            float p[3];
+            unshift(p0, true, p);
             float q[3];
             for (int r = 0; r < 3; ++r)
                 q[r] = in.sign[r] * (in.level[0 * 3 + r] * p[0] + in.level[1 * 3 + r] * p[1] + in.level[2 * 3 + r] * p[2]) / s - cam.view[12 + r];
@@ -2271,7 +2618,7 @@ namespace native_vr
                 const int n = std::fprintf(
                     f,
                     "R %llu %d %d %d%d%d%d%d%d%d %lld %lld %lld %lld %lld %.5f %.5f %.5f %.5f %.4f %.4f %.4f %llu %d %llu %.3f %.6f %.4f %.4f %.4f %.5f %.5f %.5f "
-                    "%.7f %.7f %.7f %.7f %.5f %.5f %.5f %lld %lld %.7f %.7f %.7f %.7f %.5f %.5f %.5f %u %u %lld %lld %lld %.3f %d %d\n",
+                    "%.7f %.7f %.7f %.7f %.5f %.5f %.5f %lld %lld %.7f %.7f %.7f %.7f %.5f %.5f %.5f %u %u %lld %lld %lld %.3f %d %d %.4f %.4f %.4f %.5f %.5f %.5f %d\n",
                     static_cast<unsigned long long>(r.index), r.seg, r.scene, r.submit, r.render, r.focused, r.paced, r.ahead, r.drawn, r.fresh,
                     static_cast<long long>(r.tWait), static_cast<long long>(r.displayTime), static_cast<long long>(r.period), static_cast<long long>(r.nowXr),
                     static_cast<long long>(r.locatedFor), r.locQ[0], r.locQ[1], r.locQ[2], r.locQ[3], r.locP[0], r.locP[1], r.locP[2],
@@ -2280,7 +2627,7 @@ namespace native_vr
                     r.shown.q[2], r.shown.q[3], r.shown.p[0], r.shown.p[1], r.shown.p[2], static_cast<long long>(r.shown.locatedFor),
                     static_cast<long long>(r.subDisplayTime), r.subQ[0], r.subQ[1], r.subQ[2], r.subQ[3], r.subP[0], r.subP[1], r.subP[2], r.image[0], r.image[1],
                     static_cast<long long>(r.tRelease), static_cast<long long>(r.tEnd), static_cast<long long>(r.nowXrEnd), r.fenceMs, r.ready,
-                    r.shown.xrTime ? 1 : 0);
+                    r.shown.xrTime ? 1 : 0, r.shown.raw[0], r.shown.raw[1], r.shown.raw[2], r.shown.raw[3], r.shown.raw[4], r.shown.raw[5], r.shown.cut);
                 bytes += n > 0 ? static_cast<size_t>(n) : 0u;
             }
             void run()
@@ -2345,7 +2692,7 @@ namespace native_vr
                     if (!path.empty() && (f = std::fopen(path.c_str(), "w")))
                         std::fprintf(f, "#ring 1 index seg scene flags(submit render focused paced ahead drawn fresh) tWait displayTime period nowXr locatedFor locQ4 "
                                         "locP3 picked shownValid shownFrame dtMs gameTime cam6 drawnQ4 drawnP3 drawnFor subDisplayTime subQ4 subP3 img0 img1 tRelease "
-                                        "tEnd nowXrEnd fenceMs ready drawnXr\n");
+                                        "tEnd nowXrEnd fenceMs ready drawnXr raw6 cut\n");
                     std::fprintf(stderr, "[vr-ring] a record per display frame: summaries here every 10 s, the records %s%s\n", f ? "in " : "not kept",
                                  f ? path.c_str() : "");
                     th = std::thread([this] { run(); });

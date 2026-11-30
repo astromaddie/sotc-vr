@@ -34,7 +34,13 @@ case "$(basename "$here")" in
     # a game frame for every display frame (the game's VBlank from the eye loop), so the game camera's motion isn't
     # shown 5 frames in 6 at 72 Hz (docs/VR_ARCHITECTURE.md, round 8). SOTC_VR_PACE=0: the game's own 60 Hz.
     : "${SOTC_VR_PACE:=1}"
-    export SOTC_VR SOTC_VR_EYE_SIZE SOTC_VR_SKY SOTC_VR_PACE
+    # True scale: Wander stands 1.25 game units tall (measured, docs/VR_ARCHITECTURE.md, cam1), so 1.36 makes him 1.7 m
+    # and everything else as big against him. SOTC_VR_WORLD_SCALE=1: a game unit a metre, as before.
+    : "${SOTC_VR_WORLD_SCALE:=1.36}"
+    # The calmer camera: the game's camera with its jumps glided or faded and a light low-pass on its own motion (never
+    # the head's). SOTC_VR_CAMERA=game: the eyes at the game's camera exactly, as before.
+    : "${SOTC_VR_CAMERA:=calm}"
+    export SOTC_VR SOTC_VR_EYE_SIZE SOTC_VR_SKY SOTC_VR_PACE SOTC_VR_WORLD_SCALE SOTC_VR_CAMERA
     [ -n "${SOTC_VK:-}" ] && export SOTC_VK
     # Turnip draws every pass straight into memory (sysmem), never binned: its autotune bins the draw-heavy two-layer
     # world passes, which costs them 1.6 to 2 times as much (docs/VR_ARCHITECTURE.md, round 6). SOTC_VK_SYSMEM=0: its choice.

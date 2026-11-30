@@ -4572,6 +4572,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         int vrMvState = 0;                  // 0 not built, 1 built, -1 failed
         uint64_t vrArenaUploaded = ~0ull; // the frame whose arena is in the GPU's buffer (the replays don't send it again)
         native_vr::FrameCamera vrCam;     // the frame's camera (handed over with its draws)
+        std::unordered_map<uint64_t, std::vector<native_renderer::SkinVertex>> vrBodySkin; // SOTC_VR_BODY: skinned meshes' bind poses
         // The draw's matrix for this pass.
         const float *vrClip(const Draw &d)
         {
@@ -6606,6 +6607,11 @@ void main()
                 uploadMesh(u.id, reinterpret_cast<const native_renderer::Vertex *>(u.bytes.data()), u.count);
                 break;
             case Upload::SkinnedKind:
+#if defined(PS2X_VR)
+                if (native_vr::enabled() && native_vr::settings().bodyEvery > 0)
+                    vrBodySkin[u.id].assign(reinterpret_cast<const native_renderer::SkinVertex *>(u.bytes.data()),
+                                            reinterpret_cast<const native_renderer::SkinVertex *>(u.bytes.data()) + u.count);
+#endif
                 uploadSkinned(u.id, reinterpret_cast<const native_renderer::SkinVertex *>(u.bytes.data()), u.count, u.indices.data(),
                               static_cast<uint32_t>(u.indices.size()));
                 break;
@@ -12244,6 +12250,114 @@ void main()
             }
             return fresh;
         }
+        // SOTC_VR_BODY=<n> (cam1): every n-th game frame, the vertical extent of what's drawn near the player, in the
+        // levelled game camera's frame (game units, y up): skinned meshes posed with the frame's palettes, the frame's
+        // own meshes, kept meshes by their boxes. [vr-body] lines; tools/steam_frame/vr_body.py reads them.
+        void vrBodyMeasure(const native_vr::Intrinsics &in)
+        {
+            const native_vr::FrameCamera &cam = r->vrCam;
+            if (!in.ok)
+                return;
+            auto toLevel = [&](const float clip[16], const float v[3], float o[3])
+            {
+                float q[4];
+                for (int k = 0; k < 4; ++k)
+                    q[k] = clip[k] * v[0] + clip[4 + k] * v[1] + clip[8 + k] * v[2] + clip[12 + k];
+                float c[3];
+                for (int k = 0; k < 3; ++k) // (the eye path's: inv x the clip's x, y, w)
+                    c[k] = in.inv[k * 3] * q[0] + in.inv[k * 3 + 1] * q[1] + in.inv[k * 3 + 2] * q[3];
+                for (int k = 0; k < 3; ++k)
+                    o[k] = in.level[k * 3] * c[0] + in.level[k * 3 + 1] * c[1] + in.level[k * 3 + 2] * c[2];
+            };
+            // the player, world -> the game camera (its view) -> canonical -> levelled
+            float pl[3];
+            {
+                float c[3];
+                for (int k = 0; k < 3; ++k)
+                    c[k] = (cam.view[k] * cam.player[0] + cam.view[4 + k] * cam.player[1] + cam.view[8 + k] * cam.player[2] + cam.view[12 + k]) * in.sign[k];
+                for (int k = 0; k < 3; ++k)
+                    pl[k] = in.level[k * 3] * c[0] + in.level[k * 3 + 1] * c[1] + in.level[k * 3 + 2] * c[2];
+            }
+            std::fprintf(stderr, "[vr-body] frame %llu player %.3f %.3f %.3f\n", static_cast<unsigned long long>(cam.gameFrame), pl[0], pl[1], pl[2]);
+            int k = 0;
+            for (const Draw &d : r->draws)
+            {
+                ++k;
+                if (d.state.screen || d.state.background || d.state.shadowVolume || d.state.reflectionSource)
+                    continue;
+                const Mesh *m = r->meshes.find(d.mesh);
+                if (!m || !m->count)
+                    continue;
+                float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+                uint32_t n = 0;
+                auto add = [&](const float v[3])
+                {
+                    float o[3];
+                    toLevel(d.clip, v, o);
+                    for (int j = 0; j < 3; ++j)
+                        lo[j] = std::min(lo[j], o[j]), hi[j] = std::max(hi[j], o[j]);
+                    ++n;
+                };
+                char kind = '?';
+                if (m->skinned)
+                {
+                    kind = 's';
+                    const auto it = r->vrBodySkin.find(d.mesh);
+                    if (it == r->vrBodySkin.end() || !d.state.skinPalette)
+                        continue;
+                    const size_t base = static_cast<size_t>(d.state.skinPalette - 1u) * 4u;
+                    for (const native_renderer::SkinVertex &sv : it->second)
+                    {
+                        float p[3] = {0, 0, 0};
+                        bool ok = true;
+                        for (int b = 0; b < 3 && ok; ++b)
+                        {
+                            if (sv.weight[b] == 0.0f)
+                                continue;
+                            const size_t at = base + static_cast<size_t>(sv.bone[b] + 0.5f) * 4u;
+                            if (at + 16u > r->palettes.size())
+                            {
+                                ok = false;
+                                break;
+                            }
+                            const float *P = r->palettes.data() + at;
+                            for (int j = 0; j < 3; ++j)
+                                p[j] += sv.weight[b] * (P[j] * sv.x + P[4 + j] * sv.y + P[8 + j] * sv.z + P[12 + j]);
+                        }
+                        if (ok)
+                            add(p);
+                    }
+                }
+                else if (m->dynamic)
+                {
+                    kind = 'd';
+                    if (m->first + m->count > r->arena.size())
+                        continue;
+                    for (uint32_t i = 0; i < m->count; ++i)
+                    {
+                        const native_renderer::Vertex &v = r->arena.data()[m->first + i];
+                        const float p[3] = {v.x, v.y, v.z};
+                        add(p);
+                    }
+                }
+                else if (m->box)
+                {
+                    kind = 'k';
+                    for (int c = 0; c < 8; ++c)
+                    {
+                        const float p[3] = {(c & 1) ? m->hi[0] : m->lo[0], (c & 2) ? m->hi[1] : m->lo[1], (c & 4) ? m->hi[2] : m->lo[2]};
+                        add(p);
+                    }
+                }
+                if (!n)
+                    continue;
+                const float cx = 0.5f * (lo[0] + hi[0]) - pl[0], cz = 0.5f * (lo[2] + hi[2]) - pl[2];
+                if (cx * cx + cz * cz > 9.0f || hi[1] - lo[1] > 20.0f) // within 3 units of the player, no landscape
+                    continue;
+                std::fprintf(stderr, "[vr-body] frame %llu draw %d %c n %u mesh %llx lo %.3f %.3f %.3f hi %.3f %.3f %.3f\n", static_cast<unsigned long long>(cam.gameFrame), k,
+                             kind, n, static_cast<unsigned long long>(d.mesh), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+            }
+        }
         void vrIdle()
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -12669,6 +12783,7 @@ void main()
             int scene = -1;          // shown: 0 gameplay, 1 cinema (cutscenes, menus without the world)
             int wantCinema = 0;      // fresh frames in a row that want the other scene
             double switchAt = -1;    // the fade's start
+            double cutAt = -1;       // cam1: a big camera cut's fade (black at once, up over SOTC_VR_CUT_FADE)
             float cinemaYaw = 0, cinemaHeight = 0;
             bool haveFrame = false, hudValid = false, hudEmpty = false;
             uint64_t hudSkipped = 0, hudDrawn = 0; // the game frames whose HUD was empty (not drawn) and drawn
@@ -12695,6 +12810,10 @@ void main()
                     haveFrame = true;
                     hudValid = false;
                     in = native_vr::intrinsics(r->vrCam);
+                    if (r->vrCam.cut == native_vr::kCutFade && s.cutFade > 0.0f)
+                        cutAt = f.now;
+                    if (s.bodyEvery > 0 && r->vrCam.hasPlayer && r->vrCam.gameFrame % static_cast<uint64_t>(s.bodyEvery) == 0u)
+                        vrBodyMeasure(in);
                     // The scene: the cinema while the cinema bars are up or the frame has no world (menus, logos).
                     uint32_t world = 0;
                     for (const Draw &d : r->draws)
@@ -12880,6 +12999,9 @@ void main()
                             drawnShown.dt = r->vrCam.dt;
                             drawnShown.gameTime = r->vrCam.gameTime;
                             std::memcpy(drawnShown.cam, cp, sizeof(drawnShown.cam));
+                            std::memcpy(drawnShown.raw, r->vrCam.rawPos, sizeof(float) * 3);
+                            std::memcpy(drawnShown.raw + 3, r->vrCam.rawFwd, sizeof(float) * 3);
+                            drawnShown.cut = fresh ? r->vrCam.cut : 0;
                             std::memcpy(drawnShown.q, f.head.quat, sizeof(drawnShown.q));
                             std::memcpy(drawnShown.p, f.head.pos, sizeof(drawnShown.p));
                             drawnShown.locatedFor = native_vr::ringNow().locatedFor;
@@ -12997,7 +13119,11 @@ void main()
                         {
                             vrBindImage(image[e], ew, eh);
                             if (haveOut)
-                                vrFullQuad(0, fade, outPics[e]);
+                            {
+                                // (a big camera cut: the world black at once and up over cut_fade, smoothstep)
+                                const float u = cutAt < 0 ? 1.0f : static_cast<float>(std::clamp((f.now - cutAt) / s.cutFade, 0.0, 1.0));
+                                vrFullQuad(0, fade * u * u * (3.0f - 2.0f * u), outPics[e]);
+                            }
                             else
                             {
                                 glClearColor(0, 0, 0, 1);
