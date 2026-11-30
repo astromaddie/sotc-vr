@@ -4575,6 +4575,9 @@ namespace sotc_native
             float q[4], t[4]; // tangents left, right, up, down
             if (bars > 0.0f || !native_vr::cullView(q, t))
                 return;
+            if (native_vr::vibCapturing())
+                std::fprintf(stderr, "[vr-vib-apply] frame %llu apply %llu q %.6f %.6f %.6f %.6f draws %u\n", (unsigned long long)g_frame, (unsigned long long)g.applies, q[0], q[1], q[2], q[3],
+                             g_frameDraws);
             native_vr::FrameCamera fc;
             std::memcpy(fc.clip, g.saved[kF5A0], 64);
             load(cam + 0x1A0u, fc.view);
@@ -5539,8 +5542,8 @@ namespace sotc_native
             // drawn through the head's wide camera: the game's own clip, and the way back (vrwide)
             const bool wide = vrwide::frameEnd(g_cameraContext, clipM, wideInv);
             if (native_vr::vibCapturing()) // the picture measure (round 10): the context each frame ended with
-                std::fprintf(stderr, "[vr-vib-cam] frame %llu ctx %08x index %u wide %d turned %08x\n", (unsigned long long)g_frame, g_cameraContext,
-                             word(0x0118FE4Cu), wide ? 1 : 0, vrwide::g.ctx);
+                std::fprintf(stderr, "[vr-vib-cam] frame %llu ctx %08x index %u wide %d turned %08x applies %llu draws %u\n", (unsigned long long)g_frame,
+                             g_cameraContext, word(0x0118FE4Cu), wide ? 1 : 0, vrwide::g.ctx, (unsigned long long)vrwide::g.applies, g_frameDraws);
             {
                 timespec ts{};
                 clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -14553,6 +14556,21 @@ namespace sotc_native
         SOTC_PROF_SCOPE(kHookModelDisp);
         if (!g_cameraContext)
             return;
+#if defined(PS2X_VR)
+        if (native_vr::vibCapturing())
+        {
+            // the picture measure (vib3): which turn of the wide camera the frame's first model is drawn with
+            static uint64_t told = ~0ull;
+            if (told != g_frame)
+            {
+                told = g_frame;
+                float cur;
+                std::memcpy(&cur, g_ram + ((g_cameraContext + 0x1E0u) & 0x1FFFFFCu), 4);
+                std::fprintf(stderr, "[vr-vib-draw] frame %llu applies %llu ours %d\n", (unsigned long long)g_frame, (unsigned long long)vrwide::g.applies,
+                             vrwide::g.wide && std::memcmp(&cur, vrwide::g.written, 4) == 0 ? 1 : 0);
+            }
+        }
+#endif
         // SOTC_HIDE_HEADER=<hex> (debugging, round 12): that model left out.
         const uint32_t hideHeader = A9S_VAL(a9s, g_a9sMdh.hideHeader, uint32_t, ps2_diag::env("SOTC_HIDE_HEADER") ? static_cast<uint32_t>(std::strtoul(ps2_diag::env("SOTC_HIDE_HEADER"), nullptr, 16)) : 0u);
         if (hideHeader && word(word(instance) + 0x20u) == hideHeader)
