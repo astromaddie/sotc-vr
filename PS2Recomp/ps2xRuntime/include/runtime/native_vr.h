@@ -174,6 +174,10 @@ namespace native_vr
     bool aheadNow();              // render-ahead for this display frame (SOTC_VR_AHEAD, the bench)
     bool earlyReleaseNow();       // the images released and the frame ended before the next pictures (SOTC_VR_EARLY_RELEASE, segment 4)
     bool newestViewsNow();        // the layer with this turn's views instead of the drawn ones (segment 2)
+    // The picture measure (SOTC_VR_VIB_MEASURE, round 10): while the eye loop captures, the game thread logs the
+    // camera context it ended each frame with ([vr-vib-cam]).
+    bool vibCapturing();
+    void setVibCapturing(bool on);
 
     // ---- the eye maths ----
     // From a frame's camera: the game's intrinsics (clip x, y, w rows over camera space) inverted, with the camera

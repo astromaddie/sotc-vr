@@ -2431,6 +2431,12 @@ namespace native_vr
         return x.vulkan && aheadNow() && (on || g_benchSeg == kSegEarlyRelease);
     }
     bool newestViewsNow() { return g_benchSeg == kSegNewestViews; }
+    namespace
+    {
+        std::atomic<bool> g_vibCapturing{false};
+    }
+    bool vibCapturing() { return g_vibCapturing.load(std::memory_order_relaxed); }
+    void setVibCapturing(bool on) { g_vibCapturing.store(on, std::memory_order_relaxed); }
 
     static bool aheadOn() { return aheadNow(); }
     bool beginFrame(Frame &f)
