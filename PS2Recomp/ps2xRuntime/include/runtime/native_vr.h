@@ -227,10 +227,7 @@ namespace native_vr
     // space turned into the play space's sense (x right, y up, z back); false when the camera can't be read.
     struct Intrinsics
     {
-        float inv[9] = {}; // rows: canonical camera space = inv x (clip x, clip y, clip w) of the game camera's own clip
-        // rows: canonical camera space = A x (clip x, y, z, w) of the frame's draws (through wideInv when the frame is
-        // wide, which may carry a translation now: cam1's culling is for the shown camera)
-        float A[12] = {};
+        float inv[9] = {}; // rows: canonical camera space = inv x (clip x, clip y, clip w)
         // cam1: the levelled game camera frame to the shown (smoothed) camera's: shown = shR x levelled + shT (game
         // units). Identity and 0 without the calmer camera.
         float shR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};

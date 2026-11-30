@@ -4606,8 +4606,9 @@ namespace sotc_native
                 return;
             // The head's turn (play space, x right, y up, z back) from the levelled game camera: B maps a game camera
             // space point to where the same direction from the head lies in front of the game camera. cam1: the play
-            // space is the shown camera's (shR, shT from the levelled game camera), so B also carries its turn and
-            // move, and the culling camera stands where the eyes do.
+            // space is the shown camera's (shR, shT from the levelled game camera), so B also carries its turn. Its
+            // move (shT) isn't culled for: a translation in Wm would give wideInv a z column the eye path's x, y, w
+            // fold can't take; the calmer camera keeps it small (a big jump fades), inside the cull margin.
             const double x = q[0], y = q[1], z = q[2], w = q[3];
             const double R[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
                                  2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
@@ -4624,8 +4625,6 @@ namespace sotc_native
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c)
                     B[c * 4 + r] = in.sign[r] * Bc[r * 3 + c] * in.sign[c];
-            for (int r = 0; r < 3; ++r) // the shown camera's move, into the head's frame (game units, the game's sense)
-                B[12 + r] = in.sign[r] * (R[0 * 3 + r] * in.shT[0] + R[1 * 3 + r] * in.shT[1] + R[2 * 3 + r] * in.shT[2]);
             B[15] = 1.0;
             double D[16] = {};
             // The eyes' own asymmetric reach: clip x' = (2 x / d - (tR - tL)) / (tL + tR) in the head's frame, the

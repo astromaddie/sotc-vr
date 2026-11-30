@@ -12264,8 +12264,8 @@ void main()
                 for (int k = 0; k < 4; ++k)
                     q[k] = clip[k] * v[0] + clip[4 + k] * v[1] + clip[8 + k] * v[2] + clip[12 + k];
                 float c[3];
-                for (int k = 0; k < 3; ++k)
-                    c[k] = in.A[k * 4] * q[0] + in.A[k * 4 + 1] * q[1] + in.A[k * 4 + 2] * q[2] + in.A[k * 4 + 3] * q[3];
+                for (int k = 0; k < 3; ++k) // (the eye path's: inv x the clip's x, y, w)
+                    c[k] = in.inv[k * 3] * q[0] + in.inv[k * 3 + 1] * q[1] + in.inv[k * 3 + 2] * q[3];
                 for (int k = 0; k < 3; ++k)
                     o[k] = in.level[k * 3] * c[0] + in.level[k * 3 + 1] * c[1] + in.level[k * 3 + 2] * c[2];
             };
