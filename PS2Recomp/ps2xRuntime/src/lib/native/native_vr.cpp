@@ -216,6 +216,70 @@ namespace native_vr
         return s;
     }
 
+    // ---------------------------------------------------------------- the live world scale (int1, render thread)
+    namespace
+    {
+        struct LiveScale
+        {
+            float s = 1.0f;
+            float off[3] = {0, 0, 0}; // metres in the play space: where the shown camera now sits
+            double showUntil = -1;
+        };
+        LiveScale &scaleState()
+        {
+            static LiveScale l = []
+            {
+                LiveScale v;
+                v.s = settings().worldScale;
+                return v;
+            }();
+            return l;
+        }
+        // To s1 about the play-space point `pivot` (the eyes' middle): the game point there stays there.
+        void setScale(float s1, const float pivot[3], double now, const char *why)
+        {
+            LiveScale &l = scaleState();
+            if (s1 == l.s)
+                return;
+            for (int i = 0; i < 3; ++i)
+                l.off[i] = pivot[i] - s1 * (pivot[i] - l.off[i]) / l.s;
+            l.s = s1;
+            l.showUntil = now + 1.0;
+            // (in hundredths: printf follows the thread's rounding mode, and the game's threads run with truncation)
+            const long c = std::lround(s1 * 100.0f);
+            std::fprintf(stderr, "[vr-scale] %ld.%02ld (%s, about %.3f %.3f %.3f, offset %.3f %.3f %.3f)\n", c / 100, c % 100, why, pivot[0], pivot[1], pivot[2], l.off[0], l.off[1],
+                         l.off[2]);
+        }
+        // A step of 0.1 up or down, onto the tenths, kept in 1 to 4.
+        float scaleStep(float s, int dir)
+        {
+            const float t = s * 10.0f;
+            const float n = dir > 0 ? std::floor(t + 1e-3f) + 1.0f : std::ceil(t - 1e-3f) - 1.0f;
+            return std::clamp(n / 10.0f, 1.0f, 4.0f);
+        }
+    }
+
+    float liveScale(float offset[3])
+    {
+        const LiveScale &l = scaleState();
+        if (offset)
+            std::memcpy(offset, l.off, sizeof(l.off));
+        return l.s;
+    }
+
+    bool scaleLabel(double now, char out[8])
+    {
+        const LiveScale &l = scaleState();
+        if (!(now < l.showUntil))
+            return false;
+        const long c = std::lround(l.s * 100.0f); // (in hundredths, as the log)
+        if (c % 10 == 0)
+            std::snprintf(out, 8, "%ld.%ldx", c / 100, c / 10 % 10);
+        else
+            std::snprintf(out, 8, "%ld.%02ldx", c / 100, c % 100);
+        return true;
+    }
+
     bool enabled()
     {
         static const bool on = []
@@ -793,9 +857,11 @@ namespace native_vr
             return;
         }
         // Gameplay: canonical camera -> the levelled game camera frame (the play space, scaled) -> the eye.
-        const Settings &s = settings();
+        // (int1: the scale and its offset live, as the wearer sets them)
+        float off[3];
+        const float ws = liveScale(off);
         float T[16] = {};
-        // eye space = R^T (worldScale x level x q - eyePos)
+        // eye space = R^T (worldScale x level x q + offset - eyePos)
         float R[9]; // the eye's rotation, rows = its axes in the play space
         {
             const float ex[3] = {1, 0, 0}, ey[3] = {0, 1, 0}, ez[3] = {0, 0, 1};
@@ -818,12 +884,12 @@ namespace native_vr
                 float sum = 0.0f;
                 for (int k = 0; k < 3; ++k)
                     sum += R[i * 3 + k] * SL[k * 3 + j];
-                M[i * 3 + j] = sum * s.worldScale;
+                M[i * 3 + j] = sum * ws;
             }
         float t[3];
         for (int i = 0; i < 3; ++i)
-            t[i] = -(R[i * 3 + 0] * eye.pos[0] + R[i * 3 + 1] * eye.pos[1] + R[i * 3 + 2] * eye.pos[2]) +
-                   s.worldScale * (R[i * 3 + 0] * in.shT[0] + R[i * 3 + 1] * in.shT[1] + R[i * 3 + 2] * in.shT[2]);
+            t[i] = -(R[i * 3 + 0] * (eye.pos[0] - off[0]) + R[i * 3 + 1] * (eye.pos[1] - off[1]) + R[i * 3 + 2] * (eye.pos[2] - off[2])) +
+                   ws * (R[i * 3 + 0] * in.shT[0] + R[i * 3 + 1] * in.shT[1] + R[i * 3 + 2] * in.shT[2]);
         for (int c = 0; c < 3; ++c)
             for (int r = 0; r < 3; ++r)
                 T[c * 4 + r] = M[r * 3 + c];
@@ -834,9 +900,9 @@ namespace native_vr
         // cam1: the clip over world_scale, the same picture (x / w, y / w) with w the depth in game units, as at scale 1:
         // the backend's fog, texture LOD, layer 1's near cut (170) and the near plane (0.1) all read w as the game's
         // own depth. (The near plane is then 0.1 game units, 0.1 x world_scale m in the play space.)
-        if (s.worldScale != 1.0f)
+        if (ws != 1.0f)
             for (int i = 0; i < 16; ++i)
-                G[i] /= s.worldScale;
+                G[i] /= ws;
     }
 
     void eyeClip(const float G[16], const Intrinsics &in, const float clip[16], float out[16])
@@ -885,7 +951,8 @@ namespace native_vr
             mul4(cinv, cam.wideInv, t);
             std::memcpy(cinv, t, sizeof(t));
         }
-        const Settings &s = settings();
+        float off[3];
+        const float ws = liveScale(off);
         const float qi[4] = {-eye.quat[0], -eye.quat[1], -eye.quat[2], eye.quat[3]};
         const float tl = std::tan(eye.fov[0]), tr = std::tan(eye.fov[1]), tu = std::tan(eye.fov[2]), td = std::tan(eye.fov[3]);
         std::vector<double> err[2];
@@ -914,7 +981,7 @@ namespace native_vr
             for (int r = 0; r < 3; ++r)
                 pl[r] = in.level[r * 3] * pc[0] + in.level[r * 3 + 1] * pc[1] + in.level[r * 3 + 2] * pc[2];
             for (int r = 0; r < 3; ++r) // (cam1: into the shown camera's frame, on its own path: the frame's camera fields)
-                pp[r] = s.worldScale * (in.shR[r * 3] * pl[0] + in.shR[r * 3 + 1] * pl[1] + in.shR[r * 3 + 2] * pl[2] + in.shT[r]);
+                pp[r] = ws * (in.shR[r * 3] * pl[0] + in.shR[r * 3 + 1] * pl[1] + in.shR[r * 3 + 2] * pl[2] + in.shT[r]) + off[r];
             const float d[3] = {pp[0] - eye.pos[0], pp[1] - eye.pos[1], pp[2] - eye.pos[2]};
             float want[3];
             quatRotate(qi, d, want);
@@ -964,13 +1031,14 @@ namespace native_vr
                 V3[r * 3 + c] = cam.view[c * 4 + r];
         if (!invert3(V3, Vi))
             return false;
-        const float s = settings().worldScale;
-        // (cam1: out of the shown camera's frame first: levelled = shR^T (play / s - shT))
+        float off[3];
+        const float s = liveScale(off);
+        // (cam1: out of the shown camera's frame first: levelled = shR^T (play / s - shT); int1: the offset off first)
         auto unshift = [&](const float p[3], bool point, float o[3])
         {
             float q[3];
             for (int r = 0; r < 3; ++r)
-                q[r] = p[r] / s - (point ? in.shT[r] : 0.0f);
+                q[r] = (p[r] - (point ? off[r] : 0.0f)) / s - (point ? in.shT[r] : 0.0f);
             for (int r = 0; r < 3; ++r)
                 o[r] = (in.shR[r] * q[0] + in.shR[3 + r] * q[1] + in.shR[6 + r] * q[2]) * s;
         };
@@ -1169,6 +1237,8 @@ namespace native_vr
             XrAction stick = XR_NULL_HANDLE, stickClick = XR_NULL_HANDLE, bumper = XR_NULL_HANDLE, trigger = XR_NULL_HANDLE, haptic = XR_NULL_HANDLE;
             XrAction a = XR_NULL_HANDLE, b = XR_NULL_HANDLE, x = XR_NULL_HANDLE, y = XR_NULL_HANDLE, menu = XR_NULL_HANDLE;
             XrAction up = XR_NULL_HANDLE, down = XR_NULL_HANDLE, left = XR_NULL_HANDLE, right = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+            XrAction grip = XR_NULL_HANDLE; // int1: the left grip, the world scale's modifier (the game has no use for it)
+            bool gripBound = false;
             bool attached = false;
             double attachedAt = -1;
             bool profilesLogged = false;
@@ -1351,7 +1421,8 @@ namespace native_vr
                               makeAction(g_act.x, "square", "Square", B, false) && makeAction(g_act.y, "triangle", "Triangle", B, false) &&
                               makeAction(g_act.menu, "start", "Start", B, false) && makeAction(g_act.view, "select", "Select (Hold to Recentre)", B, false) &&
                               makeAction(g_act.up, "dpad_up", "D-Pad Up", B, false) && makeAction(g_act.down, "dpad_down", "D-Pad Down", B, false) &&
-                              makeAction(g_act.left, "dpad_left", "D-Pad Left", B, false) && makeAction(g_act.right, "dpad_right", "D-Pad Right", B, false);
+                              makeAction(g_act.left, "dpad_left", "D-Pad Left", B, false) && makeAction(g_act.right, "dpad_right", "D-Pad Right", B, false) &&
+                              makeAction(g_act.grip, "grip", "Grip (Hold for World Scale)", F, true);
             if (!made)
             {
                 std::fprintf(stderr, "[openxr] controller actions unavailable (an action wasn't made)\n");
@@ -1373,7 +1444,11 @@ namespace native_vr
             auto clicks = binds;
             clicks.push_back({g_act.stickClick, "/user/hand/left/input/thumbstick/click"});
             clicks.push_back({g_act.stickClick, "/user/hand/right/input/thumbstick/click"});
-            if (!suggest(clicks, "with the stick clicks") && !suggest(binds, "without the stick clicks"))
+            // int1: the left grip (squeeze/value, a float on the Frame profile) first; without it if the profile refuses
+            auto gripped = clicks;
+            gripped.push_back({g_act.grip, "/user/hand/left/input/squeeze/value"});
+            g_act.gripBound = suggest(gripped, "with the stick clicks and the left grip");
+            if (!g_act.gripBound && !suggest(clicks, "with the stick clicks") && !suggest(binds, "without the stick clicks"))
             {
                 std::fprintf(stderr, "[openxr] controller actions unavailable (the Frame profile refused)\n");
                 return false;
@@ -1418,7 +1493,13 @@ namespace native_vr
             double rumbleSent = -1;
             bool rumbleLogged = false;
             bool triggers[2] = {};
+            // int1: the world scale's control (left grip held, right stick up / down)
+            bool grip = false;
+            int scaleDir = 0;
+            double scaleNext = 0;
+            bool rightHeld = false; // the right stick kept from the game until it's back near the middle
         } g_pl;
+        float g_scalePivot[3] = {0, 0, 0}; // the eyes' middle this frame (play space), set before readPad
 
         std::atomic<float> g_rumbleAmp{0.0f};
         std::atomic<double> g_rumbleAt{-1.0};
@@ -1496,6 +1577,31 @@ namespace native_vr
                 vec(0, lx, ly);
                 vec(1, rx, ry);
                 axes[0] = lx, axes[1] = -ly, axes[2] = rx, axes[3] = -ry; // OpenXR's y up -> the pad's y down
+                // int1: the world scale, live. Left grip held: the right stick up / down steps it by 0.1 (again every
+                // 0.2 s after 0.45 s held) and doesn't reach the game; let go, the stick reaches the game again once
+                // it's back near the middle.
+                const float gv = g_act.gripBound && live ? scalar(g_act.grip, 0) : 0.0f;
+                g_pl.grip = g_pl.grip ? gv > 0.4f : gv > 0.7f;
+                if (g_pl.grip)
+                {
+                    g_pl.rightHeld = true;
+                    const int dir = ry > 0.6f ? 1 : ry < -0.6f ? -1 : 0;
+                    if (dir && (dir != g_pl.scaleDir || now >= g_pl.scaleNext))
+                    {
+                        g_pl.scaleNext = now + (dir != g_pl.scaleDir ? 0.45 : 0.2);
+                        setScale(scaleStep(scaleState().s, dir), g_scalePivot, now, "left grip and the right stick");
+                        haptic(1, 0.25f, 0.02);
+                    }
+                    g_pl.scaleDir = dir;
+                    if (dir || std::fabs(ry) > 0.3f)
+                        scaleState().showUntil = std::max(scaleState().showUntil, now + 1.0); // (shown while it's being changed)
+                }
+                else
+                    g_pl.scaleDir = 0;
+                if (g_pl.rightHeld && !g_pl.grip && rx * rx + ry * ry < 0.09f)
+                    g_pl.rightHeld = false;
+                if (g_pl.rightHeld)
+                    axes[2] = axes[3] = 0.0f;
                 if (!g_act.profilesLogged && now - g_act.attachedAt > 2.0)
                 {
                     g_act.profilesLogged = true;
@@ -2969,6 +3075,8 @@ namespace native_vr
             x.recentred = true;
             f.recentred = true;
             std::fprintf(stderr, "[vr] recentred: yaw %.1f deg, head at %.3f %.3f %.3f\n", x.yaw0 * 180.0 / kPi, headP[0], headP[1], headP[2]);
+            LiveScale &ls = scaleState(); // (the eyes back at the shown camera: the live scale's offset goes)
+            ls.off[0] = ls.off[1] = ls.off[2] = 0.0f;
         }
         if (!located)
             f.render = false;
@@ -3017,7 +3125,32 @@ namespace native_vr
             for (int e = 0; e < 2; ++e)
                 for (int i = 0; i < 3; ++i)
                     f.eye[e].pos[i] = f.head.pos[i] * s.headTranslation + (f.eye[e].pos[i] - f.head.pos[i]);
+        for (int i = 0; i < 3; ++i)
+            g_scalePivot[i] = 0.5f * (f.eye[0].pos[i] + f.eye[1].pos[i]);
         readPad(x.focused && !s.forceRender, now);
+        if (s.forceRender && located && x.t0 >= 0)
+            if (const char *list = env("SOTC_VR_DIAG_SCALE"))
+            {
+                // int1, a forced run: "<s>:<scale>,..." the live scale set at those seconds into the eye loop, the same
+                // way the control sets it
+                static size_t next = 0;
+                const char *p = list;
+                for (size_t k = 0; *p; ++k)
+                {
+                    char *e = nullptr;
+                    const double at = std::strtod(p, &e);
+                    if (e == p || *e != ':')
+                        break;
+                    const float v = std::clamp(static_cast<float>(std::strtod(e + 1, &e)), 1.0f, 4.0f);
+                    if (k == next && now - x.t0 >= at)
+                    {
+                        ++next;
+                        setScale(v, g_scalePivot, now, "SOTC_VR_DIAG_SCALE");
+                        scaleState().showUntil = now + 1.0;
+                    }
+                    p = *e == ',' ? e + 1 : e;
+                }
+            }
         if (!g_act.attached && g_gz.attached)
         {
             // no controllers: the gaze alone

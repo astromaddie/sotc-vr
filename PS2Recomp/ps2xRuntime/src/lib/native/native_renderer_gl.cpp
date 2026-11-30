@@ -12376,7 +12376,71 @@ void main()
             GLuint queries[8] = {};
             uint64_t queryFrame[4] = {};
             bool queryUsed[4] = {};
+            GLuint scaleTex = 0; // int1: the live world scale's value ("1.8x"), premultiplied
+            uint32_t scaleW = 0, scaleH = 0;
+            char scaleText[8] = {};
         } m_vgl;
+        // int1: the value's picture for the text (digits, '.', 'x'; a 5 x 7 font at 4 texels a dot, white with a dark
+        // edge on a dimmed box), made again only when the text changes. False: nothing to show.
+        bool vrScaleLabel(const char *text)
+        {
+            static const uint8_t font[12][7] = {
+                {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
+                {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+                {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+                {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}, {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11},
+            };
+            if (m_vgl.scaleTex && std::strcmp(text, m_vgl.scaleText) == 0)
+                return true;
+            const int n = static_cast<int>(std::strlen(text));
+            if (n <= 0 || n > 7)
+                return false;
+            constexpr int kDot = 4, kPad = 3;
+            const int dw = n * 6 - 1 + 2 * kPad, dh = 7 + 2 * kPad; // in font dots
+            const uint32_t w = static_cast<uint32_t>(dw * kDot), h = static_cast<uint32_t>(dh * kDot);
+            std::vector<uint8_t> on(static_cast<size_t>(dw) * dh, 0);
+            for (int c = 0; c < n; ++c)
+            {
+                const char ch = text[c];
+                const int g = ch >= '0' && ch <= '9' ? ch - '0' : ch == '.' ? 10 : ch == 'x' ? 11 : -1;
+                if (g < 0)
+                    continue;
+                for (int y = 0; y < 7; ++y)
+                    for (int x = 0; x < 5; ++x)
+                        if (font[g][y] & (0x10 >> x))
+                            on[static_cast<size_t>(kPad + y) * dw + kPad + c * 6 + x] = 1;
+            }
+            std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4u);
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    const int fx = static_cast<int>(x) / kDot, fy = dh - 1 - static_cast<int>(y) / kDot; // (rows bottom up)
+                    bool edge = false;
+                    for (int dy = -1; dy <= 1 && !edge; ++dy)
+                        for (int dx = -1; dx <= 1 && !edge; ++dx)
+                        {
+                            const int ex = fx + dx, ey = fy + dy;
+                            edge = ex >= 0 && ey >= 0 && ex < dw && ey < dh && on[static_cast<size_t>(ey) * dw + ex];
+                        }
+                    const bool lit = on[static_cast<size_t>(fy) * dw + fx] != 0;
+                    const uint8_t v = lit ? 240 : 0, a = lit ? 255 : edge ? 230 : 140; // premultiplied: white, black edge, dimmed box
+                    uint8_t *p = &px[(static_cast<size_t>(y) * w + x) * 4u];
+                    p[0] = p[1] = p[2] = v, p[3] = a;
+                }
+            if (!m_vgl.scaleTex)
+                glGenTextures(1, &m_vgl.scaleTex);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, m_vgl.scaleTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            m_vgl.scaleW = w, m_vgl.scaleH = h;
+            std::snprintf(m_vgl.scaleText, sizeof m_vgl.scaleText, "%s", text);
+            return true;
+        }
         bool vrGlInit()
         {
             static const char *vs = R"(#version 330 core
@@ -13113,6 +13177,9 @@ void main()
                     const native_vr::Frame &outF = ahead ? m_pendF : f;
                     const GLuint *outPics = ahead ? m_pendPics : pics;
                     const bool haveOut = !ahead || m_pend;
+                    // int1: the live world scale's value while it changes (the picture made before the eyes are drawn)
+                    char scaleText[8] = {};
+                    const bool scaleShown = scene == 0 && haveOut && image[0] && image[1] && native_vr::scaleLabel(f.now, scaleText) && vrScaleLabel(scaleText);
                     for (int e = 0; e < 2 && image[0] && image[1]; ++e)
                     {
                         if (scene == 0)
@@ -13137,6 +13204,23 @@ void main()
                                 glEnable(GL_BLEND);
                                 glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                                 vrQuad(q, 1, fade, m_vgl.hud.texture);
+                                glDisable(GL_BLEND);
+                            }
+                            if (scaleShown)
+                            {
+                                // on the HUD plane, centred, a little below the middle, 0.15 of its width
+                                float hc[4][3], lc[4][3], q[4][4];
+                                native_vr::hudCorners(outF.head, 0.75f, hc);
+                                const float lw = 0.15f, lh = lw * 1.3333f * static_cast<float>(m_vgl.scaleH) / static_cast<float>(m_vgl.scaleW);
+                                const float u0 = 0.5f - lw * 0.5f, v0 = 0.74f;
+                                const float uv[4][2] = {{u0, v0}, {u0 + lw, v0}, {u0, v0 + lh}, {u0 + lw, v0 + lh}};
+                                for (int k = 0; k < 4; ++k)
+                                    for (int i = 0; i < 3; ++i)
+                                        lc[k][i] = hc[0][i] + uv[k][0] * (hc[1][i] - hc[0][i]) + uv[k][1] * (hc[2][i] - hc[0][i]);
+                                vrPanel(outF.eye[e], lc, q);
+                                glEnable(GL_BLEND);
+                                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                vrQuad(q, 1, 1.0f, m_vgl.scaleTex);
                                 glDisable(GL_BLEND);
                             }
                         }

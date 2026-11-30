@@ -311,6 +311,13 @@ namespace native_vr
         float camOffset[4] = {};     // camera_offset (a test): the shown camera moved x, y, z (right, up, back, game units) and turned (deg, left)
     };
     const Settings &settings();
+    // int1: the world scale as the eye loop has it now (render thread). world_scale to start with; in gameplay, left
+    // grip held with the right stick up or down steps it by 0.1 between 1.0 and 4.0, for the session only, scaled
+    // about the wearer's eyes: play = scale x (the shown camera's levelled frame) + offset. A recentre puts the offset
+    // back to 0. A forced run takes SOTC_VR_DIAG_SCALE=<s>:<value>,... (seconds into the eye loop) instead.
+    float liveScale(float offset[3] = nullptr);
+    // While the scale is being changed and for a second after: the value to show near the HUD ("1.8x").
+    bool scaleLabel(double now, char out[8]);
     // A forced run's head path is on and this is a test run: the [vr] SAFETY rule (a run that sees the session go
     // visible or focused stops at once).
     bool testRun();
