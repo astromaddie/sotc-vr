@@ -421,3 +421,16 @@ at the 95th). The head never goes through it. On the forced route the game camer
 rest of what the ring log counted as jumps is stalls, where the whole world skips. While reading the worn ring logs I
 found the levelling could flip the world 90 degrees when the game camera looked steeply up or down (it picked another
 world axis as up); the up axis is now locked once seen. Details: docs/VR_ARCHITECTURE.md (round 12).
+
+## VR round 13: the calmer camera on the handover, and a live world scale (int1, 2026-11-30)
+
+I merged cam1 onto vib3. Both changed the same turn: vib3 hands each frame over with the camera its draws were made
+with, and cam1 steps the calmer camera in that turn and culls for it. The record vib3 keeps now holds the calmer
+camera's step too, so a frame goes out with the inverse, the game camera and the shown camera its draws were built
+with. vib3's repro (swaying head, alternating fov, still at the altar) reads the same as its fixed run with the calmer
+camera on (0.27 / 0.30 degrees, the static draws 1 to 9 mm), off, and held a unit and 15 degrees off the game's.
+
+The scale is live now: hold the left grip and push the right stick up or down to step it by 0.1 between 1.0 and 4.0.
+It scales about your eyes, so the view doesn't jump, shows the value on the HUD for a second, and logs each change
+(`[vr-scale] 1.80`). It lasts the session; the launcher still starts at 1.36. The user wore 1.0 and felt under a metre
+tall, so this is for picking the value by feel, standing and riding. Details: docs/VR_ARCHITECTURE.md (round 13).

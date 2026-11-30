@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-30, rounds 1 to 12. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-30, rounds 1 to 13. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -72,6 +72,11 @@ draw and sent as the draw's `uClip` (`VR_CLIP`). G is divided by `world_scale` a
 x / w and y / w don't change), so w is the eye's depth in game units at any scale: the backend's fog, texture LOD,
 layer 1's near cut (170) and the near plane (w = 0.1) all read w as the game's own depth. The near plane is then 0.1
 game units, 0.136 m in the play space at 1.36.
+
+- The scale is live (int1): the wearer can change it in play (Controls), and it's kept about the eyes, so the play
+  space is `scale x (the shown camera's levelled frame) + offset` with the offset what keeps the game point between
+  the eyes where it was when the scale changed. Recentring puts the offset back to 0. The eye matrices, the cadence
+  log's shown pose and the steadiness measure all read the live value and offset.
 
 - The world's up is the view's world axis that's most vertical in the picture, locked (axis and sign) once one is
   seen within 18 degrees of level (`[vr] the world's up: axis 1`). The heading is `(u . up) f - (f . up) u` from the
@@ -211,8 +216,17 @@ reads (`ps2_pad.cpp`), each stick whichever is further from rest. The face butto
 | D-pad (left) | D-pad |
 | Menu (right) | Start |
 | View (left) | Select. Held 1 s: recentre, with a buzz on both hands |
+| Left grip held, right stick up / down | the world scale, 0.1 a step from 1.0 to 4.0 (int1, below) |
 
-Actions: one set, 15 actions, the Frame profile only; the suggest result, `controller actions attached` and the active
+The world scale (int1): with the left grip held (`squeeze/value` over 0.7, let go under 0.4) the right stick doesn't
+reach the game; pushed up or down past 0.6 it steps the scale by 0.1 onto the tenths, again every 0.2 s after 0.45 s
+held, with a short buzz on the right hand. The value ("1.8x") shows on the HUD plane, centred a little below the
+middle, while the stick's being used and for a second after. Every change is logged (`[vr-scale] 1.80 ...`). It lasts
+for the session; the next launch starts at `world_scale` again. After the grip's let go the right stick reaches the
+game again once it's back near the middle. The game has no use for the grip, and the stick alone does nothing to the
+scale, so it's hard to change by accident.
+
+Actions: one set, 16 actions, the Frame profile only; the suggest result, `controller actions attached` and the active
 profile are logged. While the session isn't focused the pad reads released, and a control acts again only once it's
 been seen released.
 
@@ -235,6 +249,7 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_CUT_GLIDE`, `SOTC_VR_CUT_FADE` | 0.25 s, 0.25 s | a small cut's glide; a big cut's fade up from black |
 | `SOTC_VR_CAMERA_MIN_HZ`, `_BETA`, `_BETA_YAW` | 4 Hz, 3 per unit/s, 0.15 per deg/s | the low-pass on the camera's own motion: cutoff min + beta x speed |
 | `SOTC_VR_CAMERA_OFFSET`, `SOTC_VR_CAMERA_CULL_RAW` | off | tests: the shown camera held `x,y,z,yaw` off the game's; the culling left on the game's camera |
+| `SOTC_VR_DIAG_SCALE` | off | a forced run: `<s>:<scale>,...` the live scale set at those seconds into the eye loop, as the control sets it (int1) |
 | `SOTC_VR_BODY` | off | every n game frames, the posed extent of what's drawn near the player (`[vr-body]`, `tools/steam_frame/vr_body.py`) |
 | `SOTC_VR_HEAD_TRANSLATION` | 1.0 | head centre movement |
 | `SOTC_VR_LEVEL_PITCH` | 1 | the game camera's pitch and roll taken out |
@@ -1743,6 +1758,67 @@ moving, 13 and 18 ms turning, 28 ms at most. Steadiness 0.025 / 0.032 / 0.098 st
 nothing missed, GPU 11.9 ms mean and 12.7 at most. (The settings line prints world_scale 1.35: the game thread's
 rounding mode, I think; the value is 1.36 read with it.)
 
+## Merging the calmer camera onto the handover, and a live world scale (round 13, int1, 2026-11-30)
+
+### The merge
+
+vib3 (round 11) and cam1 (round 12) both changed vrwide's turn. vib3 records the camera each turn leaves in the context
+(clip, view, `Wm^-1`) and hands a frame over with the record from before the camera manager's turn, the one its draws
+were made with. cam1 steps the calmer camera in the same turn and culls for the shown camera, so B and `Wm^-1` carry
+the shown camera's turn. Merged, the record carries that step too: the shown camera and the levelled game camera it
+came from go with the clip, view and inverse, and the frame hands over all of them together. That's the rule both
+rounds need: the inverse handed over with a frame is the wide camera its draws were built with, including the calmer
+camera's turn, and the eyes stand at the shown camera that turn was culled for. When the camera manager doesn't run
+after a frame's draws (a pause, the A/B `SOTC_VR_CULL_PAIR=turn`), the frame goes out with the newest step, as cam1 did.
+
+vib3's repro on the merge (still at the altar, `SOTC_VR_DIAG_SWAY=0.5 SOTC_VR_DIAG_FOV_ALT=0.03`, 1600 eyes, world
+scale 1.36, two windows of 144 display frames):
+
+| Run | Camera | Period-2 jump (deg) | Static draws' period-2 (median, m) | Step with the frame's own inverse / the one before |
+| --- | --- | --- | --- | --- |
+| A3 (vib3, scale 1) | the game's | 0.27, 0.30 | 0.003, 0.007 | 0.000007 / 0.083 |
+| M1 | calm | 0.269, 0.296 | 0.0029, 0.0060 | 0.000007 / 0.082 |
+| M2 | `SOTC_VR_CAMERA=game` | 0.272, 0.297 | 0.0094, 0.0021 | 0.000007 / 0.082 |
+| M3 | calm, the shown camera held 0.99 units and 15 degrees off (cam1's R2a offset) | 0.274, 0.298 | 0.0067, 0.0014 | 0.000007 / 0.081 |
+
+The same as vib3's fixed run in every column; the jump left is the forced fov's own alternation, as with head culling
+off. No world draws came after a turn in any run.
+
+### The live world scale
+
+The user wore scale 1 and felt under a metre tall with the camera about a metre behind Wander; they'd like to pick
+the scale by feel. Left grip held with the right stick up or down steps it by 0.1 between 1.0 and 4.0 (Controls). The
+step happens about the eyes: the play space becomes `scale x (shown camera frame) + offset`, and the offset is set so
+the game point between the eyes stays put, so the view grows or shrinks round the wearer without a jump. The value
+shows on the HUD plane while it changes and goes a second after; every change is logged. It's for the session only,
+and the launcher's 1.36 stays the default.
+
+Checked in a forced run (S1, 1024 eyes, a still head at the altar in four poses 4 s each, `SOTC_VR_DIAG_SCALE` taking
+it to 2.0, 4.0, 1.0 and back): the label shows in the dump after each change; the head's place in the game's world
+moves only at the synthetic head's own turns (0.01 to 0.09 units, its neck) and when the game camera moves, never at
+a change (every other step under 0.011 units). At 4.0 against 1.36 the same pose's pictures differ by about as much
+as two frames at the same scale do (7 to 10 levels mean, the light shafts and the grass moving): the eye clip is
+divided by the scale, so w is the game's depth at any scale, and the fog, texture LOD, layer 1's near cut and the near
+plane (0.1 game units, 0.4 m at 4.0) don't move. Looking 40 degrees down at 4.0 the floor reaches the bottom of the
+picture whole. Steadiness through the run 0.028 / 0.044 / 0.174 degrees still.
+
+H1 (vib3's holes check on the merge: the turns 0, 45, 90, 135, 180, 0 down 55 and 0 up 50 at the shrine, a dump 3 s
+into each, 1600 eyes): floor, walls and pillars complete at every turn, as vib3's; no world draws after a turn in
+10 845 late turns. Its last two turns took the scale to 1.5 and back, and the dumps show `1.5x` and `1.36x`.
+
+The final package as it installs (`package-int1-final`, celosia md5 b2fc0601633da2fec1b3a6f76055b718, built clean
+from 59d0bcf; F1, the route with the ride, the scripted head, 330 s, the picture measure at 120, 200 and 280 s):
+68.5 eye frames a second mean over 18 windows, the ride's 7 at 68.5 to 68.7, nothing missed. The two windows at 68.0
+are the ones holding the measure's read-backs (vib3's F1 had the same, 68.3 at its lowest); without them the lowest is
+68.4. GPU 12.4 ms mean and 13.7 at most (the first window, before the ride). Steadiness 0.025 / 0.030 / 0.025 degrees
+mean still, turning and fast (vib3 0.025 / 0.029 / 0.025, cam1 0.025 / 0.029 / 0.025). The picture's period-2 jump
+0.000, 0.005 and 0.029 degrees (vib3: 0.001, 0.029, 0.015). The calmer camera faded the route's cut, lagged the game's
+12 ms mean and 19 to 21 ms at the 95th, and no world draws came after a turn in 19 850 late turns.
+
+Forced runs can't press the grip, so the control's own input path is checked only as far as the Frame profile taking
+the binding (`21 bindings, with the stick clicks and the left grip: XR_SUCCESS` in every run); `SOTC_VR_DIAG_SCALE`
+goes through the same step code.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1790,4 +1866,6 @@ rounding mode, I think; the value is 1.36 read with it.)
 | True scale (`SOTC_VR_WORLD_SCALE` 1.36 in the launcher) | cam1 | Wander 1.249 units standing over 482 measured frames (R1) |  |
 | The world's up locked, the heading at any pitch | cam1 | `the world's up: axis 1 (locked)` in every run; the worn logs' 90 degree flips are the case it removes |  |
 | The calmer camera (`SOTC_VR_CAMERA`) | cam1 | the route's one cut faded, lag 13 ms mean / 20 ms 95th, steadiness and the ride unchanged (R1); whole pictures at every head turn with the shown camera held 0.7 units and 15 degrees off (R2a) |  |
+| The live world scale (left grip + right stick) | int1 | each change logged and shown, the head's place in the world kept, the picture at 4.0 with the same fog and nothing clipped (S1); the grip binding accepted with the Frame profile (every run) | |
+| The calmer camera on the handover (the merge) | int1 | vib3's repro reads as its fixed run with the calmer camera on, off and held off the game's (M1, M2, M3) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |
