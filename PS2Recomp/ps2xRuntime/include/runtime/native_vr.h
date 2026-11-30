@@ -19,7 +19,10 @@ namespace native_vr
     // to where the head looks and widened, cullView below): the clip-space map back from those matrices to the game's
     // own (clip_game = wideInv x clip_wide); clip and view stay the game's own camera.
     // dt: the game's step for this frame (seconds, GAMECORE's +0x180), for the cadence log.
-    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv = nullptr, float dt = 0.0f);
+    // wideT (near1): the culling camera stood at the shown camera's place, not the game camera's: the draws' clip x, y, w
+    // rows, mapped back through wideInv and the game's intrinsics, give the canonical camera space point less wideT.
+    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv = nullptr, float dt = 0.0f,
+                         const float *wideT = nullptr);
     struct FrameCamera
     {
         float clip[16] = {};
@@ -29,6 +32,7 @@ namespace native_vr
         bool valid = false;
         bool wide = false;       // the frame's draws went through the head's wide camera
         float wideInv[16] = {};  // their clip back to the game camera's (see noteFrameCamera)
+        float wideT[3] = {};     // near1: where the culling camera stood, canonical game camera space (see noteFrameCamera)
         float dt = 0.0f;         // the game's step for this frame (s)
         double gameTime = 0.0;   // the game's steps summed (s)
         // The calmer camera (cam1, smoothCamera below): where the eyes stand for this frame, the levelled game camera
@@ -38,7 +42,11 @@ namespace native_vr
         float shownPos[3] = {}, shownFwd[3] = {0, 0, -1};
         float rawPos[3] = {}, rawFwd[3] = {0, 0, -1};
         int cut = 0;
-        // The player character's position (world), for the body measure (SOTC_VR_BODY).
+        // near1: the eyes stand near Wander (nearView): the world scale the shown camera was placed with (the eye path
+        // uses it, not the live one, so a scale step can't move the frame off its own placing); 0 the live scale.
+        float viewScale = 0.0f;
+        // The player character's position (world), for the body measure (SOTC_VR_BODY). near1: the view's anchor (Wander,
+        // or Agro while he rides).
         bool hasPlayer = false;
         float player[3] = {};
     };
@@ -69,8 +77,17 @@ namespace native_vr
         bool on = false; // false: the eyes at the game's camera (smoothing off, or not gameplay)
         CamPose pose;
         int cut = kCutNone;
+        float scale = 0.0f; // near1: the world scale the near view was placed with (0: not the near view)
     };
     Shown smoothCamera(uint64_t key, const CamPose &raw, float dt, bool gameplay);
+    // near1 (SOTC_VR_VIEW=near, the default): the eyes stand near Wander at the wearer's own eye height, not at the game
+    // camera. One step per game frame (game thread), after smoothCamera, keyed the same way. `calm` gives the heading
+    // (the calmer camera's, or the game's own levelled camera when it's off), `raw` the game camera (the walls' limit:
+    // never further back than it). anchor: Wander's position (+0x170), or Agro's while he rides; null: none this frame.
+    // The view stands D metres (the live distance) behind the anchor along the heading, the floor at his soles (Agro's
+    // ground riding), the wearer's eye height above it. Not gameplay, no anchor or SOTC_VR_VIEW=camera: `calm` as given.
+    Shown nearView(uint64_t key, const Shown &calm, const CamPose &raw, const float *anchor, bool riding, float dt, bool gameplay);
+    bool nearOn(); // SOTC_VR_VIEW is near (and VR on)
     // The frame's shown camera and the player's position, handed over with noteFrameCamera (called before it).
     void noteShown(const Shown &shown, const CamPose &raw, const float *player);
     // The game's view for culling and level of detail (game thread, once a game frame): the newest head orientation
@@ -232,6 +249,8 @@ namespace native_vr
         // units). Identity and 0 without the calmer camera.
         float shR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
         float shT[3] = {};
+        float wideT[3] = {}; // near1: added to the camera space point the x, y, w fold gives (the culling camera's place)
+        float scale = 0.0f;  // near1: the frame's own world scale (the near view's), 0 the live one
         float fwd[9] = {}; // its inverse: (clip x, clip y, clip w) = fwd x canonical camera space
         float sign[3] = {1, 1, 1}; // canonical = sign x the game's camera space, axis by axis
         float fx = 0, fy = 0, cx = 0, cy = 0; // the game's: x_ndc = fx x / d + cx (d the depth), y alike
@@ -308,6 +327,14 @@ namespace native_vr
         float camBeta = 3.0f;
         float camBetaYaw = 0.15f;    // camera_beta_yaw: the same for the heading (per degree a second)
         int bodyEvery = 0;           // body: the body measure every n game frames (0 off)
+        bool nearView = true;        // view: near (near1, nearView) / camera (the eyes at the shown game camera, rounds 1 to 13)
+        float nearDistance = 2.0f;   // near_distance: metres behind Wander to start with (0.5 to 8)
+        float eyeHeight = 0.0f;      // eye_height: the wearer's eye height in metres (0: the headset's, from the floor)
+        float rideGround = 1.9f;     // ride_ground: Agro's place (+0x170) over the ground he stands on, game units
+        float rideBack = 1.2f;       // ride_back: riding, the view stands this much further back (game units: Agro's half length)
+        float anchorHz = 4.0f;       // near_hz: the anchor's low-pass across the ground (+ near_beta per unit/s)
+        float anchorBeta = 3.0f;
+        float floorHz = 1.2f;        // near_floor_hz: the floor's low-pass (a jump barely lifts the wearer)
         float camOffset[4] = {};     // camera_offset (a test): the shown camera moved x, y, z (right, up, back, game units) and turned (deg, left)
     };
     const Settings &settings();
@@ -316,8 +343,13 @@ namespace native_vr
     // about the wearer's eyes: play = scale x (the shown camera's levelled frame) + offset. A recentre puts the offset
     // back to 0. A forced run takes SOTC_VR_DIAG_SCALE=<s>:<value>,... (seconds into the eye loop) instead.
     float liveScale(float offset[3] = nullptr);
-    // While the scale is being changed and for a second after: the value to show near the HUD ("1.8x").
+    // While the scale or the near view's distance is being changed and for a second after: the value to show near the
+    // HUD ("1.8x", "2.0 m"; the newer of the two).
     bool scaleLabel(double now, char out[8]);
+    // near1: the near view's distance behind Wander (metres, the live value: right grip held with the right stick up or
+    // down steps it by 0.25 between 0.5 and 8) and the wearer's eye height the view stands them at (metres).
+    float nearDistance();
+    float eyeHeight();
     // A forced run's head path is on and this is a test run: the [vr] SAFETY rule (a run that sees the session go
     // visible or focused stops at once).
     bool testRun();

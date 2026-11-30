@@ -40,7 +40,10 @@ case "$(basename "$here")" in
     # The calmer camera: the game's camera with its jumps glided or faded and a light low-pass on its own motion (never
     # the head's). SOTC_VR_CAMERA=game: the eyes at the game's camera exactly, as before.
     : "${SOTC_VR_CAMERA:=calm}"
-    export SOTC_VR SOTC_VR_EYE_SIZE SOTC_VR_SKY SOTC_VR_PACE SOTC_VR_WORLD_SCALE SOTC_VR_CAMERA
+    # Stand near Wander: the eyes 2 m behind him at your own eye height, his ground your floor, so he's life size and
+    # the colossi their real height over you (docs/VR_ARCHITECTURE.md, near1). SOTC_VR_VIEW=camera: at the game camera.
+    : "${SOTC_VR_VIEW:=near}"
+    export SOTC_VR SOTC_VR_EYE_SIZE SOTC_VR_SKY SOTC_VR_PACE SOTC_VR_WORLD_SCALE SOTC_VR_CAMERA SOTC_VR_VIEW
     [ -n "${SOTC_VK:-}" ] && export SOTC_VK
     # Turnip draws every pass straight into memory (sysmem), never binned: its autotune bins the draw-heavy two-layer
     # world passes, which costs them 1.6 to 2 times as much (docs/VR_ARCHITECTURE.md, round 6). SOTC_VK_SYSMEM=0: its choice.

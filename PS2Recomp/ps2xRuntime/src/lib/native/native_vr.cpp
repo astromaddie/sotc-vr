@@ -211,6 +211,15 @@ namespace native_vr
             v.bodyEvery = std::max(0, std::atoi(env("SOTC_VR_BODY") ? env("SOTC_VR_BODY") : "0"));
             if (const char *c = env("SOTC_VR_CAMERA_OFFSET"))
                 std::sscanf(c, "%f,%f,%f,%f", &v.camOffset[0], &v.camOffset[1], &v.camOffset[2], &v.camOffset[3]);
+            if (const char *c = env("SOTC_VR_VIEW"))
+                v.nearView = std::strcmp(c, "camera") != 0 && std::strcmp(c, "0") != 0;
+            v.nearDistance = std::clamp(envF("SOTC_VR_NEAR_DISTANCE", 2.0f), 0.5f, 8.0f);
+            v.eyeHeight = std::clamp(envF("SOTC_VR_EYE_HEIGHT", 0.0f), 0.0f, 2.5f);
+            v.rideGround = std::clamp(envF("SOTC_VR_RIDE_GROUND", 1.9f), 0.0f, 5.0f);
+            v.rideBack = std::clamp(envF("SOTC_VR_RIDE_BACK", 1.2f), 0.0f, 5.0f);
+            v.anchorHz = std::clamp(envF("SOTC_VR_NEAR_HZ", 4.0f), 0.1f, 1000.0f);
+            v.anchorBeta = std::clamp(envF("SOTC_VR_NEAR_BETA", 3.0f), 0.0f, 1000.0f);
+            v.floorHz = std::clamp(envF("SOTC_VR_NEAR_FLOOR_HZ", 1.2f), 0.1f, 1000.0f);
             return v;
         }();
         return s;
@@ -225,12 +234,18 @@ namespace native_vr
             float off[3] = {0, 0, 0}; // metres in the play space: where the shown camera now sits
             double showUntil = -1;
         };
+        // near1: the scale and the near view's distance as the game thread reads them (it places the view each frame),
+        // the distance's label, and the wearer's eye height (render thread: set at a recentre)
+        std::atomic<float> g_scaleNow{1.0f}, g_nearD{2.0f}, g_eyeH{1.6f};
+        double g_nearShowUntil = -1, g_scaleShownAt = -1, g_nearShownAt = -1;
         LiveScale &scaleState()
         {
             static LiveScale l = []
             {
                 LiveScale v;
                 v.s = settings().worldScale;
+                g_scaleNow.store(v.s, std::memory_order_relaxed);
+                g_nearD.store(settings().nearDistance, std::memory_order_relaxed);
                 return v;
             }();
             return l;
@@ -241,10 +256,15 @@ namespace native_vr
             LiveScale &l = scaleState();
             if (s1 == l.s)
                 return;
-            for (int i = 0; i < 3; ++i)
-                l.off[i] = pivot[i] - s1 * (pivot[i] - l.off[i]) / l.s;
+            // near1: the near view places itself for the scale every frame (the floor stays under the wearer, Wander D
+            // metres off), so its offset stays 0; the camera view keeps the game point between the eyes where it was
+            if (!settings().nearView)
+                for (int i = 0; i < 3; ++i)
+                    l.off[i] = pivot[i] - s1 * (pivot[i] - l.off[i]) / l.s;
             l.s = s1;
+            g_scaleNow.store(s1, std::memory_order_relaxed);
             l.showUntil = now + 1.0;
+            g_scaleShownAt = now;
             // (in hundredths: printf follows the thread's rounding mode, and the game's threads run with truncation)
             const long c = std::lround(s1 * 100.0f);
             std::fprintf(stderr, "[vr-scale] %ld.%02ld (%s, about %.3f %.3f %.3f, offset %.3f %.3f %.3f)\n", c / 100, c % 100, why, pivot[0], pivot[1], pivot[2], l.off[0], l.off[1],
@@ -257,6 +277,32 @@ namespace native_vr
             const float n = dir > 0 ? std::floor(t + 1e-3f) + 1.0f : std::ceil(t - 1e-3f) - 1.0f;
             return std::clamp(n / 10.0f, 1.0f, 4.0f);
         }
+        // near1: the near view's distance, 0.25 m a step onto the quarters, kept in 0.5 to 8 m
+        void setNearDistance(float d1, double now, const char *why)
+        {
+            d1 = std::clamp(d1, 0.5f, 8.0f);
+            g_nearShowUntil = now + 1.0;
+            g_nearShownAt = now;
+            if (d1 == g_nearD.load(std::memory_order_relaxed))
+                return;
+            g_nearD.store(d1, std::memory_order_relaxed);
+            const long c = std::lround(d1 * 100.0f); // (in hundredths, as the scale's)
+            std::fprintf(stderr, "[vr-near] %ld.%02ld (%s)\n", c / 100, c % 100, why);
+        }
+        float nearStep(float d, int dir)
+        {
+            const float t = d * 4.0f;
+            const float n = dir > 0 ? std::floor(t + 1e-3f) + 1.0f : std::ceil(t - 1e-3f) - 1.0f;
+            return std::clamp(n / 4.0f, 0.5f, 8.0f);
+        }
+    }
+
+    float nearDistance() { return g_nearD.load(std::memory_order_relaxed); }
+    float eyeHeight() { return g_eyeH.load(std::memory_order_relaxed); }
+    bool nearOn()
+    {
+        static const bool on = enabled() && settings().nearView;
+        return on;
     }
 
     float liveScale(float offset[3])
@@ -270,6 +316,16 @@ namespace native_vr
     bool scaleLabel(double now, char out[8])
     {
         const LiveScale &l = scaleState();
+        if (now < g_nearShowUntil && (g_nearShownAt >= g_scaleShownAt || !(now < l.showUntil)))
+        {
+            // near1: the distance ("2.0 m", "2.25 m")
+            const long c = std::lround(g_nearD.load(std::memory_order_relaxed) * 100.0f);
+            if (c % 10 == 0)
+                std::snprintf(out, 8, "%ld.%ld m", c / 100, c / 10 % 10);
+            else
+                std::snprintf(out, 8, "%ld.%02ld m", c / 100, c % 100);
+            return true;
+        }
         if (!(now < l.showUntil))
             return false;
         const long c = std::lround(l.s * 100.0f); // (in hundredths, as the log)
@@ -303,9 +359,11 @@ namespace native_vr
         std::mutex g_camMutex;
         FrameCamera g_cam;
     }
-    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv, float dt)
+    void noteFrameCamera(const float clip[16], const float view[16], float bars, uint64_t gameFrame, const float *wideInv, float dt, const float *wideT)
     {
         std::lock_guard<std::mutex> lock(g_camMutex);
+        for (int i = 0; i < 3; ++i)
+            g_cam.wideT[i] = wideInv && wideT ? wideT[i] : 0.0f;
         std::memcpy(g_cam.clip, clip, sizeof(g_cam.clip));
         std::memcpy(g_cam.view, view, sizeof(g_cam.view));
         g_cam.bars = bars;
@@ -557,7 +615,9 @@ namespace native_vr
                 for (int c = 0; c < 3; ++c)
                     iq[r * 3 + c] = inv[r * 3] * Q[c] + inv[r * 3 + 1] * Q[3 + c] + inv[r * 3 + 2] * Q[6 + c];
             std::memcpy(in.inv, iq, sizeof(iq));
+            std::memcpy(in.wideT, cam.wideT, sizeof(in.wideT)); // near1: the culling camera stood at the shown camera
         }
+        in.scale = cam.smoothed ? cam.viewScale : 0.0f;
         in.ok = true;
         if (cam.smoothed)
             shownShift(cam, in); // cam1: the eyes stand at the calmer camera
@@ -645,6 +705,7 @@ namespace native_vr
         std::memcpy(g_cam.rawPos, raw.pos, sizeof(g_cam.rawPos));
         std::memcpy(g_cam.rawFwd, raw.fwd, sizeof(g_cam.rawFwd));
         g_cam.cut = shown.on ? shown.cut : kCutNone;
+        g_cam.viewScale = shown.on ? shown.scale : 0.0f;
         g_cam.hasPlayer = player != nullptr;
         if (player)
             std::memcpy(g_cam.player, player, sizeof(g_cam.player));
@@ -837,6 +898,205 @@ namespace native_vr
         return out;
     }
 
+    namespace
+    {
+        // The world scale a frame's eyes use: the near view's own (offset 0), else the live one and its offset.
+        float frameScale(const Intrinsics &in, float off[3])
+        {
+            if (in.scale > 0.0f)
+            {
+                off[0] = off[1] = off[2] = 0.0f;
+                return in.scale;
+            }
+            return liveScale(off);
+        }
+    }
+
+    // ---------------------------------------------------------------- the near view (near1, game thread)
+    namespace
+    {
+        struct Near
+        {
+            bool valid = false;
+            uint64_t key = ~0ull;
+            Shown last;
+            float rawA[3] = {};       // the last anchor taken (its foot point: the soles, or Agro's ground)
+            float aP[3] = {}, aV[3] = {}; // the low-passed anchor and the low-pass's speed estimate (across the ground)
+            float floor = 0.0f;       // the low-passed floor (the up axis' coordinate)
+            float oP[3] = {};         // a glide's offset (shown - low-passed) at its start
+            float glideT = -1.0f;
+            bool riding = false;
+            int held = 0;             // frames a far-off anchor has been held back
+            int missing = 0;          // frames without an anchor the view has held
+            float dEff = -1.0f;       // the distance in use (game units)
+            float extra = 0.0f;       // riding: the further step back behind Agro, eased (game units)
+            uint64_t steps = 0, fades = 0, glides = 0, heldN = 0, limited = 0;
+        };
+        Near g_nr;
+        constexpr float kGlide = 0.5f; // s: a mount, a dismount or a short jump of the anchor glides in over this
+    }
+
+    Shown nearView(uint64_t key, const Shown &calm, const CamPose &raw, const float *anchor, bool riding, float dt, bool gameplay)
+    {
+        Near &m = g_nr;
+        const Settings &s = settings();
+        if (!nearOn() || !gameplay)
+        {
+            m = Near{};
+            m.key = key;
+            return calm;
+        }
+        if (m.valid && key == m.key)
+            return m.last;
+        // no anchor (or one far from the game's camera: not him) for a moment: the view holds; for longer it goes back to
+        // the camera, under a fade
+        const bool far = anchor && (anchor[0] - raw.pos[0]) * (anchor[0] - raw.pos[0]) + (anchor[1] - raw.pos[1]) * (anchor[1] - raw.pos[1]) +
+                                           (anchor[2] - raw.pos[2]) * (anchor[2] - raw.pos[2]) > 40.0f * 40.0f;
+        if (!anchor || far)
+        {
+            m.key = key;
+            if (m.valid && ++m.missing <= 30)
+            {
+                m.last.cut = kCutNone;
+                return m.last;
+            }
+            const bool was = m.valid;
+            m = Near{};
+            m.key = key;
+            Shown out = calm;
+            if (was)
+                out.cut = kCutFade;
+            return out;
+        }
+        m.missing = 0;
+        m.key = key;
+        int e1, e2;
+        horizAxes(e1, e2);
+        const int ua = 3 - e1 - e2;
+        const float upS = (g_upAxis.load(std::memory_order_relaxed) & 1) ? -1.0f : 1.0f;
+        // the heading: the calmer camera's (the game's levelled camera with it off), laid flat
+        const CamPose &hp = calm.on ? calm.pose : raw;
+        float f[3] = {hp.fwd[0], hp.fwd[1], hp.fwd[2]};
+        f[ua] = 0.0f;
+        const float fn = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+        if (fn < 1e-4f)
+            return calm;
+        for (float &v : f)
+            v /= fn;
+        if (!(dt > 0.001f && dt < 0.25f))
+            dt = 1.0f / 60.0f;
+        const float scale = std::max(0.1f, g_scaleNow.load(std::memory_order_relaxed));
+        // the foot point: Wander's place is 0.75 units over his soles (cam1's body measure); riding, Agro's is
+        // ride_ground over the ground he stands on
+        float a[3] = {anchor[0], anchor[1], anchor[2]};
+        a[ua] -= upS * (riding ? s.rideGround : 0.75f);
+        int cut = calm.on ? calm.cut : kCutNone;
+        ++m.steps;
+        bool reset = !m.valid || cut == kCutFade;
+        if (!m.valid)
+            cut = kCutFade; // (from the camera's place to his: under black)
+        if (m.valid && !reset)
+        {
+            const float d = std::sqrt((a[0] - m.rawA[0]) * (a[0] - m.rawA[0]) + (a[1] - m.rawA[1]) * (a[1] - m.rawA[1]) + (a[2] - m.rawA[2]) * (a[2] - m.rawA[2]));
+            if (d > 3.0f)
+            {
+                // far off its last place in one frame: a stray frame's value (the player's place reads near the
+                // world's origin now and then) is held back; one that stays is a real move, under a fade
+                if (++m.held <= 8)
+                {
+                    ++m.heldN;
+                    std::memcpy(a, m.rawA, sizeof(a));
+                }
+                else
+                    reset = true, cut = kCutFade, ++m.fades;
+            }
+            else
+            {
+                m.held = 0;
+                if (riding != m.riding || d > 0.5f)
+                {
+                    // mounting, dismounting, a short jump of the anchor: what's on show glides over to it
+                    const float k0 = m.glideT < 0.0f ? 0.0f : 1.0f - [](float u) { return u * u * (3.0f - 2.0f * u); }(std::min(1.0f, m.glideT / kGlide));
+                    float shown[3];
+                    for (int j = 0; j < 3; ++j)
+                        shown[j] = (j == ua ? m.floor : m.aP[j]) + m.oP[j] * k0;
+                    for (int j = 0; j < 3; ++j)
+                        m.oP[j] = shown[j] - a[j], m.aP[j] = a[j], m.aV[j] = 0.0f;
+                    m.floor = a[ua];
+                    m.glideT = 0.0f;
+                    ++m.glides;
+                }
+            }
+        }
+        m.riding = riding;
+        if (reset)
+        {
+            std::memcpy(m.aP, a, sizeof(m.aP));
+            std::memset(m.aV, 0, sizeof(m.aV));
+            std::memset(m.oP, 0, sizeof(m.oP));
+            m.floor = a[ua];
+            m.glideT = -1.0f;
+            m.held = 0;
+            m.dEff = -1.0f;
+            m.valid = true;
+        }
+        else
+        {
+            // across the ground: the calmer camera's speed-adaptive low-pass (slow drift damped, travel not held back);
+            // the floor: a plain slow low-pass, so a jump barely lifts the wearer and slopes and climbs still carry them
+            const float ad = lowpassAlpha(1.0f, dt);
+            float sp = 0.0f;
+            for (int k : {e1, e2})
+            {
+                m.aV[k] += ad * ((a[k] - m.aP[k]) / dt - m.aV[k]);
+                sp += m.aV[k] * m.aV[k];
+            }
+            const float al = lowpassAlpha(s.anchorHz + s.anchorBeta * std::sqrt(sp), dt);
+            for (int k : {e1, e2})
+                m.aP[k] += al * (a[k] - m.aP[k]);
+            m.floor += lowpassAlpha(s.floorHz, dt) * (a[ua] - m.floor);
+            if (m.glideT >= 0.0f && (m.glideT += dt) >= kGlide)
+                m.glideT = -1.0f;
+        }
+        std::memcpy(m.rawA, a, sizeof(m.rawA));
+        const float k1 = m.glideT < 0.0f ? 0.0f : 1.0f - [](float u) { return u * u * (3.0f - 2.0f * u); }(std::min(1.0f, m.glideT / kGlide));
+        float A[3];
+        for (int j = 0; j < 3; ++j)
+            A[j] = (j == ua ? m.floor : m.aP[j]) + m.oP[j] * k1;
+        // the distance: metres over the scale, never further back than the game camera is behind the anchor along the
+        // heading (the game keeps its camera out of the walls, so the line between them is clear); in fast, out slowly
+        // riding, behind the horse rather than inside him: Agro's +0x170 is mid-body, so the view steps back by his half
+        // length, eased in and out over about half a second as he's mounted and left
+        m.extra = reset ? (riding ? s.rideBack : 0.0f) : m.extra + lowpassAlpha(1.5f, dt) * ((riding ? s.rideBack : 0.0f) - m.extra);
+        const float want0 = g_nearD.load(std::memory_order_relaxed) / scale + m.extra;
+        const float back = (A[e1] - raw.pos[e1]) * f[e1] + (A[e2] - raw.pos[e2]) * f[e2];
+        const float want = std::min(want0, std::max(0.2f, back));
+        if (want < want0)
+            ++m.limited;
+        if (m.dEff < 0.0f)
+            m.dEff = want;
+        else
+            m.dEff += lowpassAlpha(want < m.dEff ? 8.0f : 1.5f, dt) * (want - m.dEff);
+        Shown out;
+        out.on = true;
+        out.cut = cut;
+        out.scale = scale;
+        for (int j = 0; j < 3; ++j)
+            out.pose.pos[j] = A[j] - f[j] * m.dEff;
+        out.pose.pos[ua] += upS * g_eyeH.load(std::memory_order_relaxed) / scale;
+        std::memcpy(out.pose.fwd, f, sizeof(f));
+        m.last = out;
+        static const int every = std::max(1, std::atoi(env("SOTC_VR_NEAR_LOG") ? env("SOTC_VR_NEAR_LOG") : "1800"));
+        if (m.steps == 1 || m.steps % static_cast<uint64_t>(every) == 0u)
+            std::fprintf(stderr,
+                         "[vr-near] step %llu: %s, anchor %.3f %.3f %.3f floor %.3f, distance %.3f units (want %.3f, camera %.3f back), eyes %.3f units up "
+                         "(%.2f m at %.2f), glides %llu, fades %llu, held %llu, limited %llu\n",
+                         static_cast<unsigned long long>(m.steps), riding ? "riding" : "on foot", A[0], A[1], A[2], m.floor, m.dEff, want0, back,
+                         g_eyeH.load(std::memory_order_relaxed) / scale, g_eyeH.load(std::memory_order_relaxed), scale, static_cast<unsigned long long>(m.glides),
+                         static_cast<unsigned long long>(m.fades), static_cast<unsigned long long>(m.heldN), static_cast<unsigned long long>(m.limited));
+        return out;
+    }
+
     void eyeMatrix(const Intrinsics &in, const View &eye, int side, EyeMode mode, float G[16])
     {
         std::memset(G, 0, sizeof(float) * 16);
@@ -859,7 +1119,7 @@ namespace native_vr
         // Gameplay: canonical camera -> the levelled game camera frame (the play space, scaled) -> the eye.
         // (int1: the scale and its offset live, as the wearer sets them)
         float off[3];
-        const float ws = liveScale(off);
+        const float ws = frameScale(in, off);
         float T[16] = {};
         // eye space = R^T (worldScale x level x q + offset - eyePos)
         float R[9]; // the eye's rotation, rows = its axes in the play space
@@ -917,6 +1177,9 @@ namespace native_vr
             CM[c * 4 + 2] = in.inv[6] * qx + in.inv[7] * qy + in.inv[8] * qw;
             CM[c * 4 + 3] = c == 3 ? 1.0f : 0.0f;
         }
+        // near1: the draws were culled from the shown camera's place: their fold gives the point less wideT (a
+        // vertex's w is 1, so it's column 3's)
+        CM[12] += in.wideT[0], CM[13] += in.wideT[1], CM[14] += in.wideT[2];
         mul4(G, CM, out);
     }
 
@@ -952,7 +1215,7 @@ namespace native_vr
             std::memcpy(cinv, t, sizeof(t));
         }
         float off[3];
-        const float ws = liveScale(off);
+        const float ws = frameScale(in, off);
         const float qi[4] = {-eye.quat[0], -eye.quat[1], -eye.quat[2], eye.quat[3]};
         const float tl = std::tan(eye.fov[0]), tr = std::tan(eye.fov[1]), tu = std::tan(eye.fov[2]), td = std::tan(eye.fov[3]);
         std::vector<double> err[2];
@@ -976,7 +1239,7 @@ namespace native_vr
                 wp[r] /= wp[3];
             float pc[3];
             for (int r = 0; r < 3; ++r)
-                pc[r] = (cam.view[r] * wp[0] + cam.view[4 + r] * wp[1] + cam.view[8 + r] * wp[2] + cam.view[12 + r]) * in.sign[r];
+                pc[r] = (cam.view[r] * wp[0] + cam.view[4 + r] * wp[1] + cam.view[8 + r] * wp[2] + cam.view[12 + r]) * in.sign[r] + in.wideT[r]; // (near1)
             float pl[3], pp[3];
             for (int r = 0; r < 3; ++r)
                 pl[r] = in.level[r * 3] * pc[0] + in.level[r * 3 + 1] * pc[1] + in.level[r * 3 + 2] * pc[2];
@@ -1032,7 +1295,7 @@ namespace native_vr
         if (!invert3(V3, Vi))
             return false;
         float off[3];
-        const float s = liveScale(off);
+        const float s = frameScale(in, off);
         // (cam1: out of the shown camera's frame first: levelled = shR^T (play / s - shT); int1: the offset off first)
         auto unshift = [&](const float p[3], bool point, float o[3])
         {
@@ -1239,6 +1502,7 @@ namespace native_vr
             XrAction up = XR_NULL_HANDLE, down = XR_NULL_HANDLE, left = XR_NULL_HANDLE, right = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
             XrAction grip = XR_NULL_HANDLE; // int1: the left grip, the world scale's modifier (the game has no use for it)
             bool gripBound = false;
+            bool gripRightBound = false;    // near1: the right grip too, the near view's distance modifier
             bool attached = false;
             double attachedAt = -1;
             bool profilesLogged = false;
@@ -1265,6 +1529,7 @@ namespace native_vr
             XrSystemId system = XR_NULL_SYSTEM_ID;
             XrSession session = XR_NULL_HANDLE;
             XrSpace local = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+            XrSpace stage = XR_NULL_HANDLE; // near1: the floor, for the wearer's eye height
             std::atomic<int> state{XR_SESSION_STATE_UNKNOWN};
             std::atomic<bool> running{false}, quit{false}, exists{false};
             bool hasRefresh = false, hasFrameProfile = false;
@@ -1422,7 +1687,7 @@ namespace native_vr
                               makeAction(g_act.menu, "start", "Start", B, false) && makeAction(g_act.view, "select", "Select (Hold to Recentre)", B, false) &&
                               makeAction(g_act.up, "dpad_up", "D-Pad Up", B, false) && makeAction(g_act.down, "dpad_down", "D-Pad Down", B, false) &&
                               makeAction(g_act.left, "dpad_left", "D-Pad Left", B, false) && makeAction(g_act.right, "dpad_right", "D-Pad Right", B, false) &&
-                              makeAction(g_act.grip, "grip", "Grip (Hold for World Scale)", F, true);
+                              makeAction(g_act.grip, "grip", "Grips (Hold Left for World Scale, Right for Distance)", F, true);
             if (!made)
             {
                 std::fprintf(stderr, "[openxr] controller actions unavailable (an action wasn't made)\n");
@@ -1444,10 +1709,15 @@ namespace native_vr
             auto clicks = binds;
             clicks.push_back({g_act.stickClick, "/user/hand/left/input/thumbstick/click"});
             clicks.push_back({g_act.stickClick, "/user/hand/right/input/thumbstick/click"});
-            // int1: the left grip (squeeze/value, a float on the Frame profile) first; without it if the profile refuses
+            // int1: the left grip (squeeze/value, a float on the Frame profile) first; without it if the profile refuses.
+            // near1: both grips first (the right one is the near view's distance), then the left alone.
             auto gripped = clicks;
             gripped.push_back({g_act.grip, "/user/hand/left/input/squeeze/value"});
-            g_act.gripBound = suggest(gripped, "with the stick clicks and the left grip");
+            auto both = gripped;
+            both.push_back({g_act.grip, "/user/hand/right/input/squeeze/value"});
+            g_act.gripBound = g_act.gripRightBound = suggest(both, "with the stick clicks and both grips");
+            if (!g_act.gripBound)
+                g_act.gripBound = suggest(gripped, "with the stick clicks and the left grip");
             if (!g_act.gripBound && !suggest(clicks, "with the stick clicks") && !suggest(binds, "without the stick clicks"))
             {
                 std::fprintf(stderr, "[openxr] controller actions unavailable (the Frame profile refused)\n");
@@ -1498,6 +1768,10 @@ namespace native_vr
             int scaleDir = 0;
             double scaleNext = 0;
             bool rightHeld = false; // the right stick kept from the game until it's back near the middle
+            // near1: the near view's distance (right grip held, right stick up / down)
+            bool gripR = false;
+            int nearDir = 0;
+            double nearNext = 0;
         } g_pl;
         float g_scalePivot[3] = {0, 0, 0}; // the eyes' middle this frame (play space), set before readPad
 
@@ -1598,7 +1872,28 @@ namespace native_vr
                 }
                 else
                     g_pl.scaleDir = 0;
-                if (g_pl.rightHeld && !g_pl.grip && rx * rx + ry * ry < 0.09f)
+                // near1: the near view's distance, live. Right grip held (and not the left): the right stick up brings
+                // the view 0.25 m closer to Wander, down takes it 0.25 m further back (again every 0.2 s after 0.45 s
+                // held); the stick doesn't reach the game meanwhile.
+                const float gr = g_act.gripRightBound && live && nearOn() ? scalar(g_act.grip, 1) : 0.0f;
+                g_pl.gripR = g_pl.gripR ? gr > 0.4f : gr > 0.7f;
+                if (g_pl.gripR && !g_pl.grip)
+                {
+                    g_pl.rightHeld = true;
+                    const int dir = ry > 0.6f ? 1 : ry < -0.6f ? -1 : 0;
+                    if (dir && (dir != g_pl.nearDir || now >= g_pl.nearNext))
+                    {
+                        g_pl.nearNext = now + (dir != g_pl.nearDir ? 0.45 : 0.2);
+                        setNearDistance(nearStep(g_nearD.load(std::memory_order_relaxed), -dir), now, "right grip and the right stick");
+                        haptic(1, 0.25f, 0.02);
+                    }
+                    g_pl.nearDir = dir;
+                    if (dir || std::fabs(ry) > 0.3f)
+                        g_nearShowUntil = std::max(g_nearShowUntil, now + 1.0); // (shown while it's being changed)
+                }
+                else
+                    g_pl.nearDir = 0;
+                if (g_pl.rightHeld && !g_pl.grip && !g_pl.gripR && rx * rx + ry * ry < 0.09f)
                     g_pl.rightHeld = false;
                 if (g_pl.rightHeld)
                     axes[2] = axes[3] = 0.0f;
@@ -2443,6 +2738,9 @@ namespace native_vr
             return false;
         rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
         ok(a.xrCreateReferenceSpace(x.session, &rs, &x.view), "VIEW space");
+        rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE; // near1: the floor (the wearer's eye height)
+        if (!ok(a.xrCreateReferenceSpace(x.session, &rs, &x.stage), "STAGE space"))
+            x.stage = XR_NULL_HANDLE;
         // Eye size: square images at eye_size (1440 by default: Measured in docs/VR_ARCHITECTURE.md), clamped.
         uint32_t vc = 0;
         a.xrEnumerateViewConfigurationViews(x.instance, x.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &vc, nullptr);
@@ -3075,6 +3373,31 @@ namespace native_vr
             x.recentred = true;
             f.recentred = true;
             std::fprintf(stderr, "[vr] recentred: yaw %.1f deg, head at %.3f %.3f %.3f\n", x.yaw0 * 180.0 / kPi, headP[0], headP[1], headP[2]);
+            {
+                // near1: the wearer's eye height, which the near view stands them at over Wander's ground: eye_height if
+                // set; the head over the floor (STAGE) when the runtime knows it and it's a person's (0.9 to 2.2 m);
+                // else 1.6 m. A forced run's synthetic head stands 1.5 m up on its neck: its own height.
+                float h = s.eyeHeight;
+                const char *how = "eye_height";
+                if (!(h > 0.0f) && s.forceRender)
+                    h = headP[1], how = "the synthetic head";
+                if (!(h > 0.0f) && x.stage && f.submit)
+                {
+                    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+                    if (XR_SUCCEEDED(a.xrLocateSpace(x.view, x.stage, f.displayTime, &loc)) && (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
+                    {
+                        const float y = loc.pose.position.y;
+                        if (y >= 0.9f && y <= 2.2f)
+                            h = y, how = "the headset over the floor";
+                        else
+                            std::fprintf(stderr, "[vr-near] the headset reads %.2f m over the floor: not taken\n", y);
+                    }
+                }
+                if (!(h > 0.0f))
+                    h = 1.6f, how = "the default";
+                g_eyeH.store(h, std::memory_order_relaxed);
+                std::fprintf(stderr, "[vr-near] eye height %.2f m (%s)\n", h, how);
+            }
             LiveScale &ls = scaleState(); // (the eyes back at the shown camera: the live scale's offset goes)
             ls.off[0] = ls.off[1] = ls.off[2] = 0.0f;
         }
@@ -3147,6 +3470,28 @@ namespace native_vr
                         ++next;
                         setScale(v, g_scalePivot, now, "SOTC_VR_DIAG_SCALE");
                         scaleState().showUntil = now + 1.0;
+                    }
+                    p = *e == ',' ? e + 1 : e;
+                }
+            }
+        if (s.forceRender && located && x.t0 >= 0)
+            if (const char *list = env("SOTC_VR_DIAG_NEAR"))
+            {
+                // near1, a forced run: "<s>:<metres>,..." the near view's distance set at those seconds into the eye loop,
+                // the same way the control sets it
+                static size_t next = 0;
+                const char *p = list;
+                for (size_t k = 0; *p; ++k)
+                {
+                    char *e = nullptr;
+                    const double at = std::strtod(p, &e);
+                    if (e == p || *e != ':')
+                        break;
+                    const float v = static_cast<float>(std::strtod(e + 1, &e));
+                    if (k == next && now - x.t0 >= at)
+                    {
+                        ++next;
+                        setNearDistance(v, now, "SOTC_VR_DIAG_NEAR");
                     }
                     p = *e == ',' ? e + 1 : e;
                 }
@@ -3361,6 +3706,8 @@ namespace native_vr
             a.xrDestroyActionSet(g_act.set), g_act = Actions{};
         if (x.view)
             a.xrDestroySpace(x.view), x.view = XR_NULL_HANDLE;
+        if (x.stage)
+            a.xrDestroySpace(x.stage), x.stage = XR_NULL_HANDLE;
         if (x.local)
             a.xrDestroySpace(x.local), x.local = XR_NULL_HANDLE;
         if (x.session)
@@ -3420,7 +3767,7 @@ namespace native_vr
 namespace native_vr
 {
     bool enabled() { return false; }
-    void noteFrameCamera(const float *, const float *, float, uint64_t, const float *, float) {}
+    void noteFrameCamera(const float *, const float *, float, uint64_t, const float *, float, const float *) {}
     bool paceOn() { return false; }
     bool cullView(float *, float *) { return false; }
     void noteGameFrame(double, bool) {}
