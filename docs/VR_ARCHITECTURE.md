@@ -6,8 +6,9 @@ chronology and the run notes go in docs/STEAM_FRAME.md.
 
 ## The probe facts
 
-- Simulation: the game's own variable-step loop, released on guest VBlanks up to 60 Hz. The host loop runs at 60.
-  Nothing here changes that: the game doesn't know about the headset.
+- Simulation: the game's own variable-step loop, released on guest VBlanks. Flat, those come at 60 Hz. In the VR title
+  the eye loop posts one every display frame (round 8, below), so the game makes a frame per display frame. Its step
+  is the EE clock between frame starts either way, so it doesn't know about the headset.
 - Units: metres (the decomp notes measure 0.01 units as a centimetre, and Wander is "from behind at a metre").
   `world_scale` 1 is life size.
 - Camera: the camera context (`*(0x122A8F0 + 4 * *0x118FE4C)`) has the view matrix at +0x1A0 (world to camera) and
@@ -230,7 +231,8 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_HEAD_PATH` | 0 | the scripted head (30 s cycle: still, smooth turns, sharp turns) |
 | `SOTC_VR_DIAG_YAW`, `_PITCH`, `_YAW_LIST` | 0 | a fixed synthetic head, or yaws in turn (`0,45,90:6` six seconds each) |
 | `SOTC_VR_DUMP_EVERY`, `SOTC_VR_DUMP_DIR` | off | both eye images and the HUD as PPMs every n eye frames |
-| `SOTC_VR_STEADY` | off | the steadiness measure, a line per displayed frame |
+| `SOTC_VR_STEADY` | off | the steadiness measure, a line per displayed frame, and the cadence log's C lines (round 8) |
+| `SOTC_VR_PACE` | 1 (launcher) | a guest VBlank every display frame, so a game frame per display frame; 0 the game's own 60 Hz (round 8) |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
@@ -1267,6 +1269,96 @@ E3, E4).
   for a few faint pixels in the field. Drawing it only when its draws change would need a reliable way to tell a
   texture's contents changed; not done.
 
+## The game paced to the display (round 8, 2026-11-30)
+
+Worn at 72 Hz (the round 7 package): "a constant judder during gameplay, cutscenes are fine, like 1 degree sideways,
+head turning is fine". The worn log had 71.8 to 72.0 eye frames a second, nothing missed, and 59.5 to 59.9 new game
+frames a second. The eye loop redraws the newest game frame every display frame with a fresh head pose, so at 72 Hz
+five game frames in six are shown once and one twice. SotC's third-person camera is moving nearly all the time, so
+the world it carries stepped forward unevenly at 12 Hz against a still head. The steadiness measure couldn't see it:
+it scores static points against the camera each frame was drawn with, and that's right in every frame. What's wrong
+is when the camera's motion is shown.
+
+### The measure
+
+Each displayed gameplay frame writes a C line beside its S line in the steadiness file: the head (the eyes' middle)
+and the levelled game camera in the game's world as the eyes show it (the head's play-space pose taken back through
+the levelling, the camera's sense and its view), the game frame shown and the game's step. `tools/steam_frame/vr_cadence.py`
+takes three consecutive display frames at a time: the shown pose's speed in each step, how much it changes from one
+step to the next, and the middle frame's distance from halfway between its neighbours (the judder, also given as how
+far a point 3 m away jumps). It splits them by head speed (from the S lines) and by the camera's speed. A camera
+that moves smoothly and is shown evenly has the same speed every display frame and no judder. It also checks the
+game camera at its own rate (one sample per new game frame, over the game's step), to tell game camera noise from
+the cadence.
+
+Forced runs, the route with the ride, the scripted head (30 s: still, smooth turns, sharp turns), 1600 eyes and the
+1024 sky as worn. A forced run's own clock gives 68.6 eye frames a second here, not 72, so A0's beat is 60 on 68.6:
+one repeat in seven or eight instead of one in six. Head still:
+
+| Run | Camera | Display frames | Speed change frame to frame (turn, move) | A point 3 m off jumps, mean / 95th (deg) | Repeated frames while it moves |
+| --- | --- | --- | --- | --- | --- |
+| A0, `SOTC_VR_PACE=0` (as worn) | moving (27 deg/s, 3.9 m/s) | 1 485 | 78%, 70% | 0.37 / 0.98 | 13.5% |
+| A0 | slow | 2 840 | 116%, 64% | 0.03 / 0.12 | 8.7% |
+| B2, paced | moving (24 deg/s, 2.2 m/s) | 4 479 | 27%, 20% | 0.15 / 0.09 | 0.4% |
+| B2 | slow | 1 876 | 66%, 25% | 0.02 / 0.04 | 0.1% |
+
+The means carry a few cuts, where the camera jumps to a new spot (45 degrees in both), so read the 95th. Turning the
+head with the camera moving: A0 0.33 / 0.98, B2 0.12 / 0.23. The 0.98 degrees at the 95th as worn is the "1 degree
+sideways" the wearer saw. Most of it is the camera's sideways travel (41 mm at the 95th in A0, 3 mm in B2), the rest
+its turn.
+
+The game camera at its own rate is fairly smooth in both: its speed changes 5 to 6% from one game frame to the next
+while it moves, 15 to 20% while it turns (the game's step goes 13.5 / 14.0 ms paced and 15.7 to 17.0 ms flat, as the
+EE clock catches up with the host's). So it wasn't camera shake the flat game hid, and nothing points at the head
+pose or the levelling: the judder followed the repeated frames and went with them.
+
+### The fix
+
+The game makes a frame per guest VBlank at most: its GP thread releases the next frame at a VBlank once the last one
+has ended, and its step is the EE clock between frame starts (decomp.md, round 10). So the VR title gives it a VBlank
+per display frame:
+
+- `native_vr::beginFrame` posts a guest VBlank right after the frame's wait (`EeScheduler::postEvent`, a
+  `VBlankStart` marked as the display's). The game frame it releases has the whole display period to be made and is
+  picked up at the next display frame. The 60 Hz VBlank keeps its time and stands by while display VBlanks come
+  (one within 50 ms, and only while the display runs faster than 60 Hz). It fires again when they stop (no session,
+  a stall).
+- The VBlank thread (t8) turns at every VBlank, but its 60 Hz work stays at 60 a second. One 60 Hz grid over every
+  VBlank says how many 60 Hz ticks each owes (each tick goes to the display VBlank nearest it). `tickProcSound`'s hook
+  skips the sound engine's tick and takes back the turn's VBlank counts (`*0x1e1314`, the count getVIntrCnt and the
+  cutscenes run on, and `*0x1e133c`) on a turn that owes none, and does two after a long display frame. The pads'
+  tick runs every turn, so there are as many pad reads as frames or more, as on the PS2.
+- Everything else is the game's own. Its step is the time between frame starts, as at 60.
+
+In B0 the grid allowed one tick per VBlank, and the counts came out at 57.7 a second: a forced run's eye loop stalls
+about 100 ms every couple of seconds when the runtime's real frame comes round in standby. Owing the ticks and paying
+two a turn (B2) gives 59.94 to 60.07 a second in every 10 s window, and the sound ticks the same.
+
+Regression checks (A0 the old 60, B2 paced, the same route; the paced runs' input script scaled to their VBlank rate):
+
+| Check | A0 | B2 |
+| --- | --- | --- |
+| A new game frame in the display frames (gameplay) | 84.4% | 99.4% |
+| Eye frames a second, 21 / 22 windows (ride windows) | 68.6 to 68.7 (68.6) | 68.6 to 68.7 (68.6) |
+| GPU span mean / max | 11.7 / 12.7 ms | 11.8 / 13.4 ms |
+| Game thread a frame | 4.47 ms | 4.22 ms |
+| Game time over wall time in gameplay | 0.9831 | 0.9830 |
+| The VBlank count and the sound ticks | 60.0/s | 59.94 to 60.07/s |
+| The opening cutscene's bars going, gameplay (wall time from boot) | 32.65 s, 33.81 s | 32.62 s, 33.74 s |
+| The second cutscene's bars going, gameplay | 107.46 s, 108.78 s | 107.34 s, 108.62 s |
+| Steadiness still / turning / fast (mean / 95th / max, deg) | 0.026 / 0.034 / 0.121, 0.029 / 0.061 / 0.409, 0.026 / 0.036 / 0.096 | 0.024 / 0.033 / 0.108, 0.029 / 0.063 / 0.371, 0.025 / 0.034 / 0.101 |
+
+The route reaches Agro and rides in both. The paths differ in the details, as they do between any two runs (round
+10: the walk is chaotic in frame timing). The game time against wall time is the same 0.983 in both: that's the EE
+clock's catch-up lag, flat or paced. The HUD and the cinema are drawn once per game frame as before, so now once per
+display frame; the GPU's worst window went from 12.7 to 13.4 ms, under the 14.6 ms period, and every ride window
+held. Recentring, the pause menu and the focus hold don't touch the pace: while the game holds unfocused it waits in
+its hand-over and the VBlank thread ticks on at 60 as before.
+
+The pixel check, paced (K1, `SOTC_VK=check` every 900th stereo frame with the launcher's defaults): 2 273 passes in
+61 frames (623 stereo passes, 631 HUD, 1 019 cinema), each 0 (2 145) or 1 LSB (128), none over.
+
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1305,4 +1397,5 @@ E3, E4).
 | The sky image without the colour clear under it | sharp1 | 0 pixels differ in the gameplay A/B dumps (A1, A1b) | |
 | The soft shadow's darkening over the volumes' square | sharp1 | at most 1 level in up to 0.06% of pixels (A1b) | |
 | The sharper sky (`SOTC_VR_SKY`, off) | sharp1 | A/B crops at the eye size, 1024 and 512 (A2, A3, A4); 1600 holds the ride with 1024 (E2, E3) | |
+| The game paced to the display (`SOTC_VR_PACE`, on) | judder1 | 99.4% of display frames a new game frame, the 95th percentile jump with the camera moving 0.98 to 0.09 degrees, the 60 Hz work at 60.0/s, cutscenes at the same times (A0, B2) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

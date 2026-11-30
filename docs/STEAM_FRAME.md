@@ -342,3 +342,18 @@ background pass's own picture instead: `eye` at no cost, or `1024`, which draws 
 those are the launcher's defaults now (`SOTC_VR_SKY=0` and `SOTC_VR_EYE_SIZE=1440` in diag.env for the old look).
 The final package is `~/build/sotc-frame/package-sharp1-final`, celosia md5 71cf1185ac86277d75afaad357f05ece,
 built clean from dff2459. Pictures and numbers: docs/VR_ARCHITECTURE.md (round 7).
+
+## VR round 8: the judder in gameplay (2026-11-30)
+
+Worn at 72 Hz there was a constant small sideways vibration in gameplay, not in cutscenes, with head turns fine. The
+game makes 60 frames a second and the eyes redraw the newest one every display frame with a fresh head pose, so at
+72 Hz five game frames in six are shown once and one twice. The game camera almost never stops in SotC, so its motion
+stepped unevenly at 12 Hz against the head. A new measure (the steadiness file's C lines, `tools/steam_frame/vr_cadence.py`)
+sees it at once: with the head still and the camera moving, 13.5% of display frames repeated and a point 3 m off
+jumped 0.98 degrees at the 95th percentile.
+
+The fix paces the game to the display. The eye loop posts a guest VBlank every display frame (`SOTC_VR_PACE`, on in
+the launcher, 0 in diag.env for the old 60), so the game releases a frame per display frame, and the VBlank thread's
+60 Hz work (the cutscenes' clock, the sound engine's tick) stays at 60 a second. Paced, 99.4% of display frames show
+a new game frame and the 95th percentile jump is 0.09 degrees. The ride still holds the ceiling at 1600. Numbers and
+checks: docs/VR_ARCHITECTURE.md (round 8).
