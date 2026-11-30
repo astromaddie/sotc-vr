@@ -132,6 +132,30 @@ def main():
             if jumps:
                 med = float(np.median([j for j, *_ in jumps]))
                 print(f"  median {med:.5f} m")
+            # vib3: which game frame's wide inverse the draws were made with. Each frame's draws are mapped back with the
+            # inverse handed over L frames before; the right pairing leaves a static mesh's game clip still.
+            C = {}
+            for l in meta:
+                t = l.split()
+                if t and t[0] == "C" and len(t) >= 35 and t[2] == "1":
+                    W = np.array([float(x) for x in t[19:35]]).reshape(4, 4).T
+                    C[int(t[1])] = W[np.ix_([0, 1, 3], [0, 1, 3])]
+            if len(C) > 16:
+                g3 = {}
+                for p in P:
+                    w = float(p[8])
+                    g3.setdefault(p[2], {})[int(p[1])] = np.array([float(p[6]) * w, float(p[7]) * w, w])
+                out = []
+                for L in (0, 1):
+                    sc = []
+                    for v in g3.values():
+                        pts = [(C[f - L] @ np.linalg.solve(C[f], v[f])) for f in sorted(v) if f in C and f - L in C]
+                        if len(pts) >= 16:
+                            pts = np.array([q[:2] / q[2] for q in pts])
+                            sc.append(np.abs(np.diff(pts, axis=0)).mean())
+                    if sc:
+                        out.append(f"{L} frame{'s' if L != 1 else ''} before {np.median(sc):.6f}")
+                print("  static draws' step in game clip mapped back with the wide inverse of: " + ", ".join(out))
 
 
 if __name__ == "__main__":

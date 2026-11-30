@@ -389,3 +389,21 @@ the Frame gets. Worn, it puts a fragment density map with gaze offsets on every 
 and our eye-sized passes are that size. The launcher now turns it off for the VR title
 (`DISABLE_VULKAN_FDM_INJECTION_LAYER=1`, `SOTC_VR_STEAM_FDM=1` in diag.env keeps it). I couldn't make the layer inject
 without a wearer, so it's the likely cause, not a proven one. Details: docs/VR_ARCHITECTURE.md (round 10).
+
+It wasn't the cause: the user still felt it with the layer off. Round 11 found it (below). The layer stays off.
+
+## VR round 11: the vibration was our wide camera (2026-11-30)
+
+Two worn launches pinned it on the head-following culling: with it on, our own eye picture jumped 0.4 to 0.5 degrees
+every frame and the static draws landed metres apart on alternate frames; with `SOTC_VR_CULL=game` neither, and no
+vibration. The game draws a frame and runs its camera manager after, so the camera we turn for the head there is the
+next frame's. We handed each frame over with that newest turn's inverse while its draws used the one before, so the
+eyes undid the draws with the wrong turn. Forced runs turn the same way every frame and never showed it. Worn, the
+head moves and the runtime reports the eyes' fov in two sets on alternate frames, so consecutive turns differ and the
+world jumped back and forth. Now each frame keeps the turn its draws were made with, and hands that over.
+
+`SOTC_VR_DIAG_SWAY` and `SOTC_VR_DIAG_FOV_ALT` make a forced run's head and fov move like that. With the old pairing
+(`SOTC_VR_CULL_PAIR=turn`) the measure reads a 2.2-degree jump and the static draws 6 m apart; with the fix, the
+static draws hold to a few millimetres and the picture moves only by the forced fov's own alternation, the same as
+with head culling off. Head culling stays on by default and culls what it did. Details: docs/VR_ARCHITECTURE.md
+(round 11).

@@ -1276,6 +1276,15 @@ namespace native_vr
                 headPath(t, hy, hp);
                 yaw += hy, pitch += hp;
             }
+            if (const char *sw = env("SOTC_VR_DIAG_SWAY"))
+            {
+                // "<deg>[,<Hz>]": a worn head's small continuous motion (a forced run: the pose changes every display frame)
+                const double amp = std::atof(sw);
+                const char *c = std::strchr(sw, ',');
+                const double hz = c ? std::max(0.05, std::atof(c + 1)) : 0.7, w = 2.0 * kPi * hz;
+                yaw += amp * (std::sin(w * t) + 0.3 * std::sin(3.7 * w * t + 0.5));
+                pitch += 0.7 * amp * std::sin(1.31 * w * t + 1.0);
+            }
             const double y = yaw * kPi / 180.0, p = pitch * kPi / 180.0;
             const double cy = std::cos(y / 2), sy = std::sin(y / 2), cp = std::cos(p / 2), sp = std::sin(p / 2);
             q[0] = static_cast<float>(cy * sp), q[1] = static_cast<float>(sy * cp), q[2] = static_cast<float>(-sy * sp), q[3] = static_cast<float>(cy * cp);
@@ -2589,6 +2598,15 @@ namespace native_vr
                 std::memcpy(&views[e].pose.orientation, headQ, sizeof(headQ));
                 views[e].pose.position = {headP[0] + o[0], headP[1] + o[1], headP[2] + o[2]};
                 views[e].fov = {e == 0 ? -1.028f : -0.885f, e == 0 ? 0.885f : 1.028f, 0.864f, -1.048f}; // the Frame's (platform.md)
+            }
+            if (const char *fa = env("SOTC_VR_DIAG_FOV_ALT"))
+            {
+                // "<deg>": the views' fov shifted by +-deg on alternate display frames, as the worn runtime reports them
+                // (vib3: two sets a frame apart, about 0.03 degrees)
+                static uint64_t turn = 0;
+                const float d = static_cast<float>(std::atof(fa) * kPi / 180.0) * ((turn++ & 1u) ? 1.0f : -1.0f);
+                for (int e = 0; e < 2; ++e)
+                    views[e].fov.angleLeft += d, views[e].fov.angleRight += d, views[e].fov.angleUp += d, views[e].fov.angleDown += d;
             }
             located = true;
         }
