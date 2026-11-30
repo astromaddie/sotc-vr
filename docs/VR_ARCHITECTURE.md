@@ -240,6 +240,9 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
+| `SOTC_VR_CULL_PAIR` | drawn | `turn`: a frame handed over with the newest wide camera, not the one its draws used (round 11's A/B) |
+| `SOTC_VR_DIAG_SWAY` | off | `<deg>[,<Hz>]`: a forced run's head sways a little every display frame, like a worn head standing still |
+| `SOTC_VR_DIAG_FOV_ALT` | off | `<deg>`: a forced run's fov shifts by +-deg on alternate display frames, as the worn runtime reports it |
 | `SOTC_VR_DIAG_YAW_LIST` | | turns as `yaw[/pitch],...:seconds` |
 | `SOTC_VR_DUMP_TURNS` | off | the eye pictures once per turn of the diag list, 3 s into it |
 | `SOTC_VR_STEREO` | multiview | `twopass`: each eye its own render() (round 2) |
@@ -1526,16 +1529,75 @@ drew; passes at other sizes (the 1024 sky, the HUD at 1024 x 896) aren't touched
 marker staying put. Forced runs never get foveation centres, so the layer never injects anything there (R6: no
 `CmdBeginRendering` lines even with its debug on), which fits forced runs never showing it.
 
-I couldn't make it inject without a wearer, so this is the likely cause rather than a proven one. The launcher now
+Correction (round 11, 2026-11-30): the FDM layer wasn't the cause. The user still felt the vibration with it off, and
+round 11 found it in our own culling path (below). I couldn't make it inject without a wearer either way. The launcher now
 sets `DISABLE_VULKAN_FDM_INJECTION_LAYER=1` (the manifest's own disable switch) for the VR title; `SOTC_VR_STEAM_FDM=1`
 in diag.env keeps the layer for an A/B. We don't use SteamVR's foveation (our own, `SOTC_VR_FOVEATION`, is off by
-default) and we don't submit depth, so nothing we rely on goes with it. The worn test decides.
+default) and we don't submit depth, so nothing we rely on goes with it, and it stays off.
 
 The final package as it installs (F1, 1600 eyes, the scripted head, the route with the ride, 330 s, `FDM_DEBUG=1`):
 no `fdm_injection` line in run.log, 68.6 to 68.7 eye frames a second in every window (the ride's 5 included), nothing
 missed, GPU 11.9 ms mean and 12.4 at most, steadiness 0.024 / 0.029 / 0.024 degrees mean still, turning and fast
 (round 9's final package read 0.025 to 0.029), and the picture's period-2 jump 0.001 px standing and 0.62 +- 0.46 and
 0.66 +- 0.37 px on the ride (0.07 degrees: the scripted head's motion, inside the noise).
+
+## The vibration was our wide camera's pairing (round 11, 2026-11-30)
+
+Two worn launches the same day settled where it was: by default the picture measure read our own left eye jumping
+period-2 by 0.4 to 0.53 degrees in every window and the static draws landing 1 to 9 m apart on alternate frames;
+with `SOTC_VR_CULL=game` (head culling off) 0.03 to 0.08 degrees, static draws still, and the user felt nothing. So it
+was the head-following culling (round 2).
+
+### What happened
+
+The game's frame runs its draws first and the camera manager after them (`doit_cameraman_manager`, where vrwide turns
+the camera context for the head). So the turn made in frame N is what frame N+1's draws get; frame N's draws were
+made with frame N-1's. The frame was handed over with the newest turn's `Wm^-1`, so the eye path undid each frame's
+draws with the next frame's turn, and the picture moved by however much the turn changed from one frame to the next.
+
+In forced runs the turn never changes, so nothing showed. Worn it changes every frame for two reasons:
+
+- the head moves a little all the time;
+- the runtime reports the views' fov in two sets on alternate display frames. I split each worn frame's wide camera
+  (the x, y, w block of `Wm = D x P x B x P^-1`) by RQ into the widening and the head's turn:
+  the turn is smooth, but the widening's offsets flip between two values every frame (x -0.00979
+  and -0.00889, y +0.28004 and +0.27917), a fov shift of about 0.008 degrees. Through the cull fov's 74-degree
+  tangents that's a big change in the asymmetric offset, and mapped back through the widening's 0.156 scale it's
+  about 0.25 degrees in the game camera.
+
+Every worn window says the same: mapping each frame's draws back with the inverse handed over one frame earlier
+holds the static draws still to 3 or 4 x 10^-6 in game clip, against 0.012 to 0.018 with the frame's own (the new
+line in `vr_vib.py`'s output). The game log agrees: the frame's first model is drawn with the previous turn, and the
+turn comes about 2 950 draws into the frame (`[vr-vib-apply]`, `[vr-vib-draw]` while the measure captures).
+
+### The fix
+
+Each turn now records what the context holds after it: the game's own clip and view, and `Wm^-1` if it's wide.
+When the camera manager turns the context after some of the frame's world draws were already made, the frame keeps
+the record from before that turn, and `frameEnd` hands over that one: the draws, their wide camera's inverse and the
+game camera it was made from go together. A frame whose turn came before any draw (a pause, the first frame) hands
+over the current one, as before. The 10 s `[vr-cull]` line counts the turns that came after the frame's draws and the
+world draws made after a turn (flush2D's screen draws, which use no camera, aren't counted). Head culling stays on by
+default and culls exactly what it culled before: only the inverse the eyes undo it with changed.
+
+### Evidence (forced, Wander at the altar, 1600 eyes)
+
+`SOTC_VR_DIAG_SWAY=0.5` sways the head every frame; `SOTC_VR_DIAG_FOV_ALT=0.03` alternates the fov like the worn
+runtime (four times its size, to make it plain). `SOTC_VR_CULL_PAIR=turn` puts the old pairing back in the same build.
+Two windows of 144 display frames each.
+
+| Run | Pairing, head, fov | Period-2 jump (deg) | Static draws' period-2 (median, m) | Step with the frame's own inverse / the one before |
+| --- | --- | --- | --- | --- |
+| A1 | old, sway | 0.005, 0.007 | 0.009, 0.023 | 0.0013 / 0.00001 |
+| A2 | old, sway, fov alternating | 2.18, 2.30 | 6.4, 6.3 | 0.083 / 0.00001 |
+| A3 | new, sway, fov alternating | 0.27, 0.30 | 0.003, 0.007 | 0.000007 / 0.083 |
+| A4 | head culling off, sway, fov alternating | 0.27, 0.30 | 0 | (not wide) |
+| A5 | new, sway | 0.003, 0.002 | 0.006, 0.004 | 0.000007 / 0.0011 |
+
+A2 is the worn picture again, bigger because the forced fov alternation is bigger. A3's 0.27 to 0.30 degrees is the
+same as A4's with head culling off: it's the alternating fov in our own eye image, which the compositor undoes worn
+since it gets that fov with the frame (the user's head-culling-off launch read 0.03 to 0.08). The static draws, which
+don't depend on the eye's fov, go from metres to millimetres (float precision over 200 to 500 m).
 
 ## Known limits
 
@@ -1578,5 +1640,6 @@ missed, GPU 11.9 ms mean and 12.4 at most, steadiness 0.024 / 0.029 / 0.024 degr
 | The game paced to the display (`SOTC_VR_PACE`, on) | judder1 | 99.4% of display frames a new game frame, the 95th percentile jump with the camera moving 0.98 to 0.09 degrees, the 60 Hz work at 60.0/s, cutscenes at the same times (A0, B2) | |
 | The display-frame ring log (`[vr-ring]`, vr-ring.txt) and the vibration bench | vib1 | every segment switched in a forced run, the pace off brought its repeats back, drawn and submitted poses identical outside segment 2 (R1, R3) | |
 | The picture measure (`SOTC_VR_VIB_MEASURE`, vr_vib.py) | vib2 | finds a 3-pixel alternation in made-up frames; our eye picture's period-2 jump 0.005 px or less still and 0.03 degrees at most on the ride (R1, R2, R4) | |
-| SteamVR's FDM injection layer off (`DISABLE_VULKAN_FDM_INJECTION_LAYER`) | vib2 | the layer's `XR layer loaded` line gone from run.log, the ride at the default eye size (F1) | |
+| SteamVR's FDM injection layer off (`DISABLE_VULKAN_FDM_INJECTION_LAYER`) | vib2 | the layer's `XR layer loaded` line gone from run.log, the ride at the default eye size (F1) | the vibration stayed with it off: not the cause |
+| A frame's wide camera handed over with its draws (round 11) | vib3 | the worn period-2 reproduced with a swaying head and alternating fov (A2: 2.2 degrees, static draws 6 m) and gone with the fix (A3: static draws 3 to 7 mm, the picture as with head culling off) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |
