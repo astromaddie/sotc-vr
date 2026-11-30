@@ -31,7 +31,48 @@ namespace native_vr
         float wideInv[16] = {};  // their clip back to the game camera's (see noteFrameCamera)
         float dt = 0.0f;         // the game's step for this frame (s)
         double gameTime = 0.0;   // the game's steps summed (s)
+        // The calmer camera (cam1, smoothCamera below): where the eyes stand for this frame, the levelled game camera
+        // smoothed (world: position and the horizontal forward), the game's own levelled camera, and what the frame's
+        // camera did (kCut*). The draws were culled for the shown camera.
+        bool smoothed = false;
+        float shownPos[3] = {}, shownFwd[3] = {0, 0, -1};
+        float rawPos[3] = {}, rawFwd[3] = {0, 0, -1};
+        int cut = 0;
+        // The player character's position (world), for the body measure (SOTC_VR_BODY).
+        bool hasPlayer = false;
+        float player[3] = {};
     };
+    // The levelled game camera in the game's world from a frame's camera (its clip and view; smoothing ignored):
+    // position and the forward laid flat (unit). The world's up is locked to the game's vertical axis once it's
+    // been seen near level (cam1: before, a camera looking steeply up or down could pick another world axis as up
+    // and turn the world 90 degrees round the wearer).
+    struct CamPose
+    {
+        float pos[3] = {};
+        float fwd[3] = {0, 0, -1};
+    };
+    struct FrameCamera;
+    bool levelledPose(const FrameCamera &cam, CamPose &out);
+    // The calmer camera (cam1, SOTC_VR_CAMERA): one step per game frame (game thread). `key` names the frame it's for:
+    // asked again with the same key it gives the same answer. Not gameplay (the cinema, no camera): it lets go, and
+    // the next gameplay frame starts from the game's camera. A jump off the camera's own motion is a cut: a small one
+    // glides in over SOTC_VR_CUT_GLIDE seconds, a big one is hidden by a quick fade (kCutFade, the eye loop's); the
+    // camera's own motion goes through a light speed-adaptive low-pass. Head motion never goes through any of it.
+    enum : int
+    {
+        kCutNone = 0,
+        kCutGlide = 1,
+        kCutFade = 2,
+    };
+    struct Shown
+    {
+        bool on = false; // false: the eyes at the game's camera (smoothing off, or not gameplay)
+        CamPose pose;
+        int cut = kCutNone;
+    };
+    Shown smoothCamera(uint64_t key, const CamPose &raw, float dt, bool gameplay);
+    // The frame's shown camera and the player's position, handed over with noteFrameCamera (called before it).
+    void noteShown(const Shown &shown, const CamPose &raw, const float *player);
     // The game's view for culling and level of detail (game thread, once a game frame): the newest head orientation
     // (play space) and the tangents of the angles the culling camera must cover left, right, up and down (the two eyes'
     // own fov on each side plus the cull margin). False: no head yet, or not wanted (cull=game, the identity gate).
@@ -134,6 +175,8 @@ namespace native_vr
         float dt = 0;             // that frame's game step (s)
         double gameTime = 0;      // the game's steps summed (s)
         float cam[6] = {};        // the levelled game camera as the eyes show it: position, forward (shownPose)
+        float raw[6] = {};        // the game's own levelled camera (cam1: before the calmer camera), position, forward
+        int cut = 0;              // the frame's cut (kCut*), 0 on repeats
         float q[4] = {0, 0, 0, 1}, p[3] = {}; // the head pose the picture was drawn with (play space)
         int64_t locatedFor = 0;   // the display time those views were located for
         bool xrTime = false;      // on XR time (a real frame); false: the steady clock (a forced run's own-clock frame)
@@ -184,7 +227,14 @@ namespace native_vr
     // space turned into the play space's sense (x right, y up, z back); false when the camera can't be read.
     struct Intrinsics
     {
-        float inv[9] = {}; // rows: canonical camera space = inv x (clip x, clip y, clip w)
+        float inv[9] = {}; // rows: canonical camera space = inv x (clip x, clip y, clip w) of the game camera's own clip
+        // rows: canonical camera space = A x (clip x, y, z, w) of the frame's draws (through wideInv when the frame is
+        // wide, which may carry a translation now: cam1's culling is for the shown camera)
+        float A[12] = {};
+        // cam1: the levelled game camera frame to the shown (smoothed) camera's: shown = shR x levelled + shT (game
+        // units). Identity and 0 without the calmer camera.
+        float shR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        float shT[3] = {};
         float fwd[9] = {}; // its inverse: (clip x, clip y, clip w) = fwd x canonical camera space
         float sign[3] = {1, 1, 1}; // canonical = sign x the game's camera space, axis by axis
         float fx = 0, fy = 0, cx = 0, cy = 0; // the game's: x_ndc = fx x / d + cx (d the depth), y alike
@@ -254,6 +304,14 @@ namespace native_vr
         int foveationEyes = 3;       // foveation_eyes (a test): left / right foveates that eye only
         bool sameEyes = false;       // same_eyes (a test): both eyes the left eye's view (an exact A/B with foveation_eyes)
         bool pace = true;            // pace: a game frame per display frame (paceOn above); 0 the game's own 60 Hz VBlanks
+        bool calmCamera = true;      // camera: calm (cam1, smoothCamera) / game (the eyes at the game's camera as it is)
+        float cutGlide = 0.25f;      // cut_glide: seconds a small cut glides in over
+        float cutFade = 0.25f;       // cut_fade: seconds a big cut's fade takes to come up from black
+        float camMinHz = 4.0f;       // camera_min_hz, camera_beta: the low-pass's cutoff, min + beta x speed (units/s)
+        float camBeta = 3.0f;
+        float camBetaYaw = 0.15f;    // camera_beta_yaw: the same for the heading (per degree a second)
+        int bodyEvery = 0;           // body: the body measure every n game frames (0 off)
+        float camOffset[4] = {};     // camera_offset (a test): the shown camera moved x, y, z (right, up, back, game units) and turned (deg, left)
     };
     const Settings &settings();
     // A forced run's head path is on and this is a test run: the [vr] SAFETY rule (a run that sees the session go

@@ -4483,6 +4483,12 @@ namespace sotc_native
             alignas(16) float headView[16] = {}; // B x the view: depth keys and levels of detail along the head's look
             float wideInv[16] = {};
             uint64_t applies = 0, wides = 0, rebuiltMiss = 0;
+            // cam1: the calmer camera for the frame being made (smoothCamera, keyed by `key`, one a frame end), the
+            // game's levelled camera it came from; the culling is for the shown camera
+            uint64_t key = 0;
+            native_vr::Shown shown;
+            native_vr::CamPose raw;
+            bool rawOk = false;
         };
         State g;
         inline void load(uint32_t a, float m[16]) { std::memcpy(m, g_ram + (a & 0x1FFFFFCu), 64); }
@@ -4547,8 +4553,9 @@ namespace sotc_native
         }
 
         // After the camera manager (decomp_hot47e's cameraEarly95), and at a frame's end when it didn't run that frame.
-        void apply()
+        void apply(bool step = true)
         {
+            g.rawOk = false;
             g.ranThisFrame = true;
             const uint32_t cam = raw32(0x0122A8F0u + (raw32(0x0118FE4Cu) << 2));
             if (!cam || (cam & 0xFu) != 0u || cam + 0x6A0u > PS2_RAM_SIZE)
@@ -4572,30 +4579,53 @@ namespace sotc_native
             ++g.applies;
             float bars;
             std::memcpy(&bars, g_ram + 0x01465A68u, 4);
-            float q[4], t[4]; // tangents left, right, up, down
-            if (bars > 0.0f || !native_vr::cullView(q, t))
-                return;
             native_vr::FrameCamera fc;
             std::memcpy(fc.clip, g.saved[kF5A0], 64);
             load(cam + 0x1A0u, fc.view);
             fc.valid = true;
+            // cam1: the calmer camera's step for this frame (the eyes stand at the shown camera; cull for it too)
+            {
+                float dt;
+                std::memcpy(&dt, g_ram + 0x014657D0u, 4);
+                g.rawOk = native_vr::levelledPose(fc, g.raw);
+                if (step) // (a frame end's turn for a frame the camera manager won't run: the camera stays, so does the shown one)
+                    g.shown = native_vr::smoothCamera(g.key, g.raw, dt, g.rawOk && bars == 0.0f);
+                static const bool cullRaw = std::getenv("SOTC_VR_CAMERA_CULL_RAW") != nullptr; // (a test: culled for the game's camera)
+                if (g.shown.on && !cullRaw)
+                {
+                    fc.smoothed = true;
+                    std::memcpy(fc.shownPos, g.shown.pose.pos, sizeof(fc.shownPos));
+                    std::memcpy(fc.shownFwd, g.shown.pose.fwd, sizeof(fc.shownFwd));
+                }
+            }
+            float q[4], t[4]; // tangents left, right, up, down
+            if (bars > 0.0f || !native_vr::cullView(q, t))
+                return;
             const native_vr::Intrinsics in = native_vr::intrinsics(fc);
             if (!in.ok || !(std::fabs(in.fx) > 1e-3f) || !(std::fabs(in.fy) > 1e-3f))
                 return;
             // The head's turn (play space, x right, y up, z back) from the levelled game camera: B maps a game camera
-            // space point to where the same direction from the head lies in front of the game camera.
+            // space point to where the same direction from the head lies in front of the game camera. cam1: the play
+            // space is the shown camera's (shR, shT from the levelled game camera), so B also carries its turn and
+            // move, and the culling camera stands where the eyes do.
             const double x = q[0], y = q[1], z = q[2], w = q[3];
             const double R[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
                                  2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
                                  2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}; // rows: play from head
-            double Bc[9]; // canonical (game camera, x right, y up, z back) -> the head's: R^T x level
+            double SL[9]; // canonical -> the shown camera's levelled frame: shR x level
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c)
-                    Bc[r * 3 + c] = R[0 * 3 + r] * in.level[0 * 3 + c] + R[1 * 3 + r] * in.level[1 * 3 + c] + R[2 * 3 + r] * in.level[2 * 3 + c];
+                    SL[r * 3 + c] = in.shR[r * 3] * in.level[c] + in.shR[r * 3 + 1] * in.level[3 + c] + in.shR[r * 3 + 2] * in.level[6 + c];
+            double Bc[9]; // canonical (game camera, x right, y up, z back) -> the head's: R^T x shR x level
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    Bc[r * 3 + c] = R[0 * 3 + r] * SL[0 * 3 + c] + R[1 * 3 + r] * SL[1 * 3 + c] + R[2 * 3 + r] * SL[2 * 3 + c];
             double B[16] = {};
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c)
                     B[c * 4 + r] = in.sign[r] * Bc[r * 3 + c] * in.sign[c];
+            for (int r = 0; r < 3; ++r) // the shown camera's move, into the head's frame (game units, the game's sense)
+                B[12 + r] = in.sign[r] * (R[0 * 3 + r] * in.shT[0] + R[1 * 3 + r] * in.shT[1] + R[2 * 3 + r] * in.shT[2]);
             B[15] = 1.0;
             double D[16] = {};
             // The eyes' own asymmetric reach: clip x' = (2 x / d - (tR - tL)) / (tL + tR) in the head's frame, the
@@ -4697,8 +4727,12 @@ namespace sotc_native
         // The frame's end: whether the context the frame was drawn with holds the wide camera (the game's own clip out,
         // and the map back); then, if the camera manager didn't run this frame (a pause), the context turned again for
         // the head now, for the next frame's culling.
-        bool frameEnd(uint32_t ctx, float origClip[16], float wideInv[16])
+        bool frameEnd(uint32_t ctx, float origClip[16], float wideInv[16], native_vr::Shown &shown, native_vr::CamPose &raw, bool &rawOk)
         {
+            // what the frame was made with (the calmer camera's step that culled it), before any turn for the next
+            shown = g.shown;
+            raw = g.raw;
+            rawOk = g.rawOk;
             bool wide = false;
             if (g.wide && g.ctx == ctx)
             {
@@ -4711,8 +4745,9 @@ namespace sotc_native
                     wide = true;
                 }
             }
+            ++g.key; // the next frame's
             if (!g.ranThisFrame && g.wide)
-                apply();
+                apply(false);
             g.ranThisFrame = false;
             if (g_frame % 1800u == 0u)
                 std::fprintf(stderr, "[vr-cull] frame %llu: camera turns %llu, wide %llu, not rebuilt %llu\n", (unsigned long long)g_frame,
@@ -5537,7 +5572,10 @@ namespace sotc_native
                 viewM[i] = real(g_cameraContext + 0x1A0u + i * 4u);
             }
             // drawn through the head's wide camera: the game's own clip, and the way back (vrwide)
-            const bool wide = vrwide::frameEnd(g_cameraContext, clipM, wideInv);
+            native_vr::Shown shown;
+            native_vr::CamPose rawPose;
+            bool rawOk = false;
+            const bool wide = vrwide::frameEnd(g_cameraContext, clipM, wideInv, shown, rawPose, rawOk);
             if (native_vr::vibCapturing()) // the picture measure (round 10): the context each frame ended with
                 std::fprintf(stderr, "[vr-vib-cam] frame %llu ctx %08x index %u wide %d turned %08x\n", (unsigned long long)g_frame, g_cameraContext,
                              word(0x0118FE4Cu), wide ? 1 : 0, vrwide::g.ctx);
@@ -5556,6 +5594,27 @@ namespace sotc_native
             {
                 std::fprintf(stderr, "[vr] cinema bars %.2f at game frame %llu\n", bars, (unsigned long long)g_frame);
                 lastBars = bars;
+            }
+            {
+                // cam1: the shown camera (only for a frame the camera manager's turn made: else the eyes stand at the
+                // game's) and the player's position (the body measure)
+                if (!rawOk)
+                {
+                    native_vr::FrameCamera fc;
+                    std::memcpy(fc.clip, clipM, 64);
+                    std::memcpy(fc.view, viewM, 64);
+                    fc.valid = true;
+                    rawOk = native_vr::levelledPose(fc, rawPose);
+                    shown = native_vr::Shown{};
+                }
+                float player[3] = {0, 0, 0};
+                const uint32_t index = word(0x01465900u) & 0xFFFFu;
+                const uint32_t object = index ? word(0x0021B900u + index * 24u) : 0u;
+                const bool havePlayer = object && object < 0x2000000u - 0x180u;
+                if (havePlayer) // the player character (type 9): its position at +0x170 (as SOTC_POS_LOG)
+                    for (uint32_t j = 0; j < 3u; ++j)
+                        player[j] = real(object + 0x170u + j * 4u);
+                native_vr::noteShown(shown, rawPose, havePlayer ? player : nullptr);
             }
             native_vr::noteFrameCamera(clipM, viewM, bars, g_frame, wide ? wideInv : nullptr, real(0x014657D0u)); // (the step: GAMECORE +0x180)
         }
