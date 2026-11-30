@@ -4723,13 +4723,13 @@ namespace sotc_native
             // move before the turn in the game's camera space, t_c = -sign c_s, and in the world, V3^-1 t_c
             double cs[3] = {0, 0, 0}, Tc[16] = {}, Tw[16] = {};
             bool moved = false;
-            if (native_vr::nearOn() && g.shown.on)
+            if (native_vr::nearOn() && g.shown.on && g.shown.hasCull)
             {
-                double q[3];
+                // (the near view's culling place, world, into canonical camera space: sign x (V3 p + t))
+                float vf[16];
+                load(cam + 0x1A0u, vf);
                 for (int r = 0; r < 3; ++r)
-                    q[r] = -(in.shR[0 * 3 + r] * in.shT[0] + in.shR[1 * 3 + r] * in.shT[1] + in.shR[2 * 3 + r] * in.shT[2]);
-                for (int c = 0; c < 3; ++c)
-                    cs[c] = in.level[0 * 3 + c] * q[0] + in.level[1 * 3 + c] * q[1] + in.level[2 * 3 + c] * q[2];
+                    cs[r] = in.sign[r] * (vf[r] * g.shown.cull[0] + vf[4 + r] * g.shown.cull[1] + vf[8 + r] * g.shown.cull[2] + vf[12 + r]);
                 moved = std::fabs(cs[0]) + std::fabs(cs[1]) + std::fabs(cs[2]) > 1e-6;
             }
             if (moved)
@@ -4821,8 +4821,8 @@ namespace sotc_native
                 float vf[16];
                 load(cam + 0x1A0u, vf);
                 toD(vf, V);
-                if (moved)
-                    mul(Tc, V, V); // (near1: the depth keys and levels of detail from the near view's place)
+                if (moved && std::getenv("SOTC_VR_NEAR_LOD"))
+                    mul(Tc, V, V); // (near1, a test: the depth keys and levels of detail from the near view's place)
                 mul(B, V, V);
                 toF(V, g.headView);
             }

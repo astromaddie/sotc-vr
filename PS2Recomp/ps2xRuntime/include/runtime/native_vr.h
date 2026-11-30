@@ -78,6 +78,10 @@ namespace native_vr
         CamPose pose;
         int cut = kCutNone;
         float scale = 0.0f; // near1: the world scale the near view was placed with (0: not the near view)
+        // near1: where the game culls from for the near view (world): on the line from the anchor through the view, but
+        // never closer to the anchor than the game hides him at (riding: the game camera's own distance)
+        bool hasCull = false;
+        float cull[3] = {};
     };
     Shown smoothCamera(uint64_t key, const CamPose &raw, float dt, bool gameplay);
     // near1 (SOTC_VR_VIEW=near, the default): the eyes stand near Wander at the wearer's own eye height, not at the game
@@ -332,8 +336,8 @@ namespace native_vr
         float eyeHeight = 0.0f;      // eye_height: the wearer's eye height in metres (0: the headset's, from the floor)
         float rideGround = 1.9f;     // ride_ground: Agro's place (+0x170) over the ground he stands on, game units
         float rideBack = 1.2f;       // ride_back: riding, the view stands this much further back (game units: Agro's half length)
-        float anchorHz = 4.0f;       // near_hz: the anchor's low-pass across the ground (+ near_beta per unit/s)
-        float anchorBeta = 3.0f;
+        float anchorHz = 3.0f;       // near_hz: the anchor's low-pass across the ground (+ near_beta per unit/s)
+        float anchorBeta = 1.0f;
         float floorHz = 1.2f;        // near_floor_hz: the floor's low-pass (a jump barely lifts the wearer)
         float camOffset[4] = {};     // camera_offset (a test): the shown camera moved x, y, z (right, up, back, game units) and turned (deg, left)
     };

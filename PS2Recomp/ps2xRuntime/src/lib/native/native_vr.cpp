@@ -217,8 +217,8 @@ namespace native_vr
             v.eyeHeight = std::clamp(envF("SOTC_VR_EYE_HEIGHT", 0.0f), 0.0f, 2.5f);
             v.rideGround = std::clamp(envF("SOTC_VR_RIDE_GROUND", 1.9f), 0.0f, 5.0f);
             v.rideBack = std::clamp(envF("SOTC_VR_RIDE_BACK", 1.2f), 0.0f, 5.0f);
-            v.anchorHz = std::clamp(envF("SOTC_VR_NEAR_HZ", 4.0f), 0.1f, 1000.0f);
-            v.anchorBeta = std::clamp(envF("SOTC_VR_NEAR_BETA", 3.0f), 0.0f, 1000.0f);
+            v.anchorHz = std::clamp(envF("SOTC_VR_NEAR_HZ", 3.0f), 0.1f, 1000.0f);
+            v.anchorBeta = std::clamp(envF("SOTC_VR_NEAR_BETA", 1.0f), 0.0f, 1000.0f);
             v.floorHz = std::clamp(envF("SOTC_VR_NEAR_FLOOR_HZ", 1.2f), 0.1f, 1000.0f);
             return v;
         }();
@@ -1085,6 +1085,14 @@ namespace native_vr
             out.pose.pos[j] = A[j] - f[j] * m.dEff;
         out.pose.pos[ua] += upS * g_eyeH.load(std::memory_order_relaxed) / scale;
         std::memcpy(out.pose.fwd, f, sizeof(f));
+        // The culling camera: the game hides a model whose bounding sphere the camera stands in (Agro's is big: culled
+        // from 2.7 units behind his middle he's left out, his tail alone drawn), so it stands on the same line but at
+        // least the game camera's own distance back while he rides and 1.2 units on foot, never further than the camera
+        const float cullD = std::max(m.dEff, riding ? std::max(0.2f, back) : std::min(1.2f, std::max(0.2f, back)));
+        out.hasCull = true;
+        for (int j = 0; j < 3; ++j)
+            out.cull[j] = A[j] - f[j] * cullD;
+        out.cull[ua] += upS * g_eyeH.load(std::memory_order_relaxed) / scale;
         m.last = out;
         static const int every = std::max(1, std::atoi(env("SOTC_VR_NEAR_LOG") ? env("SOTC_VR_NEAR_LOG") : "1800"));
         if (m.steps == 1 || m.steps % static_cast<uint64_t>(every) == 0u)
