@@ -22,10 +22,9 @@ from vr_ring import parse  # noqa: E402
 
 
 def ang(a, b):
-    d = sum(x * y for x, y in zip(a, b))
-    na = math.sqrt(sum(x * x for x in a)) or 1.0
-    nb = math.sqrt(sum(x * x for x in b)) or 1.0
-    return math.degrees(math.acos(max(-1.0, min(1.0, d / (na * nb)))))
+    # atan2(|a x b|, a . b): exact for small angles (acos of the logged 5-digit vectors reads 0.2 degrees of noise)
+    c = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+    return math.degrees(math.atan2(math.sqrt(sum(x * x for x in c)), sum(x * y for x, y in zip(a, b))))
 
 
 def dist(a, b):

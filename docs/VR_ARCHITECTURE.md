@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-30, rounds 1 to 10. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-30, rounds 1 to 10 and cam1. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -9,8 +9,9 @@ chronology and the run notes go in docs/STEAM_FRAME.md.
 - Simulation: the game's own variable-step loop, released on guest VBlanks. Flat, those come at 60 Hz. In the VR title
   the eye loop posts one every display frame (round 8, below), so the game makes a frame per display frame. Its step
   is the EE clock between frame starts either way, so it doesn't know about the headset.
-- Units: metres (the decomp notes measure 0.01 units as a centimetre, and Wander is "from behind at a metre").
-  `world_scale` 1 is life size.
+- Units: Wander stands 1.25 game units tall (measured, cam1 below), so a game unit is about 1.36 m if he's 1.7 m.
+  The launcher sets `world_scale` 1.36; at 1 a game unit is a metre, as rounds 1 to 10 had it (from a decomp note,
+  never checked).
 - Camera: the camera context (`*(0x122A8F0 + 4 * *0x118FE4C)`) has the view matrix at +0x1A0 (world to camera) and
   the model hooks' clip matrix at +0x5A0 (projection times view, in the clip convention the native renderer draws with:
   x/w and y/w in -1..1, y up, depth from w). Every model draw's matrix is that clip matrix times the model's
@@ -65,9 +66,19 @@ up in camera space. Then for any draw, the camera-space matrix is
 with `inv` the inverse of those rows, turned into the play space's sense (x right, y up, z back). That needs no model
 matrix and no z row, so layer 1 and the shadow volumes, whose clip matrices have other z rows, come out right too.
 Each eye's matrix is `G = P_eye * T_eye`, with `P_eye` the runtime's asymmetric fov and `T_eye` the camera space
-levelled (pitch and roll out, `level_pitch`), scaled by `world_scale`, then into the eye's frame at its pose in the
-recentred play space. The draw's eye clip is `G * CM`, made on the CPU per draw and sent as the draw's `uClip`
-(`VR_CLIP`). The backend's shaders take depth from w as before (near plane at w = 0.1 m).
+levelled (pitch and roll out, `level_pitch`), moved to the calmer camera (cam1, below), scaled by `world_scale`, then
+into the eye's frame at its pose in the recentred play space. The draw's eye clip is `G * CM`, made on the CPU per
+draw and sent as the draw's `uClip` (`VR_CLIP`). G is divided by `world_scale` at the end (the same picture, since
+x / w and y / w don't change), so w is the eye's depth in game units at any scale: the backend's fog, texture LOD,
+layer 1's near cut (170) and the near plane (w = 0.1) all read w as the game's own depth. The near plane is then 0.1
+game units, 0.136 m in the play space at 1.36.
+
+- The world's up is the view's world axis that's most vertical in the picture, locked (axis and sign) once one is
+  seen within 18 degrees of level (`[vr] the world's up: axis 1`). The heading is `(u . up) f - (f . up) u` from the
+  camera's forward f and up u: the forward laid flat when there's no roll, and still defined looking straight up or
+  down. Before cam1 the axis was picked every frame and the heading was the forward laid flat, so a game camera
+  looking steeply up or down could pick another axis and stand the world on its side round the wearer: the worn ring
+  logs have it six times in one session (a 90 degree "turn" with no travel, and back).
 
 - Third person: the game camera stays the game's. The play space's origin is the game camera, levelled; recentring
   puts the head there, facing the camera's heading. So the wearer stands where the game camera is and looks around
@@ -219,7 +230,12 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | Key | Default | What |
 | --- | --- | --- |
 | `SOTC_VR` | 1 in SotCFrameVR | VR on |
-| `SOTC_VR_WORLD_SCALE` | 1.0 | apparent size |
+| `SOTC_VR_WORLD_SCALE` | 1.36 (launcher; 1.0 without it) | apparent size: 1.36 makes Wander 1.7 m (cam1) |
+| `SOTC_VR_CAMERA` | calm | the calmer camera (cam1); `game` puts the eyes at the game's camera exactly |
+| `SOTC_VR_CUT_GLIDE`, `SOTC_VR_CUT_FADE` | 0.25 s, 0.25 s | a small cut's glide; a big cut's fade up from black |
+| `SOTC_VR_CAMERA_MIN_HZ`, `_BETA`, `_BETA_YAW` | 4 Hz, 3 per unit/s, 0.15 per deg/s | the low-pass on the camera's own motion: cutoff min + beta x speed |
+| `SOTC_VR_CAMERA_OFFSET`, `SOTC_VR_CAMERA_CULL_RAW` | off | tests: the shown camera held `x,y,z,yaw` off the game's; the culling left on the game's camera |
+| `SOTC_VR_BODY` | off | every n game frames, the posed extent of what's drawn near the player (`[vr-body]`, `tools/steam_frame/vr_body.py`) |
 | `SOTC_VR_HEAD_TRANSLATION` | 1.0 | head centre movement |
 | `SOTC_VR_LEVEL_PITCH` | 1 | the game camera's pitch and roll taken out |
 | `SOTC_VR_HUD_DISTANCE`, `SOTC_VR_HUD_FOV` | 1.5 m, 50 degrees | the HUD plane |
@@ -1537,6 +1553,114 @@ missed, GPU 11.9 ms mean and 12.4 at most, steadiness 0.024 / 0.029 / 0.024 degr
 (round 9's final package read 0.025 to 0.029), and the picture's period-2 jump 0.001 px standing and 0.62 +- 0.46 and
 0.66 +- 0.37 px on the ride (0.07 degrees: the scripted head's motion, inside the noise).
 
+## True scale and a calmer camera (cam1, 2026-11-30)
+
+The user asked for two gameplay changes: Wander should look human sized (worn, he read small; "about 3x" was the
+user's guess), and the game's camera kept but with its jumps no longer snapping the world round the wearer.
+
+### Wander's height
+
+`SOTC_VR_BODY=<n>` logs, every n game frames, the posed extent of every draw near the player in the levelled game
+camera's frame: skinned meshes posed on the CPU with the frame's own palettes, the frame's own meshes, kept meshes by
+their boxes. The player's position is the object at `*0x21B900[index]` + 0x170, as `SOTC_POS_LOG` reads it.
+`tools/steam_frame/vr_body.py` takes the skinned draws whose middle is within 0.6 units of him across the floor.
+
+Run R1 (the route with the ride, 482 measured frames): 35 skinned draws make a figure from 0.75 units under his
+position (the soles, small separate pieces) to 0.49 over it (the hair), 0.46 units wide. Standing, he's 1.245 to 1.27
+units tall (median 1.249); riding, crouched, 1.04 to 1.15. The other cluster near him at the altar is Mono, lying
+flat. So a game unit isn't a metre: at scale 1 Wander is 1.25 m, a child's height. `world_scale` 1.36 makes him
+1.70 m, and the launcher sets it. That's far from the 3x guess: 3 would make him 3.7 m, a giant in a world built round
+him.
+
+What scale changes, and what it doesn't:
+
+- Stereo depth and head motion: the play space is the levelled camera space times the scale, so the eyes' separation
+  and the head's movement are 1 / 1.36 of a game unit per metre. Angular sizes from the camera don't change, only
+  how big and far things read.
+- Depth for the renderer: G is divided by the scale (The eye maths), so fog, texture LOD, layer 1's near cut and the
+  near plane see the game's own depth as at 1. Without that, fog would thicken by the scale and layer 1's 170-unit
+  cut would move in. The near plane is 0.1 units, 13.6 cm in the play space.
+- The culling: angles only (the head's turn and the eyes' fov); scale doesn't enter it.
+- The HUD (1.5 m) and the cinema (3 m, 3.6 m wide, its own 32 mm baseline) are in play-space metres: unchanged.
+- Recentring still puts the head at the game camera. The camera is 2.2 to 5.3 units from Wander and 0.06 to 2.5
+  over his position (0.8 to 3.2 over his feet), so at 1.36 the wearer's eyes are 1.1 to 4.4 m over the ground he
+  stands on, against 0.8 to 3.2 m at 1. When the camera is up high the wearer floats more; when it's low it's close
+  to standing height. It's still a third-person camera, not the wearer's own eye height.
+
+### The calmer camera (`SOTC_VR_CAMERA`, calm by default)
+
+`native_vr::smoothCamera` runs once a game frame on the game thread, right after the camera manager (vrwide's apply),
+on the game camera's levelled pose (`levelledPose`: position and heading in the world). It hands back the shown
+camera; the frame carries both (`FrameCamera::shownPos`, `rawPos`) and the eye path moves the levelled frame to the
+shown one (`Intrinsics::shR`, `shT`) before the scale and the head. Only the game camera goes through it; the head
+pose never does.
+
+- A cut is a jump off the camera's own motion: the position more than 0.2 units, or the heading more than 4 degrees,
+  off where the last step's velocity would have put it. Fast travel (the ride) and long game steps don't trip it,
+  because the prediction carries the velocity over the step's own length.
+- A small cut (up to 1 unit and 20 degrees) glides in over `SOTC_VR_CUT_GLIDE` (0.25 s, smoothstep) as an offset that
+  bleeds away while the camera keeps its own motion.
+- A big cut fades: the shown camera snaps under black and the world picture comes up over `SOTC_VR_CUT_FADE`
+  (0.25 s, smoothstep). The HUD isn't faded. Gliding a large turn would be a forced 100 to 300 degree a second
+  rotation round the wearer, the classic sickness trigger, so those go dark instead.
+- The camera's own motion goes through a speed-adaptive low-pass (a "one euro" filter, cutoff 4 Hz + 3 per unit a
+  second, and 4 Hz + 0.15 per degree a second for the heading), so slow small swings are damped and travel isn't
+  held back.
+- Not in the cinema: the bars or a frame with no camera let it go, and the next gameplay frame starts from the game's
+  camera.
+
+The culling follows the shown camera's turn: B (Culling) is `R^T x shR x level`, so the wide camera is turned to
+where the eyes look from. It doesn't follow the shown camera's move (`shT`): a translation in Wm would give wideInv a z
+column, and the eye path folds only wideInv's x, y and w rows into the intrinsics. A glide's move is under a unit and
+the low-pass's lag is under 0.1 unit (R1: 0.024 at the 95th), inside the 15 degree margin for anything more than a
+few units away. To cull for the move as well, the eye path would have to take the whole 4 x 4 wideInv per draw
+(`inv x (wideInv's x, y, w rows) x clip`, a 3 x 4 instead of the 3 x 3 fold) and B would get the column
+`sign x R^T x shT`; the first build of this round did that and was put back to keep the change off the wide camera.
+
+The culling check (R2a, R2b, 1024 eyes, the shrine, head turns 0 to 300 degrees in 60s, 4 s each): the shown camera
+held 0.7 units right, 0.7 units back and turned 15 degrees off the game's (`SOTC_VR_CAMERA_OFFSET=0.7,0,0.7,15`).
+Culled for the shown camera, all 17 gameplay dumps are whole: floor, walls and arches at every turn, behind included.
+The control, culled for the game's camera (`SOTC_VR_CAMERA_CULL_RAW=1`), was also whole bar slight differences at the
+right edge: at the shrine the 15 degree margin alone covers an offset this size, so the check shows no holes with the
+shown camera's culling, and that the turn is what needs following.
+
+### Where the cuts are, and the numbers
+
+On the forced route (R1: the opening, the altar, the steering aid to Agro, the ride), the game camera has one real cut
+in gameplay: 3.9 units and 86.7 degrees in one frame at 186.5 s (vib2's F1 had one at the same point on the
+route, 51.6 units and 134 degrees). It faded. Three more fades came at boot and while the cinema was up (bars at 0 between
+cutscenes), with nothing shown. No small cut came up at all.
+
+Every other "jump" the ring log counts is a stall: the eye loop showing the same game frame for several display
+frames and then one several game frames on (169.4 s in R1: game frames 11656 to 11667 in one display frame). The
+game camera moves smoothly through those frames in game time; the picture skips them. Smoothing can't fix that (all
+of the world skips, not just the camera), and the calmer camera, stepping per game frame, doesn't treat it as a cut.
+The user's own worn ring logs read the same way: the jumps I looked at in round 9's worn session (61) and in the one
+saved this round (82) are stalls, the ride's fast travel, and in round 9's six of the levelling's 90 degree flips
+(The eye maths); one, at 374.6 s in round 9's, looks like a real cut (89 degrees).
+
+Per display frame in gameplay, R1, the game's camera against the shown one (`tools/steam_frame/vr_camera.py`, cuts
+and stalls in the max):
+
+| Camera | Step 95th / 99th / max (units) | Turn 95th / 99th / max (deg) | Step jerk 95th / 99th (mm) | Turn jerk 95th / 99th (deg) |
+| --- | --- | --- | --- | --- |
+| The game's | 0.027 / 0.046 / 3.89 | 0.22 / 0.50 / 86.7 | 1.7 / 6.5 | 0.011 / 0.041 |
+| Shown | 0.027 / 0.044 / 0.47 | 0.22 / 0.50 / 6.5 | 1.5 / 7.2 | 0.013 / 0.050 |
+
+The one big jump went under black; what's left over 0.2 units or 5 degrees is the stall at 169.4 s and two frames of
+the ride's own travel. The route's game camera has very little of its own to damp: its frame-to-frame change is a
+millimetre or so and a hundredth of a degree, and the low-pass moves those by about as much either way. I tried a
+fixed 2 to 6 Hz cutoff and a second-order version offline on R1's own game camera: none brought the heading's jerk
+under the game's, and the stronger ones held the camera 5 to 15 cm back. So the low-pass stays light.
+
+The added latency, on the camera's motion only: the shown camera sits 0.024 units behind the game's at the 95th
+(0.082 at most) and 0.29 degrees (1.2 at most); as time at the camera's speed, 13 ms mean and 20 ms at the 95th
+moving, 14 and 21 ms turning, 30 ms at most. A glide adds its 0.25 s to the jump it smooths, nothing else.
+
+Steadiness (R1, the scripted head, 1600 eyes): 0.024 / 0.032 / 0.098 degrees still, 0.028 / 0.061 / 0.383 turning,
+0.024 / 0.030 / 0.085 fast (round 10's final package 0.024 / 0.029 / 0.024 means). 21 windows at 68.6 to 68.7 eye
+frames a second, nothing missed, GPU 11.6 ms mean, 13.3 at most, mute untouched.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1544,8 +1668,9 @@ missed, GPU 11.9 ms mean and 12.4 at most, steadiness 0.024 / 0.029 / 0.024 degr
 - Billboards (particles, the light shafts) face the game camera, not each eye.
 - Reflections and the characters' off-screen update rate (ViewIntervalClip) still follow the game camera: game logic.
 - The motion trail is off in VR, and the screen blur (impact zooms) runs in each eye as on the flat screen.
-- The game's own camera moves the world: riding and the camera's follow swing are game camera motion the wearer sees
-  as it is. Comfort with that is for the wear test.
+- The game's own camera moves the world: riding and the camera's follow swing are game camera motion the wearer sees,
+  through the calmer camera's light low-pass (cam1). Comfort with that is for the wear test.
+- The culling follows the calmer camera's turn, not its move (cam1): a glide's move is kept under a unit.
 - No VR settings page; every setting is an environment variable.
 - The game's rumble goes to both controllers (scePadSetActDirect), unchecked on a real head: forced runs never buzz.
 - The `[vr-perf]` line's last field (`thread cpu`) is always 0; read the eye loop's `cpu`.
@@ -1579,4 +1704,7 @@ missed, GPU 11.9 ms mean and 12.4 at most, steadiness 0.024 / 0.029 / 0.024 degr
 | The display-frame ring log (`[vr-ring]`, vr-ring.txt) and the vibration bench | vib1 | every segment switched in a forced run, the pace off brought its repeats back, drawn and submitted poses identical outside segment 2 (R1, R3) | |
 | The picture measure (`SOTC_VR_VIB_MEASURE`, vr_vib.py) | vib2 | finds a 3-pixel alternation in made-up frames; our eye picture's period-2 jump 0.005 px or less still and 0.03 degrees at most on the ride (R1, R2, R4) | |
 | SteamVR's FDM injection layer off (`DISABLE_VULKAN_FDM_INJECTION_LAYER`) | vib2 | the layer's `XR layer loaded` line gone from run.log, the ride at the default eye size (F1) | |
+| True scale (`SOTC_VR_WORLD_SCALE` 1.36 in the launcher) | cam1 | Wander 1.249 units standing over 482 measured frames (R1) |  |
+| The world's up locked, the heading at any pitch | cam1 | `the world's up: axis 1 (locked)` in every run; the worn logs' 90 degree flips are the case it removes |  |
+| The calmer camera (`SOTC_VR_CAMERA`) | cam1 | the route's one cut faded, lag 13 ms mean / 20 ms 95th, steadiness and the ride unchanged (R1); whole pictures at every head turn with the shown camera held 0.7 units and 15 degrees off (R2a) |  |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |
