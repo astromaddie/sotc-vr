@@ -32,6 +32,9 @@
 #if defined(__vita__) && defined(PS2X_VITA_SDL2_SHIM)
 #include "runtime/native_renderer.h"
 #endif
+#if defined(PS2X_VR)
+#include "runtime/native_vr.h"
+#endif
 
 void (*g_eeDispatchProbe)(R5900Context *, int) = nullptr;
 
@@ -721,6 +724,7 @@ namespace
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
     constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
+    constexpr uint32_t kDisplayVBlankId = 0x44495350u; // 'DISP': a VBlank the VR title's display posted (native_vr.h, round 8)
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -869,6 +873,13 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     scheduleEvent(eeNow() + kVBlankPeriodCycles,
                   std::chrono::steady_clock::now() + kVBlankPeriod,
                   EeEvent{EeEventType::VBlankStart, 0, 0});
+#if defined(PS2X_VR)
+    // The VR title's pace (native_vr.h, round 8): the eye loop posts a guest VBlank at every display frame.
+    if (native_vr::paceOn())
+        native_vr::setVBlankPoster([](void *self, uint64_t hostNs)
+                                   { static_cast<EeScheduler *>(self)->postEvent(EeEvent{EeEventType::VBlankStart, kDisplayVBlankId, hostNs}); },
+                                   this);
+#endif
     publishSnapshot();
 }
 
@@ -3517,6 +3528,16 @@ void EeScheduler::processDueDeadlines()
 
         for (ScheduledEvent &scheduled : due)
         {
+#if defined(PS2X_VR)
+            // The VR title's pace: while the display posts the VBlanks, the 60 Hz one keeps its time and stands by.
+            if (scheduled.event.type == EeEventType::VBlankStart && native_vr::paceOn() && native_vr::displayDrivesVBlank())
+            {
+                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
+                              scheduled.hostDeadline + kVBlankPeriod,
+                              EeEvent{EeEventType::VBlankStart, 0, 0});
+                continue;
+            }
+#endif
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
@@ -3540,6 +3561,20 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+#if defined(PS2X_VR)
+        if (native_vr::paceOn())
+        {
+            // The VR title's pace: a display frame's VBlank (posted, so its end is scheduled here) or the 60 Hz one.
+            const bool display = event.id == kDisplayVBlankId;
+            if (display)
+                scheduleEvent(eeNow() + kVBlankDurationCycles, std::chrono::steady_clock::now() + kVBlankDuration,
+                              EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
+            native_vr::noteVBlank(display, display ? event.value
+                                                   : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                               std::chrono::steady_clock::now().time_since_epoch())
+                                                                               .count()));
+        }
+#endif
         // Round 60: a display list still walked on the DMA worker is applied
         // (its GS interrupt queued) before the VBlank's own work: the GS
         // finished it long before on the PS2, and the GP thread this VBlank

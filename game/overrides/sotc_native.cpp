@@ -5554,7 +5554,7 @@ namespace sotc_native
                 std::fprintf(stderr, "[vr] cinema bars %.2f at game frame %llu\n", bars, (unsigned long long)g_frame);
                 lastBars = bars;
             }
-            native_vr::noteFrameCamera(clipM, viewM, bars, g_frame, wide ? wideInv : nullptr);
+            native_vr::noteFrameCamera(clipM, viewM, bars, g_frame, wide ? wideInv : nullptr, real(0x014657D0u)); // (the step: GAMECORE +0x180)
         }
 #endif
         {
@@ -16458,6 +16458,77 @@ namespace b10switch
 {
     void install(PS2Runtime &runtime); // round B10 (b10_switch.cpp)
 }
+#if defined(PS2X_VR)
+// Round 8, the VR title's pace (native_vr.h): the eye loop posts a guest VBlank every display frame, so the VBlank
+// thread (t8, 0x1c80a0) turns 72 times a second at 72 Hz and lets the GP thread release a frame at each. Its 60 Hz work
+// stays at 60: on a turn that isn't one of the 60 Hz ticks, tickProcSound (0x1cb2c0, the SG2 engine's tick: the
+// sequencers, the streams) isn't called and the turn's VBlank counts are taken back (0x1c8110: ++*0x1e1314 unless
+// paused, the count getVIntrCnt and the cutscenes' clock read; 0x1c8128: ++*0x1e133c while *0x1e1340), so they count
+// 60 a second as before. The pads' tick (iosPadTickProc) runs every turn, as many as the frames or more, as on the PS2.
+namespace vrpace
+{
+    PS2Runtime::RecompiledFunction g_tickProcSound = nullptr;
+    void tickProcSoundHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto word = [rdram](uint32_t a) { uint32_t v; std::memcpy(&v, rdram + (a & 0x1FFFFFCu), 4); return v; };
+        auto put = [rdram](uint32_t a, uint32_t v) { std::memcpy(rdram + (a & 0x1FFFFFCu), &v, 4); };
+        {
+            // [vr-pace] every 10 s: the game's VBlank count (0x1e1314) and the sound engine's tick count (0x1e1564)
+            // over the wall time, both 60 a second when the 60 Hz work stays at 60
+            static double since = -1.0;
+            static uint32_t count0 = 0, sound0 = 0, turns = 0;
+            const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            ++turns;
+            if (since < 0.0 || now - since >= 10.0)
+            {
+                const uint32_t count = word(0x001E1314u), sound = word(0x001E1564u);
+                if (since >= 0.0)
+                    std::fprintf(stderr, "[vr-pace] %.1f s: the VBlank thread's turns %.1f/s, the game's VBlank count %.2f/s, the sound ticks %.2f/s\n", now - since,
+                                 turns / (now - since), (count - count0) / (now - since), (sound - sound0) / (now - since));
+                since = now, count0 = count, sound0 = sound, turns = 0;
+            }
+        }
+        if (!native_vr::paceOn())
+            return g_tickProcSound(rdram, ctx, runtime);
+        const int ticks = native_vr::takeSlowTicks();
+        if (ticks >= 1)
+        {
+            const uint32_t ra = GPR_U32(ctx, 31);
+            g_tickProcSound(rdram, ctx, runtime);
+            if (ticks < 2)
+                return;
+            if (runtime->transferPending() || ctx->pc != ra)
+            {
+                native_vr::giveBackSlowTick(); // switched threads inside: the next turn does it
+                return;
+            }
+            // after a long display frame, a second 60 Hz tick in this turn: its counts and its sound tick, as a VBlank
+            // the thread caught up on would have done
+            if (word(0x0026D9A0u) == 0u)
+                put(0x001E1314u, word(0x001E1314u) + 1u);
+            if (word(0x001E1340u) != 0u)
+                put(0x001E133Cu, word(0x001E133Cu) + 1u);
+            SET_GPR_U64(ctx, 4, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(word(0x0026D9A0u)))));
+            ctx->pc = 0x001CB2C0u;
+            return g_tickProcSound(rdram, ctx, runtime);
+        }
+        if (word(0x0026D9A0u) == 0u)
+            put(0x001E1314u, word(0x001E1314u) - 1u);
+        if (word(0x001E1340u) != 0u)
+            put(0x001E133Cu, word(0x001E133Cu) - 1u);
+        SET_GPR_U64(ctx, 2, 0u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+    void install(PS2Runtime &runtime)
+    {
+        if (!native_vr::enabled() || !runtime.hasFunction(0x001CB2C0u))
+            return;
+        g_tickProcSound = runtime.lookupFunction(0x001CB2C0u);
+        runtime.registerFunction(0x001CB2C0u, tickProcSoundHook);
+    }
+}
+#endif
+
 // After sotc_decomp::install (the natives at these addresses wrapped too).
 void installSotcNativeLate(PS2Runtime &runtime)
 {
@@ -16530,6 +16601,9 @@ void installSotcNativeLate(PS2Runtime &runtime)
     b8sched::install(runtime);           // round B8: record-less deliveries, the gate at timer reads (SOTC_B8SCHED)
     b9loop::install(runtime);            // round B9: a delivery in one loop turn, the ready bitmap (SOTC_B9LOOP)
     b10switch::install(runtime);         // round B10: the thread switch without the loop top (SOTC_B10SWITCH)
+#if defined(PS2X_VR)
+    vrpace::install(runtime);            // VR round 8: the VBlank thread's 60 Hz work at 60 while the display paces the game (SOTC_VR_PACE)
+#endif
     g_ps2xIopBatchEeCycles = s11rt::on(s11rt::kIop) ? s11rt::g_iopBatch : 2048u;
     g_ps2xSliceStretch = s13mot::on(s13mot::kSlice) ? s13mot::g_stretch : 1u;
     g_ps2xFpuZeroFast = s13mot::on(s13mot::kZeroDiv);

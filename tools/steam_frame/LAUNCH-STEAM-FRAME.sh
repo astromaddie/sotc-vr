@@ -31,7 +31,10 @@ case "$(basename "$here")" in
     # the eyes drawn and presented on Vulkan (SOTC_VK=0: the GL renderer as before)
     : "${SOTC_VK:=1}"
     [ "$SOTC_VK" = 0 ] && unset SOTC_VK
-    export SOTC_VR SOTC_VR_EYE_SIZE SOTC_VR_SKY
+    # a game frame for every display frame (the game's VBlank from the eye loop), so the game camera's motion isn't
+    # shown 5 frames in 6 at 72 Hz (docs/VR_ARCHITECTURE.md, round 8). SOTC_VR_PACE=0: the game's own 60 Hz.
+    : "${SOTC_VR_PACE:=1}"
+    export SOTC_VR SOTC_VR_EYE_SIZE SOTC_VR_SKY SOTC_VR_PACE
     [ -n "${SOTC_VK:-}" ] && export SOTC_VK
     # Turnip draws every pass straight into memory (sysmem), never binned: its autotune bins the draw-heavy two-layer
     # world passes, which costs them 1.6 to 2 times as much (docs/VR_ARCHITECTURE.md, round 6). SOTC_VK_SYSMEM=0: its choice.
