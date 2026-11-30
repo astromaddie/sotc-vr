@@ -4572,6 +4572,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         int vrMvState = 0;                  // 0 not built, 1 built, -1 failed
         uint64_t vrArenaUploaded = ~0ull; // the frame whose arena is in the GPU's buffer (the replays don't send it again)
         native_vr::FrameCamera vrCam;     // the frame's camera (handed over with its draws)
+        std::unordered_map<uint64_t, std::vector<native_renderer::SkinVertex>> vrBodySkin; // SOTC_VR_BODY: skinned meshes' bind poses
         // The draw's matrix for this pass.
         const float *vrClip(const Draw &d)
         {
@@ -6606,6 +6607,11 @@ void main()
                 uploadMesh(u.id, reinterpret_cast<const native_renderer::Vertex *>(u.bytes.data()), u.count);
                 break;
             case Upload::SkinnedKind:
+#if defined(PS2X_VR)
+                if (native_vr::enabled() && native_vr::settings().bodyEvery > 0)
+                    vrBodySkin[u.id].assign(reinterpret_cast<const native_renderer::SkinVertex *>(u.bytes.data()),
+                                            reinterpret_cast<const native_renderer::SkinVertex *>(u.bytes.data()) + u.count);
+#endif
                 uploadSkinned(u.id, reinterpret_cast<const native_renderer::SkinVertex *>(u.bytes.data()), u.count, u.indices.data(),
                               static_cast<uint32_t>(u.indices.size()));
                 break;
@@ -12244,6 +12250,114 @@ void main()
             }
             return fresh;
         }
+        // SOTC_VR_BODY=<n> (cam1): every n-th game frame, the vertical extent of what's drawn near the player, in the
+        // levelled game camera's frame (game units, y up): skinned meshes posed with the frame's palettes, the frame's
+        // own meshes, kept meshes by their boxes. [vr-body] lines; tools/steam_frame/vr_body.py reads them.
+        void vrBodyMeasure(const native_vr::Intrinsics &in)
+        {
+            const native_vr::FrameCamera &cam = r->vrCam;
+            if (!in.ok)
+                return;
+            auto toLevel = [&](const float clip[16], const float v[3], float o[3])
+            {
+                float q[4];
+                for (int k = 0; k < 4; ++k)
+                    q[k] = clip[k] * v[0] + clip[4 + k] * v[1] + clip[8 + k] * v[2] + clip[12 + k];
+                float c[3];
+                for (int k = 0; k < 3; ++k) // (the eye path's: inv x the clip's x, y, w)
+                    c[k] = in.inv[k * 3] * q[0] + in.inv[k * 3 + 1] * q[1] + in.inv[k * 3 + 2] * q[3];
+                for (int k = 0; k < 3; ++k)
+                    o[k] = in.level[k * 3] * c[0] + in.level[k * 3 + 1] * c[1] + in.level[k * 3 + 2] * c[2];
+            };
+            // the player, world -> the game camera (its view) -> canonical -> levelled
+            float pl[3];
+            {
+                float c[3];
+                for (int k = 0; k < 3; ++k)
+                    c[k] = (cam.view[k] * cam.player[0] + cam.view[4 + k] * cam.player[1] + cam.view[8 + k] * cam.player[2] + cam.view[12 + k]) * in.sign[k];
+                for (int k = 0; k < 3; ++k)
+                    pl[k] = in.level[k * 3] * c[0] + in.level[k * 3 + 1] * c[1] + in.level[k * 3 + 2] * c[2];
+            }
+            std::fprintf(stderr, "[vr-body] frame %llu player %.3f %.3f %.3f\n", static_cast<unsigned long long>(cam.gameFrame), pl[0], pl[1], pl[2]);
+            int k = 0;
+            for (const Draw &d : r->draws)
+            {
+                ++k;
+                if (d.state.screen || d.state.background || d.state.shadowVolume || d.state.reflectionSource)
+                    continue;
+                const Mesh *m = r->meshes.find(d.mesh);
+                if (!m || !m->count)
+                    continue;
+                float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+                uint32_t n = 0;
+                auto add = [&](const float v[3])
+                {
+                    float o[3];
+                    toLevel(d.clip, v, o);
+                    for (int j = 0; j < 3; ++j)
+                        lo[j] = std::min(lo[j], o[j]), hi[j] = std::max(hi[j], o[j]);
+                    ++n;
+                };
+                char kind = '?';
+                if (m->skinned)
+                {
+                    kind = 's';
+                    const auto it = r->vrBodySkin.find(d.mesh);
+                    if (it == r->vrBodySkin.end() || !d.state.skinPalette)
+                        continue;
+                    const size_t base = static_cast<size_t>(d.state.skinPalette - 1u) * 4u;
+                    for (const native_renderer::SkinVertex &sv : it->second)
+                    {
+                        float p[3] = {0, 0, 0};
+                        bool ok = true;
+                        for (int b = 0; b < 3 && ok; ++b)
+                        {
+                            if (sv.weight[b] == 0.0f)
+                                continue;
+                            const size_t at = base + static_cast<size_t>(sv.bone[b] + 0.5f) * 4u;
+                            if (at + 16u > r->palettes.size())
+                            {
+                                ok = false;
+                                break;
+                            }
+                            const float *P = r->palettes.data() + at;
+                            for (int j = 0; j < 3; ++j)
+                                p[j] += sv.weight[b] * (P[j] * sv.x + P[4 + j] * sv.y + P[8 + j] * sv.z + P[12 + j]);
+                        }
+                        if (ok)
+                            add(p);
+                    }
+                }
+                else if (m->dynamic)
+                {
+                    kind = 'd';
+                    if (m->first + m->count > r->arena.size())
+                        continue;
+                    for (uint32_t i = 0; i < m->count; ++i)
+                    {
+                        const native_renderer::Vertex &v = r->arena.data()[m->first + i];
+                        const float p[3] = {v.x, v.y, v.z};
+                        add(p);
+                    }
+                }
+                else if (m->box)
+                {
+                    kind = 'k';
+                    for (int c = 0; c < 8; ++c)
+                    {
+                        const float p[3] = {(c & 1) ? m->hi[0] : m->lo[0], (c & 2) ? m->hi[1] : m->lo[1], (c & 4) ? m->hi[2] : m->lo[2]};
+                        add(p);
+                    }
+                }
+                if (!n)
+                    continue;
+                const float cx = 0.5f * (lo[0] + hi[0]) - pl[0], cz = 0.5f * (lo[2] + hi[2]) - pl[2];
+                if (cx * cx + cz * cz > 9.0f || hi[1] - lo[1] > 20.0f) // within 3 units of the player, no landscape
+                    continue;
+                std::fprintf(stderr, "[vr-body] frame %llu draw %d %c n %u mesh %llx lo %.3f %.3f %.3f hi %.3f %.3f %.3f\n", static_cast<unsigned long long>(cam.gameFrame), k,
+                             kind, n, static_cast<unsigned long long>(d.mesh), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+            }
+        }
         void vrIdle()
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -12262,7 +12376,71 @@ void main()
             GLuint queries[8] = {};
             uint64_t queryFrame[4] = {};
             bool queryUsed[4] = {};
+            GLuint scaleTex = 0; // int1: the live world scale's value ("1.8x"), premultiplied
+            uint32_t scaleW = 0, scaleH = 0;
+            char scaleText[8] = {};
         } m_vgl;
+        // int1: the value's picture for the text (digits, '.', 'x'; a 5 x 7 font at 4 texels a dot, white with a dark
+        // edge on a dimmed box), made again only when the text changes. False: nothing to show.
+        bool vrScaleLabel(const char *text)
+        {
+            static const uint8_t font[12][7] = {
+                {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
+                {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+                {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+                {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}, {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11},
+            };
+            if (m_vgl.scaleTex && std::strcmp(text, m_vgl.scaleText) == 0)
+                return true;
+            const int n = static_cast<int>(std::strlen(text));
+            if (n <= 0 || n > 7)
+                return false;
+            constexpr int kDot = 4, kPad = 3;
+            const int dw = n * 6 - 1 + 2 * kPad, dh = 7 + 2 * kPad; // in font dots
+            const uint32_t w = static_cast<uint32_t>(dw * kDot), h = static_cast<uint32_t>(dh * kDot);
+            std::vector<uint8_t> on(static_cast<size_t>(dw) * dh, 0);
+            for (int c = 0; c < n; ++c)
+            {
+                const char ch = text[c];
+                const int g = ch >= '0' && ch <= '9' ? ch - '0' : ch == '.' ? 10 : ch == 'x' ? 11 : -1;
+                if (g < 0)
+                    continue;
+                for (int y = 0; y < 7; ++y)
+                    for (int x = 0; x < 5; ++x)
+                        if (font[g][y] & (0x10 >> x))
+                            on[static_cast<size_t>(kPad + y) * dw + kPad + c * 6 + x] = 1;
+            }
+            std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4u);
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    const int fx = static_cast<int>(x) / kDot, fy = dh - 1 - static_cast<int>(y) / kDot; // (rows bottom up)
+                    bool edge = false;
+                    for (int dy = -1; dy <= 1 && !edge; ++dy)
+                        for (int dx = -1; dx <= 1 && !edge; ++dx)
+                        {
+                            const int ex = fx + dx, ey = fy + dy;
+                            edge = ex >= 0 && ey >= 0 && ex < dw && ey < dh && on[static_cast<size_t>(ey) * dw + ex];
+                        }
+                    const bool lit = on[static_cast<size_t>(fy) * dw + fx] != 0;
+                    const uint8_t v = lit ? 240 : 0, a = lit ? 255 : edge ? 230 : 140; // premultiplied: white, black edge, dimmed box
+                    uint8_t *p = &px[(static_cast<size_t>(y) * w + x) * 4u];
+                    p[0] = p[1] = p[2] = v, p[3] = a;
+                }
+            if (!m_vgl.scaleTex)
+                glGenTextures(1, &m_vgl.scaleTex);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, m_vgl.scaleTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            m_vgl.scaleW = w, m_vgl.scaleH = h;
+            std::snprintf(m_vgl.scaleText, sizeof m_vgl.scaleText, "%s", text);
+            return true;
+        }
         bool vrGlInit()
         {
             static const char *vs = R"(#version 330 core
@@ -12669,6 +12847,7 @@ void main()
             int scene = -1;          // shown: 0 gameplay, 1 cinema (cutscenes, menus without the world)
             int wantCinema = 0;      // fresh frames in a row that want the other scene
             double switchAt = -1;    // the fade's start
+            double cutAt = -1;       // cam1: a big camera cut's fade (black at once, up over SOTC_VR_CUT_FADE)
             float cinemaYaw = 0, cinemaHeight = 0;
             bool haveFrame = false, hudValid = false, hudEmpty = false;
             uint64_t hudSkipped = 0, hudDrawn = 0; // the game frames whose HUD was empty (not drawn) and drawn
@@ -12695,6 +12874,10 @@ void main()
                     haveFrame = true;
                     hudValid = false;
                     in = native_vr::intrinsics(r->vrCam);
+                    if (r->vrCam.cut == native_vr::kCutFade && s.cutFade > 0.0f)
+                        cutAt = f.now;
+                    if (s.bodyEvery > 0 && r->vrCam.hasPlayer && r->vrCam.gameFrame % static_cast<uint64_t>(s.bodyEvery) == 0u)
+                        vrBodyMeasure(in);
                     // The scene: the cinema while the cinema bars are up or the frame has no world (menus, logos).
                     uint32_t world = 0;
                     for (const Draw &d : r->draws)
@@ -12880,6 +13063,9 @@ void main()
                             drawnShown.dt = r->vrCam.dt;
                             drawnShown.gameTime = r->vrCam.gameTime;
                             std::memcpy(drawnShown.cam, cp, sizeof(drawnShown.cam));
+                            std::memcpy(drawnShown.raw, r->vrCam.rawPos, sizeof(float) * 3);
+                            std::memcpy(drawnShown.raw + 3, r->vrCam.rawFwd, sizeof(float) * 3);
+                            drawnShown.cut = fresh ? r->vrCam.cut : 0;
                             std::memcpy(drawnShown.q, f.head.quat, sizeof(drawnShown.q));
                             std::memcpy(drawnShown.p, f.head.pos, sizeof(drawnShown.p));
                             drawnShown.locatedFor = native_vr::ringNow().locatedFor;
@@ -12991,13 +13177,20 @@ void main()
                     const native_vr::Frame &outF = ahead ? m_pendF : f;
                     const GLuint *outPics = ahead ? m_pendPics : pics;
                     const bool haveOut = !ahead || m_pend;
+                    // int1: the live world scale's value while it changes (the picture made before the eyes are drawn)
+                    char scaleText[8] = {};
+                    const bool scaleShown = scene == 0 && haveOut && image[0] && image[1] && native_vr::scaleLabel(f.now, scaleText) && vrScaleLabel(scaleText);
                     for (int e = 0; e < 2 && image[0] && image[1]; ++e)
                     {
                         if (scene == 0)
                         {
                             vrBindImage(image[e], ew, eh);
                             if (haveOut)
-                                vrFullQuad(0, fade, outPics[e]);
+                            {
+                                // (a big camera cut: the world black at once and up over cut_fade, smoothstep)
+                                const float u = cutAt < 0 ? 1.0f : static_cast<float>(std::clamp((f.now - cutAt) / s.cutFade, 0.0, 1.0));
+                                vrFullQuad(0, fade * u * u * (3.0f - 2.0f * u), outPics[e]);
+                            }
                             else
                             {
                                 glClearColor(0, 0, 0, 1);
@@ -13011,6 +13204,23 @@ void main()
                                 glEnable(GL_BLEND);
                                 glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                                 vrQuad(q, 1, fade, m_vgl.hud.texture);
+                                glDisable(GL_BLEND);
+                            }
+                            if (scaleShown)
+                            {
+                                // on the HUD plane, centred, a little below the middle, 0.15 of its width
+                                float hc[4][3], lc[4][3], q[4][4];
+                                native_vr::hudCorners(outF.head, 0.75f, hc);
+                                const float lw = 0.15f, lh = lw * 1.3333f * static_cast<float>(m_vgl.scaleH) / static_cast<float>(m_vgl.scaleW);
+                                const float u0 = 0.5f - lw * 0.5f, v0 = 0.74f;
+                                const float uv[4][2] = {{u0, v0}, {u0 + lw, v0}, {u0, v0 + lh}, {u0 + lw, v0 + lh}};
+                                for (int k = 0; k < 4; ++k)
+                                    for (int i = 0; i < 3; ++i)
+                                        lc[k][i] = hc[0][i] + uv[k][0] * (hc[1][i] - hc[0][i]) + uv[k][1] * (hc[2][i] - hc[0][i]);
+                                vrPanel(outF.eye[e], lc, q);
+                                glEnable(GL_BLEND);
+                                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                vrQuad(q, 1, 1.0f, m_vgl.scaleTex);
                                 glDisable(GL_BLEND);
                             }
                         }
