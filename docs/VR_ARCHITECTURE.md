@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-29, rounds 1 to 5. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-11-30, rounds 1 to 9. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -233,6 +233,10 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_DUMP_EVERY`, `SOTC_VR_DUMP_DIR` | off | both eye images and the HUD as PPMs every n eye frames |
 | `SOTC_VR_STEADY` | off | the steadiness measure, a line per displayed frame, and the cadence log's C lines (round 8) |
 | `SOTC_VR_PACE` | 1 (launcher) | a guest VBlank every display frame, so a game frame per display frame; 0 the game's own 60 Hz (round 8) |
+| `SOTC_VR_AHEAD` | 1 | the gameplay eyes drawn one display frame ahead (round 3); 0 drawn, finished and released in the same frame |
+| `SOTC_VR_RING` | `~/.local/share/SotCFrameVR/vr-ring.txt` | the ring log's records (round 9); 0 keeps only the `[vr-ring]` summaries |
+| `SOTC_VR_VIB_BENCH` | off | the vibration bench: five ways of sending the frame, that many seconds each, opened by 1 to 5 blinks (round 9) |
+| `SOTC_VR_EARLY_RELEASE` | 0 | Vulkan, render-ahead: the images released and the frame ended before the next pictures are recorded (the bench's segment 4) |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
@@ -1369,6 +1373,104 @@ but the wear test is the check that the vibration is gone. Characters still move
 display's.
 
 
+## The vibration that only shows worn (round 9, 2026-11-30)
+
+Worn twice at 72 Hz, before and after the pace (round 8): a constant sideways vibration in gameplay, about a degree,
+"like 30 times a second, maybe more". Head turns, the cinema and the HUD are fine, and pacing didn't change it. The
+first worn log had 72 eye frames a second, nothing missed and 59.9 new game frames a second; the second (paced) had
+about 65 new frames a second, 36 to 63 missed display frames per 10 s in the heavy windows, the GPU at 14 to 15 ms at
+1600 (forced runs say 11 to 12) and SteamVR halving the rate (`period=27.77ms`) for a few windows. Those misses are
+a second problem (jolts, the eye size). The steady vibration was there in the first log without them. Forced runs
+never showed it: their cadence C lines don't alternate.
+
+### The ring log
+
+Every display frame keeps a record (`native_vr::RingRec`, filled by `beginFrame`, the eye loop and `endFrame`):
+
+- when the wait came back (steady clock) and the XR time then (`XR_KHR_convert_timespec_time`, now on whenever it's
+  offered), xrWaitFrame's display time and period;
+- the display time the views were located for and the head there;
+- the newest game frame the eye loop holds, and what the submitted picture shows: its game frame, that frame's step,
+  the game time, the levelled game camera as the eyes show it (`shownPose`), the head pose and the display time it
+  was drawn for;
+- what xrEndFrame got (display time, the views' head), the swapchain images, the release and end times and the XR
+  time after xrEndFrame, the eye loop's wait before the release, and (Vulkan) whether the submission that released
+  the images was done on the GPU by the next frame's wait.
+
+It costs a struct copy a frame. A writer thread prints `[vr-ring]` every 720 frames (10 s at 72 Hz): for each series,
+its mean, spread and period-2 part (the series against (-1)^frame: a steady +-a alternation reads a, noise reads about
+its spread over the square root of the count), the shown camera's jump off the middle of its neighbours (mm, and as a
+point 3 m away), the submitted head's, the game step and the shown game time's step against the display's, the held
+frame minus the shown one, repeats and skips, drawn against submitted (pose and time), and the GPU check. Camera cuts
+(over 20 cm or 5 degrees) are counted apart. The records go to `SOTC_VR_RING` (default
+`~/.local/share/SotCFrameVR/vr-ring.txt`, 0 for none, capped at 64 MB, about 50 minutes) and
+`tools/steam_frame/vr_ring.py vr-ring.txt` reads them by bench segment or 10 s windows, flagging any period-2 part over
+four times its noise floor.
+
+A forced run's XR times are meaningless (standby), so the margins only read on worn frames, and its drawn-against-
+submitted time is off by the own clock's 0.7 ms (68.6 Hz realised against a 72 Hz prediction).
+
+### Reading the loop against Trespasser, God Hand and the playbook
+
+Trespasser (RenderVR.cpp) locates the views at predictedDisplayTime, draws, releases and ends the frame with that time
+and those views, with nothing queued in between. God Hand (StereoXR.cpp) locates at predictedDisplayTime too, but its
+pictures are made on the GS thread at the game's rate, which copies, submits and releases at the field's end; the eye
+thread ends every display frame with the newest finished pair and its own poses. What SotC does differently, and what
+each could do worn:
+
+1. Render-ahead (`SOTC_VR_AHEAD`). Frame N goes out with the pictures and views of turn N-1, located for turn N-1's
+   display time plus a period, two periods ahead of the wait. If the display grid ever shifts (a wait that comes back
+   for another slot), the submitted time and the time the views were for differ. The ring checks it frame by frame.
+2. The Vulkan queue order. In render-ahead, turn N records and submits frame N+1's whole render before releasing
+   frame N's images, and the runtime's own work for frame N (the release, xrEndFrame) lands on the same in-order queue
+   behind it. So frame N is only done, as the compositor sees it, when N+1's render is: one GPU frame later than the
+   copies. Neither Trespasser nor God Hand queue the next picture before the release. At 5 ms of GPU that's on time;
+   at 14 to 15 ms (worn at 1600) it isn't, which fits the second log's misses and SteamVR's half rate. The ring's GPU
+   check sees it.
+3. The pace's VBlank is posted when the wait returns, so worn the game's step follows xrWaitFrame's return times;
+   forced, the own clock is even. An alternating return would alternate the game's step and the camera's travel while
+   the display steps evenly. The ring has the wait intervals, the game step and the shown game time against the
+   display's.
+4. The HUD is drawn into the same eye image with the drawn pose and was fine worn, so whatever vibrates moves the
+   world inside the picture rather than the whole layer: a wrong reprojection of the layer would have taken the HUD
+   with it. That makes 2 and 3 likelier than a pose that alternates at submission, but doesn't prove either.
+5. SteamVR's client log (`xrclient_celosia.txt`) has `Enable advanced image processing of scene textures` in both
+   worn sessions (13 s and 63 s in) and in none of the forced runs, today's included. It comes from SteamVR's
+   `CVRCompositorSharedTextures::UpdateTextureSet`; what it does to the picture isn't known. Its `fdm_injection layer
+   found` line is in every session, forced or worn. If no bench segment is free of the vibration, this is the next
+   suspect, and it's SteamVR's.
+
+Nothing in the code reading proves one of these is the vibration, so the default is unchanged.
+
+### The bench (`SOTC_VR_VIB_BENCH=<seconds>`)
+
+Five ways of sending the frame in turn, each for that long, each opening with as many short black blinks (0.12 s, every
+0.4 s) as its number:
+
+| Segment | Blinks | What |
+| --- | --- | --- |
+| 0 | 1 | as shipped |
+| 1 | 2 | render-ahead off: drawn for this frame's display time, finished (`glFinish`) and released |
+| 2 | 3 | the layer with this turn's newest views over last turn's pictures (head turns should feel wrong here) |
+| 3 | 4 | the pace off: the game's own 60 Hz VBlanks (round 8's 12 Hz beat comes back) |
+| 4 | 5 | render-ahead with the copies submitted, the images released and the frame ended before the next pictures are recorded, no wait (Vulkan; `SOTC_VR_EARLY_RELEASE=1` alone) |
+
+`[vr-bench]` gives the ring summary of each finished segment. For a worn bench, `SOTC_VR_EYE_SIZE=1280` in the same
+diag.env, so missed frames don't get mixed into it (8.4 ms of GPU forced, against 11 to 12 at 1600).
+
+Forced at 1280 (R3, 25 s segments, the route with the ride): 68.3 to 68.7 eye frames a second in every window, nothing
+missed, GPU 8.4 ms mean, 11.0 at most. In every segment the shown camera's period-2 part was 0.15 mm or less (0.003
+degrees for a point 3 m away), the pose drawn was the pose submitted to the last digit (0.000 degrees) except in
+segment 2 (5.6 degrees at most, as designed), the pace off brought back the repeats (148 in 25 s) and early release
+held the same rates with no repeats. So the bench switches cleanly and the ring sees the 60 on 72 beat. Whether any
+segment is free of the vibration is the wear test's to say.
+
+### The GPU worn
+
+At 1600 the worn GPU span was 14 to 15 ms against 11 to 12 forced on the same route. The difference is the session
+being live (the compositor composing, SteamVR's layer and image processing above); 1600 doesn't fit 72 Hz worn. The eye
+size is the user's call; the default stays 1600.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1408,4 +1510,5 @@ display's.
 | The soft shadow's darkening over the volumes' square | sharp1 | at most 1 level in up to 0.06% of pixels (A1b) | |
 | The sharper sky (`SOTC_VR_SKY`, off) | sharp1 | A/B crops at the eye size, 1024 and 512 (A2, A3, A4); 1600 holds the ride with 1024 (E2, E3) | |
 | The game paced to the display (`SOTC_VR_PACE`, on) | judder1 | 99.4% of display frames a new game frame, the 95th percentile jump with the camera moving 0.98 to 0.09 degrees, the 60 Hz work at 60.0/s, cutscenes at the same times (A0, B2) | |
+| The display-frame ring log (`[vr-ring]`, vr-ring.txt) and the vibration bench | vib1 | every segment switched in a forced run, the pace off brought its repeats back, drawn and submitted poses identical outside segment 2 (R1, R3) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |
