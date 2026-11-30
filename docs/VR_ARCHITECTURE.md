@@ -1599,6 +1599,15 @@ same as A4's with head culling off: it's the alternating fov in our own eye imag
 since it gets that fov with the frame (the user's head-culling-off launch read 0.03 to 0.08). The static draws, which
 don't depend on the eye's fov, go from metres to millimetres (float precision over 200 to 500 m).
 
+Culling on turns (H1, round 2's turns 0, 45, 90, 135, 180, 0 down 55 and 0 up 50, a dump 3 s into each, head culling):
+floor, walls and pillars complete at every turn, nothing missing. What's culled didn't change, only the inverse.
+
+The final package as it installs (F1, 1600 eyes, the scripted head, the route with the ride, 330 s): 68.6 eye frames
+a second mean and 68.3 at the lowest over 21 windows (the ride's 8 at 68.6), nothing missed, GPU 12.2 ms mean and
+12.5 at most (vib2's F1: 11.9 and 12.4), steadiness 0.025 / 0.029 / 0.025 degrees mean still, turning and fast
+(vib2: 0.024 / 0.029 / 0.024), the picture's period-2 jump 0.001, 0.029 and 0.015 degrees, and no world draws after a
+turn in 19 843 late turns.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
