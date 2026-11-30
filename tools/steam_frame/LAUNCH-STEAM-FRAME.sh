@@ -43,8 +43,8 @@ case "$(basename "$here")" in
         export TU_DEBUG="${TU_DEBUG:+$TU_DEBUG,}sysmem"
     fi
     # SteamVR's implicit FDM injection layer (XrApiLayer_VALVE_fdm_injection) off: it puts a fragment density map with
-    # gaze offsets on every Vulkan pass the size of the swapchain, and our own eye-sized passes are that size, so worn
-    # the world picture jumped between two places every frame (docs/VR_ARCHITECTURE.md, round 10). SOTC_VR_STEAM_FDM=1
+    # gaze offsets on every Vulkan pass the size of the swapchain, and our own eye-sized passes are that size: the likely
+    # cause of the worn world picture jumping between two places every frame (docs/VR_ARCHITECTURE.md, round 10). SOTC_VR_STEAM_FDM=1
     # keeps it.
     if [ "${SOTC_VR_STEAM_FDM:-0}" != 1 ]; then
         export DISABLE_VULKAN_FDM_INJECTION_LAYER=1
