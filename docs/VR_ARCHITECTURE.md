@@ -277,6 +277,8 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_EARLY_RELEASE` | 0 | Vulkan, render-ahead: the images released and the frame ended before the next pictures are recorded (the bench's segment 4) |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
 | `SOTC_VR_CAM_VEIL` | 1 | geometry hung in front of the game camera drawn as a full-screen veil (round 17); 0 drawn as the world |
+| `SOTC_VR_CAM_VEIL_SCALE` | 1.75 | how much a camera veil is magnified about the middle in the eyes (round 18); 1 as drawn |
+| `SOTC_VR_CAM_VEIL_ONLY` | off | debugging: the eyes and the cinema draw only the camera veils |
 | `SOTC_VR_LOG_2D` | off | every kind of screen-space draw once and where it went, and the world draws that nearly fill the game camera's view (`[vr-big]`) |
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
@@ -2064,6 +2066,53 @@ sepia models; a dust sprite at 0.42 units, off to one side, matched an earlier l
 | Dying blur, impact zooms, the fall glow, depth of field, bloom | native screen effects | each eye, as before |
 | The motion trail | the last picture shown | left out, as before |
 
+## Reminiscence's flicker frame scaled out of the eye (round 18, tint3, 2026-12-01)
+
+Worn after round 17: "much better but there is still a square frame in the middle, a holdover from the shifting
+grain effect". The two sepia planes did cover the whole eye, but not evenly.
+
+### What the frame is
+
+`SOTC_VR_CAM_VEIL_ONLY=1` (new, debugging) draws only the camera veils into the eyes and the cinema, over black; with
+the bloom, the glow, depth of field, the screen blur and the zFog off as well (R3, the worn2 replay) what's left is the
+two planes alone. Their middle is even, to within one 8-bit level, but only inside 0.66 to 0.74 of the screen
+horizontally and 0.62 to 0.69 vertically. Past that the vertex alpha falls off to the edge in rings with cut corners,
+one or two levels a ring. Both the even middle and the rings zoom and brighten a little from frame to frame: the
+middle measured 26 to 35 over black, and the larger it is the dimmer. That's Reminiscence's old-film flicker. On a TV
+it's a vignette round the picture. In the eye the game's screen is the whole eye, so the vignette sat about 35 degrees
+out from the middle of the view: a square frame round the middle, jumping with the flicker. There's no visible grain
+texture: the additive plane (opacity 0.09 to 0.11) changes the middle by less than a level.
+
+The log now names the pass and the draws' texture wrap, UV offset and clamp:
+`[vr-camveil] game frame 13217 eye: layer 18 blend 1 tex 63975e77937fe39 (wrap 0) verts 96 opacity 0.09 uv offset
+0.0000 0.0000 clamp 0 at 0.184..0.184 units, screen -1.27 -1.08 1.28 1.08` and the same for the 30-vertex plane at
+opacity 0.80 (screen -1.26 -1.18 1.26 1.19). Neither scrolls its texture; the flicker is the planes themselves.
+
+### The rule now
+
+In the eyes a camera veil is drawn magnified about the middle by `SOTC_VR_CAM_VEIL_SCALE` (1.75, so the smallest
+even middle measured, 0.62 of the screen, reaches past the eye's edge). The rings land outside the eye and the flicker
+stays as an even change of brightness over the whole view. The cinema is left as it was: its camera makes the planes
+ten screens wide, so the rings never reach the picture. `SOTC_VR_CAM_VEIL_SCALE=1` goes back to round 17.
+
+### Evidence
+
+- The planes alone (`SOTC_VR_CAM_VEIL_ONLY=1`, the bloom, the glow, depth of field, the screen blur and the zFog off),
+  the worn2 replay with the scripted turns (0, -60, +60, up 40 degrees): 72 gameplay eye pictures each, both eyes.
+  Before (R3, round 17's rule), 52% of each eye on average (59% at most) is off the middle's level, in the stepped
+  rings; after (R4, 1.75), 0% of any picture. The middle's level still changes from picture to picture (25 to 35 over
+  black), the flicker. Sheets: `veil-only-before-after.png`, `veil-only-crops-right-edge.png` and
+  `veil-only-crops-top-edge.png` in `D:\code\sotc-vr\.claude\scratch	int3\`, crops where the frame's right and
+  top edges ran, at 0 and -60 degrees, in both eyes.
+- The full picture (R1 before, R5 after, the same replay and turns): crops where the frame's edges ran at 0, +-45 and
+  +-60 degrees (`crops-before-after.png`). There the scene's own detail is tens of levels and the rings one to three,
+  so they don't show in a still; worn, the frame was visible because it held still on the screen and jumped with the
+  flicker while the world turned behind it.
+- Both camera veils still match in the eyes and on the cinema (`[vr-camveil]` with the pass, R5).
+- The fight's pace, the same replay before and after with the 2D log on: 63.8 eye frames a second mean (lowest window
+  56.8, 185 missed, GPU 13.5 ms) before, 66.0 (59.1, 167 missed, GPU 13.2 ms) after. The planes were already drawn
+  over the whole eye; magnifying them costs nothing.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -2120,4 +2169,5 @@ sepia models; a dust sprite at 0.42 units, off to one side, matched an earlier l
 | The near view (`SOTC_VR_VIEW=near`, the right grip's distance) | near1 | Wander 2 m ahead at the eye line, whole pictures at every head turn at the shrine (N1); vib3's repro as int1's (M1); the route at 68.6 mean, nothing missed (F2); the distance's label and log (R2, R3) | |
 | Near-full see-through 2D over the whole eye (`SOTC_VR_VEIL_WIDE`) | tint1 | the test sprite over the whole eye at every head turn, the game's layer 26 sprite stretched (T1); the old rule's run for the pace (B1) | |
 | Geometry hung in front of the game camera as a full-screen veil (`SOTC_VR_CAM_VEIL`), Reminiscence's sepia | tint2 | the replayed worn recording: the sepia over the whole eye at every turn and looking up, the teleport scene's cinema picture tinted edge to edge (F1), the square before (P2); only the two sepia models matched in the replay and the shrine route (F1, F2) | |
+| Camera veils magnified so Reminiscence's flicker vignette sits outside the eye (`SOTC_VR_CAM_VEIL_SCALE`) | tint3 | the planes alone even over the whole eye in all 72 gameplay pictures (R4), against 52% of the eye in rings before (R3); the full picture before and after (R1, R5) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

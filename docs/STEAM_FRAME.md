@@ -474,3 +474,17 @@ the teleport scene tinted edge to edge. The planes now cover both eyes instead o
 the tint is up (the fight's replay 69.8 eye frames a second before, 67.2 after). The ride is unchanged against the shipped build on the same route (66.0 and 66.1 eye frames a second past the desk headset's half-rate start). `SOTC_VR_LOG_2D` now lists
 every screen-space draw and where it went, plus world draws that nearly fill the game camera's view. Details:
 docs/VR_ARCHITECTURE.md (round 17), which corrects round 16's account of the tint.
+
+## VR round 18: Reminiscence's flicker frame scaled out of view (tint3, 2026-12-01)
+
+Worn after round 17 there was still a square frame round the middle of the view. Drawing only the two sepia planes
+over black (`SOTC_VR_CAM_VEIL_ONLY=1`, a new debugging switch, on the worn2 replay) showed why: they're only even
+inside 0.62 to 0.74 of the screen, then their alpha falls off to the edge in stepped rings, and the whole thing zooms
+and brightens a little every frame. That's Reminiscence's old-film flicker and vignette. On a TV it frames the picture;
+in the eye the game's screen is the whole eye, so it was a square about 35 degrees out, jumping with the flicker. There
+isn't a visible grain texture: the additive plane changes the middle by less than a level. In the eyes the planes are
+now drawn 1.75 times bigger about the middle (`SOTC_VR_CAM_VEIL_SCALE`, 1 for round 17), so the rings sit outside the
+eye and the flicker is an even change of brightness. The planes alone go from 52% of each eye off the middle's level
+to 0% in all 72 pictures, at 0, +-60 degrees and looking up, in both eyes. The cinema needed nothing (its camera puts
+the rings ten screens out). The fight's GPU time is the same, 13.5 ms before and 13.2 after on the replay. Details:
+docs/VR_ARCHITECTURE.md (round 18).
