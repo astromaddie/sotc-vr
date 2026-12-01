@@ -102,7 +102,8 @@ game units, 0.136 m in the play space at 1.36.
 | Heat haze (2D tested against depth) | the shimmer behind the eagle | eye clip (its matrix is a real clip matrix) |
 | Bloom, glow, depth of field, screen blur, background image | screen-space effects on the eye's picture | per eye, each eye's own targets and history |
 | Motion trail (`previousFrame`) | last picture over the new one | left out |
-| 2D over the whole screen (fades, the pause dim, the front fog), and see-through 2D over at least 90% of it (Reminiscence's tint, round 16) | full-screen veils | in the eyes and on the cinema screen as drawn (a uniform veil has no depth to get wrong); one that stops short of an edge is stretched out to it |
+| 2D over the whole screen (fades, the pause dim, the front fog), and see-through 2D over at least 90% of it (round 16) | full-screen veils | in the eyes and on the cinema screen as drawn (a uniform veil has no depth to get wrong); one that stops short of an edge is stretched out to it |
+| Flat geometry hung just in front of the game camera, covering its screen (Reminiscence's sepia, round 17) | full-screen veils made of models | the game camera's own clip in the eyes and on the cinema screen, no depth test |
 | Other 2D (HUD gauges, subtitles, menus, windows) | flat overlays | the HUD plane, below |
 | Every draw while the cinema bars are up, or a frame with no 3D at all | cutscenes, logos, title, loading | the cinema, below |
 
@@ -275,6 +276,8 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_VIB_BENCH` | off | the vibration bench: five ways of sending the frame, that many seconds each, opened by 1 to 5 blinks (round 9) |
 | `SOTC_VR_EARLY_RELEASE` | 0 | Vulkan, render-ahead: the images released and the frame ended before the next pictures are recorded (the bench's segment 4) |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
+| `SOTC_VR_CAM_VEIL` | 1 | geometry hung in front of the game camera drawn as a full-screen veil (round 17); 0 drawn as the world |
+| `SOTC_VR_LOG_2D` | off | every kind of screen-space draw once and where it went, and the world draws that nearly fill the game camera's view (`[vr-big]`) |
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
 | `SOTC_VR_CULL_PAIR` | drawn | `turn`: a frame handed over with the newest wide camera, not the one its draws used (round 11's A/B) |
@@ -1904,6 +1907,9 @@ ahead; looking back from a galloping horse may miss near ground.
 
 ## Every full-screen overlay over the whole eye (round 16, tint1, 2026-12-01)
 
+Round 17 found the real tint: it isn't 2D, and this round's rule never touched it. What's below about the tint's
+shape and where it went is a guess that turned out wrong; the rule itself still stands for near-full see-through 2D.
+
 The user replayed the first colossus in Reminiscence and saw a sepia box in the middle of the view, about the size of
 the flat screen, with the world untinted round it; on the cinema screen it covered all but a strip down the right.
 Their recording (83 s of the compositor mirror) has the box head-locked where the HUD plane sits, so the tint was
@@ -1941,7 +1947,7 @@ From the code (sotc_native.cpp's 2D ranges, graphFrameFinish's screen effects, t
 
 | Overlay | What it is | In VR now |
 | --- | --- | --- |
-| Reminiscence's tint | a near-full see-through 2D sprite | the eyes, stretched to the edges; the whole cinema screen |
+| Reminiscence's tint | (wrong: it's geometry, see round 17) | (round 17) |
 | The layer 26 sprite on the opening (alpha 0x1a, to 0.90 right and top) | the same shape | the eyes, stretched |
 | Fades to black or white (fadeScreen, layer 27), the flash when a colossus falls | full-screen 2D | the eyes, as before |
 | The pause dim, the front fog (drawFrontFog, layer 20, every frame outdoors) | full-screen 2D | the eyes, as before |
@@ -1988,6 +1994,75 @@ periods) in every run, and the route's walk to Agro didn't happen, so neither ru
 - Steadiness, still / turning / fast, mean: 0.025 / 0.029 / 0.025 degrees in T1, 0.025 / 0.029 / 0.024 in B1.
 - Some of T1's dumps looking 40 to 50 degrees right show a flat light patch low on the left; B1 never looked there
   from that spot, so I don't know yet whether that's new.
+
+## Reminiscence's sepia is geometry, not 2D (round 17, tint2, 2026-12-01)
+
+Round 16's fix didn't touch the real tint. Worn, the sepia was still a 4:3 square over the view and over the cinema
+screen, and it looked like three layers at different depths that didn't line up.
+
+### Getting there
+
+The user played into Reminiscence with `SOTC_INPUT_RECORD` on: load, ride out from the shrine, "Begin Reminiscence
+Mode?" at colossus 1, the teleport scene, the fight, pause, quit (worn2, 18 781 ticks). I replayed that recording on
+the Frame with `SOTC_INPUT_REPLAY` and the card's copy it made (`PS2X_MEMCARD_DIR` at a folder with the `.mcd` as
+`Mcd001.ps2`). The replay follows the worn run's scenes to the frame (cinema at 12 518, the fight from 13 217, the
+pause at 18 505, against 12 517, 13 216 and 18 504 worn) with the scripted head and the head's culling, so there was
+no need for `SOTC_VR_CULL=game`. It takes about four minutes a run to get to the fight. For my own walk in round 16 and
+early this round: the pause menu at the shrine only has Options and Quit Game; Reminiscence is offered out at the
+colossus' arena (`gameflowStartMenuKaisou`, `ReplayInScript`).
+
+### What the tint is
+
+The 2D log (`SOTC_VR_LOG_2D`, now every screen-space draw and where it went) shows nothing new in the fight: the
+front fog, the fades, the sword's light strips, the heat haze copies, the pause dim. So it isn't 2D, and round 16's
+rule (see-through 2D over 90% of the screen) was never going to catch it; round 16's account of it was wrong.
+
+Then:
+
+- With `SOTC_NATIVE_IDCOLOR=1` (every model its own flat colour, 2D dropped) the box stayed, in model colours, and with
+  `=8` (only layers 8 and up coloured) too: geometry, layer 8 or later.
+- A new log of world draws that nearly fill the game camera's view (`[vr-big]`, run with `SOTC_VR_CULL=game`) found
+  two, from the fight's first frame: layer 18, a 30-vertex flat model at 0.175 units from the camera at opacity 0.80,
+  and a 96-vertex one at 0.184 units, additive at 0.11. Both reach about 1.26 of the screen past every edge.
+
+That's the game's sepia: flat models hung a hand's width in front of its camera, covering its screen. On the PS2 they
+are a full-screen overlay. In the eyes they were drawn as the world, so they were a small square floating at the game
+camera's place, two squares at slightly different depths, seen with each eye's parallax that close up: the user's
+three layers that don't line up. On the cinema screen they covered the game camera's 4:3 view of a wider picture.
+
+### The rule now
+
+A world draw from layer 8 on whose vertices, through the game camera's own clip (the wide camera's taken back with
+`wideInv`), are all in front, flat (nearest and farthest within 10%), nearer than 0.3 units, centred on the screen and
+reaching every edge, is a camera veil (`vrCamVeil`). In the eyes and on the cinema screen it's drawn with the game
+camera's clip instead of the eye's, and with no depth test, so the game's screen edges become the eye's: the sepia
+covers the whole eye, the same in both eyes, the same as a 2D veil. `[vr-camveil]` logs each kind once.
+`SOTC_VR_CAM_VEIL=0` draws it as the world again. In the 250 s replay and the ride the only camera veils were the two
+sepia models; a dust sprite at 0.42 units, off to one side, matched an earlier looser test and is left alone now.
+
+### Evidence (forced, 1600 eyes, world scale 1.65, the game camera)
+
+- F1, the replay with the final rule and turns of 0, -60, +60, up 40, -45 / up 25, +45 / down 20 degrees: the sepia
+  covers the whole eye at every turn and looking up, one even layer with no edge, in both eyes; the teleport scene's
+  cinema picture is tinted edge to edge (`D:\code\sotc-vr\.claude\scratch\tint2\tint2-final-sheet.png`). P2 is the same
+  replay before the fix: the square at every turn.
+- The fight's pace, the same replay before and after (P2, P6, both with the 2D log on): 69.8 eye frames a second mean (65.3 lowest window, 107
+  missed, GPU 11.8 ms) before, 67.2 (64.2, 166 missed, GPU 14.0 ms) after. The two planes now cover both 1600 eyes
+  instead of a square of them: about 2 ms of GPU fill a frame. That's the cost of having the tint at all, while it's up.
+- The ride (the stage 1 route, the scripted head): F3 with the final package and B2 with the shipped one, back to back, on a headset awake on the desk. Both ran their first stretch at half rate again (seven windows in F3, eleven in B2). Past it, F3 held 66.0 eye frames a second mean (lowest window 63.9, 29 missed a window, GPU 13.6 ms) and B2 66.1 (57.3, 32, 14.3 ms): no change from the fix, and neither reached the 68.5 the ride held in tile1. No camera veil matched on the route (F2). Steadiness, still / turning / fast, mean: 0.026 / 0.031 / 0.026 degrees in F3, 0.025 / 0.030 / 0.025 in B2.
+- The other overlays, from the worn and replay logs: fades (layer 27) and the pause dim (layer 25) full-screen 2D, in
+  the eyes and on the cinema as before; the front fog (layer 20) the same; bloom, the glow composite, depth of field and
+  the screen blur per eye as before; the heat haze and the sword's light strips as before. None of them changed.
+
+### The overlays, corrected
+
+| Overlay | What it is | In VR now |
+| --- | --- | --- |
+| Reminiscence's sepia | two flat layer 18 models hung 0.18 units in front of the game camera | the whole eye and the whole cinema picture (camera veil) |
+| Fades to black or white, the colossus-fall flash, the pause dim, the front fog | full-screen 2D | the eyes and the cinema, as before |
+| The layer 26 sprite on the opening | near-full see-through 2D | stretched to the edges (round 16) |
+| Dying blur, impact zooms, the fall glow, depth of field, bloom | native screen effects | each eye, as before |
+| The motion trail | the last picture shown | left out, as before |
 
 ## Known limits
 
@@ -2044,4 +2119,5 @@ periods) in every run, and the route's walk to Agro didn't happen, so neither ru
 | The calmer camera on the handover (the merge) | int1 | vib3's repro reads as its fixed run with the calmer camera on, off and held off the game's (M1, M2, M3) | |
 | The near view (`SOTC_VR_VIEW=near`, the right grip's distance) | near1 | Wander 2 m ahead at the eye line, whole pictures at every head turn at the shrine (N1); vib3's repro as int1's (M1); the route at 68.6 mean, nothing missed (F2); the distance's label and log (R2, R3) | |
 | Near-full see-through 2D over the whole eye (`SOTC_VR_VEIL_WIDE`) | tint1 | the test sprite over the whole eye at every head turn, the game's layer 26 sprite stretched (T1); the old rule's run for the pace (B1) | |
+| Geometry hung in front of the game camera as a full-screen veil (`SOTC_VR_CAM_VEIL`), Reminiscence's sepia | tint2 | the replayed worn recording: the sepia over the whole eye at every turn and looking up, the teleport scene's cinema picture tinted edge to edge (F1), the square before (P2); only the two sepia models matched in the replay and the shrine route (F1, F2) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

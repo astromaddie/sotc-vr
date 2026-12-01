@@ -458,3 +458,19 @@ the opening going the same way. `SOTC_VR_LOG_2D=1` lists every kind of 2D draw a
 `SOTC_VR_TEST_DESK=1` lets a forced run go on with the headset awake on the desk. The ride wasn't re-measured: with
 the headset awake the runtime ran the first minute at half rate and the route never reached Agro. Details and the
 list of overlays: docs/VR_ARCHITECTURE.md (round 16).
+
+## VR round 17: Reminiscence's sepia over the whole eye, for real (tint2, 2026-12-01)
+
+Round 16 didn't fix the worn tint: it was still a 4:3 square, in layers that didn't line up, in gameplay and on the
+cinema screen. This time the user recorded a play into Reminiscence (`SOTC_INPUT_RECORD`) and I replayed it on the
+Frame (`SOTC_INPUT_REPLAY` with the recording's card copy), which reaches the fight in about four minutes and follows
+the worn run's scenes to the frame. The tint turned out not to be 2D at all: it's two flat layer 18 models the game
+hangs 0.18 units in front of its camera, one at 0.80 opacity and one additive at 0.11, reaching past every screen
+edge. Drawn as the world they were a little square floating at the game camera, a different one per layer and per eye.
+Now a world draw from layer 8 on that's flat, nearer than 0.3 units, centred and edge to edge through the game
+camera's clip is drawn with that clip and no depth test (`SOTC_VR_CAM_VEIL=0` turns it off), so it covers the whole
+eye and the whole cinema picture. The replay shows the sepia over the whole eye at every head turn and looking up, and
+the teleport scene tinted edge to edge. The planes now cover both eyes instead of a square, about 2 ms of GPU while
+the tint is up (the fight's replay 69.8 eye frames a second before, 67.2 after). The ride is unchanged against the shipped build on the same route (66.0 and 66.1 eye frames a second past the desk headset's half-rate start). `SOTC_VR_LOG_2D` now lists
+every screen-space draw and where it went, plus world draws that nearly fill the game camera's view. Details:
+docs/VR_ARCHITECTURE.md (round 17), which corrects round 16's account of the tint.
