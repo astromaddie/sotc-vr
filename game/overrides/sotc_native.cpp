@@ -5733,6 +5733,31 @@ namespace sotc_native
         sotc_p2::close(z4Scene.token);
         z4Scene.token = 0u;
 #if defined(PS2X_VR)
+        // SOTC_VR_TEST_TINT=<x1> (testing, tint1): a translucent sepia sprite over the screen from the left edge to x1 (clip
+        // x; 0.9 is the Reminiscence tint's shape on the cinema screen) at the sprites' layer, so a forced run without
+        // Reminiscence shows where a near-full 2D overlay goes in VR.
+        if (native_vr::enabled())
+        {
+            static const float testTint = ps2_diag::env("SOTC_VR_TEST_TINT") ? static_cast<float>(std::atof(ps2_diag::env("SOTC_VR_TEST_TINT"))) : 0.0f;
+            if (testTint > 0.0f)
+            {
+                native_renderer::Vertex q[6] = {};
+                const float xy[6][2] = {{-1, -1}, {testTint, -1}, {testTint, 1}, {-1, -1}, {testTint, 1}, {-1, 1}};
+                for (int i = 0; i < 6; ++i)
+                {
+                    q[i].x = xy[i][0], q[i].y = xy[i][1];
+                    q[i].r = 0xB0, q[i].g = 0x98, q[i].b = 0x50, q[i].a = 0x50;
+                }
+                native_renderer::DrawState state;
+                state.screen = true;
+                state.blend = native_renderer::Blend::Normal;
+                state.order = 26;
+                static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                const uint64_t mesh = (1ull << 62) | g_skinnedDraws++;
+                native_renderer::uploadMesh(mesh, q, 6u, true);
+                native_renderer::draw(mesh, identity, state);
+            }
+        }
         if (native_vr::enabled() && g_cameraContext)
         {
             // The VR title: the camera this frame was drawn with, handed over with its draws (the eye maths read the

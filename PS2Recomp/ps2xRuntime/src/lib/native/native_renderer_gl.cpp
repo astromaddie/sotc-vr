@@ -77,6 +77,8 @@ extern "C" void ps2x_vita_pace_tag(uint32_t seq);        // raylib_vita.cpp (rou
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <set>
+#include <tuple>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -4574,15 +4576,21 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         native_vr::FrameCamera vrCam;     // the frame's camera (handed over with its draws)
         std::unordered_map<uint64_t, std::vector<native_renderer::SkinVertex>> vrBodySkin; // SOTC_VR_BODY: skinned meshes' bind poses
         // The draw's matrix for this pass.
+        float vrVeilClip[16] = {};
         const float *vrClip(const Draw &d)
         {
+            // A veil in the eyes or the cinema (tint1): stretched over the whole picture (vrVeilStretch).
+            const float *screenClip = d.clip;
+            if (vr.on && vr.mode != kVrHud && d.state.screen && !d.state.screenDepthTest && !d.state.screenCopy && !d.state.previousFrame &&
+                vrVeilStretch(meshes.find(d.mesh), d.clip, vrVeilClip))
+                screenClip = vrVeilClip;
             if (vrmv::mvPass)
             {
                 // Both eyes' (the multiview programs pick theirs by gl_ViewID_OVR).
                 for (int e = 0; e < 2; ++e)
                 {
                     if (!vr.on || d.state.screen || vr.mode == kVrHud)
-                        std::memcpy(vrClipOut2 + 16 * e, d.clip, sizeof(float) * 16);
+                        std::memcpy(vrClipOut2 + 16 * e, screenClip, sizeof(float) * 16);
                     else
                         native_vr::eyeClip(vrG2[e], vr.in, d.clip, vrClipOut2 + 16 * e);
                 }
@@ -4590,22 +4598,111 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 return vrClipOut2;
             }
             if (!vr.on || d.state.screen || vr.mode == kVrHud)
-                return d.clip;
+                return screenClip;
             native_vr::eyeClip(vr.G, vr.in, d.clip, vrClipOut);
             ++vr.eyeDraws;
             return vrClipOut;
         }
-        // A 2D draw over the whole screen (fades, the pause dim, the front fog): it stays in the eyes in VR.
-        bool vrVeil(const Planned &p) const
+        // A flat 2D draw's square on the screen (clip x0, y0, x1, y1), how much of that square its triangles fill (0..1,
+        // more where they overlap) and its most opaque vertex alpha (0x80 = 1). False for what can't be known (an
+        // indexed or kept mesh).
+        bool vrScreenBox(const Mesh *m, float box[4], float &fill, uint8_t &maxA) const
         {
-            const Mesh *m = p.mesh;
             if (!m || !m->dynamic || m->indexed || m->count == 0 || static_cast<size_t>(m->first) + m->count > arena.size())
                 return false;
             float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            maxA = 0;
             const native_renderer::Vertex *v = arena.data() + m->first;
             for (uint32_t i = 0; i < m->count; ++i)
+            {
                 x0 = std::min(x0, v[i].x), x1 = std::max(x1, v[i].x), y0 = std::min(y0, v[i].y), y1 = std::max(y1, v[i].y);
-            return x0 <= -0.98f && x1 >= 0.98f && y0 <= -0.98f && y1 >= 0.98f;
+                maxA = std::max(maxA, v[i].a);
+            }
+            double area = 0.0;
+            for (uint32_t i = 0; i + 2 < m->count; i += 3)
+                area += std::fabs((v[i + 1].x - v[i].x) * (v[i + 2].y - v[i].y) - (v[i + 2].x - v[i].x) * (v[i + 1].y - v[i].y)) * 0.5;
+            box[0] = x0, box[1] = y0, box[2] = x1, box[3] = y1;
+            const double boxArea = static_cast<double>(x1 - x0) * (y1 - y0);
+            fill = boxArea > 0.0 ? static_cast<float>(area / boxArea) : 0.0f;
+            return true;
+        }
+        // A 2D draw over the screen (fades, the pause dim, the front fog, Reminiscence's tint): it stays in the eyes in VR.
+        // Before tint1 only a draw reaching the screen's edges (within 1%) counted, and the Reminiscence tint, which stops
+        // short of an edge, went to the HUD plane: a tinted box in the middle of the view. Now a see-through draw (every
+        // vertex alpha under 0x80) whose square covers at least 90% of the screen's width and height and whose triangles
+        // fill that square (a sprite or two, not a spread of gauges) counts too. Opaque pictures that nearly fill the
+        // screen (the title's, the map's) stay where they were. SOTC_VR_VEIL_WIDE=0: only the first kind, as before.
+        static bool vrVeilWide()
+        {
+            static const bool on = !ps2_diag::env("SOTC_VR_VEIL_WIDE") || std::atoi(ps2_diag::env("SOTC_VR_VEIL_WIDE")) != 0;
+            return on;
+        }
+        static bool vrVeilFull(const float box[4]) { return box[0] <= -0.98f && box[2] >= 0.98f && box[1] <= -0.98f && box[3] >= 0.98f; }
+        static bool vrVeilBox(const float box[4], float fill, uint8_t maxA)
+        {
+            if (vrVeilFull(box))
+                return true;
+            const float w = std::min(box[2], 1.0f) - std::max(box[0], -1.0f), h = std::min(box[3], 1.0f) - std::max(box[1], -1.0f);
+            return vrVeilWide() && w >= 1.8f && h >= 1.8f && fill >= 0.9f && maxA < 0x80;
+        }
+        bool vrVeil(const Planned &p) const
+        {
+            float box[4], fill = 0.0f;
+            uint8_t maxA = 0;
+            return vrScreenBox(p.mesh, box, fill, maxA) && vrVeilBox(box, fill, maxA);
+        }
+        // A see-through veil that stops short of an edge (vrVeilBox's second kind) is drawn out to the picture's edges, in
+        // the eyes and on the cinema screen: each axis that falls short is stretched so it reaches -1 and 1, an axis that
+        // already does is left alone. A veil that reaches every edge keeps its own matrix.
+        bool vrVeilStretch(const Mesh *m, const float *clip, float out[16]) const
+        {
+            float box[4], fill = 0.0f;
+            uint8_t maxA = 0;
+            if (!vrVeilWide() || !vrScreenBox(m, box, fill, maxA) || vrVeilFull(box) || !vrVeilBox(box, fill, maxA))
+                return false;
+            float s[2], o[2];
+            for (int a = 0; a < 2; ++a)
+            {
+                const float lo = box[a], hi = box[a + 2];
+                const float toLo = std::min(lo, -1.0f), toHi = std::max(hi, 1.0f);
+                s[a] = (toHi - toLo) / (hi - lo);
+                o[a] = toLo - s[a] * lo;
+            }
+            // out = S * clip (column-major; S: x' = sx x + ox w, y' = sy y + oy w)
+            for (int c = 0; c < 4; ++c)
+            {
+                const float *col = clip + 4 * c;
+                out[4 * c + 0] = s[0] * col[0] + o[0] * col[3];
+                out[4 * c + 1] = s[1] * col[1] + o[1] * col[3];
+                out[4 * c + 2] = col[2];
+                out[4 * c + 3] = col[3];
+            }
+            return true;
+        }
+        // SOTC_VR_LOG_2D=1 (debugging, tint1): each kind of flat 2D draw once (pass, layer, blend, textured, vertices,
+        // square, fill, first vertex colour) and where it went: the eyes as a veil, or the HUD plane.
+        void vrLog2D(const Draw &d, const Planned &p, bool veil)
+        {
+            static const bool on = ps2_diag::env("SOTC_VR_LOG_2D") != nullptr;
+            if (!on || !p.mesh)
+                return;
+            float box[4] = {0, 0, 0, 0}, fill = 0.0f;
+            uint8_t maxA = 0;
+            const bool known = vrScreenBox(p.mesh, box, fill, maxA);
+            uint32_t rgba = 0;
+            if (known)
+            {
+                const native_renderer::Vertex &v0 = arena.data()[p.mesh->first];
+                rgba = (uint32_t(v0.r) << 24) | (uint32_t(v0.g) << 16) | (uint32_t(v0.b) << 8) | v0.a;
+            }
+            const auto q = [](float f) { return static_cast<int>(std::lround(f * 20.0f)); };
+            static std::set<std::tuple<int, uint32_t, int, bool, uint32_t, int, int, int, int, uint32_t>> seen;
+            if (seen.size() < 600 &&
+                seen.insert({vr.mode, d.state.order, static_cast<int>(d.state.blend), d.state.texture != 0, p.mesh->count, q(box[0]), q(box[1]), q(box[2]), q(box[3]), rgba >> 8}).second)
+                std::fprintf(stderr, "[vr-2d] %s order %u blend %d tex %d verts %u box %.3f %.3f %.3f %.3f fill %.2f rgba %08x -> %s\n",
+                             vr.mode == kVrEye ? "eye" : vr.mode == kVrHud ? "hud" : "cinema", d.state.order, static_cast<int>(d.state.blend),
+                             d.state.texture != 0 ? 1 : 0, p.mesh->count, box[0], box[1], box[2], box[3], fill, rgba,
+                             veil ? (known && !vrVeilFull(box) ? "veil, stretched" : "veil") : "HUD plane");
         }
         // Whether the HUD pass of the frame held would draw anything: its draws are vrSkip's in kVrHud (the flat 2D but
         // the veils). With none its two pictures come out black and white, so the HUD is clear and needn't be drawn.
@@ -4806,15 +4903,28 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 return true; // the motion trail reads the last picture shown: another pose's (off in VR)
             if (vr.mode == kVrEye && vrEdge(d, p))
                 return true;
-            if (vr.mode == kVrCinema)
-                return false;
             const bool flat2d = d.state.screen && !d.state.screenDepthTest && !d.state.screenCopy;
+            if (vr.mode == kVrCinema)
+            {
+                static const bool log2d = ps2_diag::env("SOTC_VR_LOG_2D") != nullptr;
+                if (flat2d && log2d)
+                    vrLog2D(d, p, vrVeil(p));
+                return false;
+            }
             if (vr.mode == kVrHud)
-                return !flat2d || vrVeil(p);
+            {
+                if (!flat2d)
+                    return true;
+                const bool veil = vrVeil(p);
+                if (!vr.white)
+                    vrLog2D(d, p, veil);
+                return veil;
+            }
             if (!flat2d)
                 return false;
             if (vrVeil(p))
             {
+                vrLog2D(d, p, true);
                 ++vr.veils;
                 return false;
             }
