@@ -4583,6 +4583,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         // depth test, as a 2D veil. Found by its vertices through the game camera's clip (the wide camera's taken
         // back): every one in front, the nearest and farthest within 10% of each other and no farther than 0.3 units,
         // covering the screen edge to edge and centred on it (a dust sprite at 0.42 units, off to one side, isn't).
+        // Only from layer 8 on (the effects' layers; the world's 1 to 7 are thousands of draws a frame).
         // SOTC_VR_CAM_VEIL=0: drawn as the world, as before. Memoised per draw
         // for the frame held.
         static bool vrCamVeilOn()
@@ -4608,7 +4609,8 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         }
         bool vrCamVeil(const Draw &d)
         {
-            if (!vr.on || vr.mode == kVrHud || d.state.screen || d.state.background || d.state.shadowVolume || d.state.reflectionSource || !vrCamVeilOn())
+            if (!vr.on || vr.mode == kVrHud || d.state.order < 8u || d.state.screen || d.state.background || d.state.shadowVolume || d.state.reflectionSource ||
+                !vrCamVeilOn())
                 return false;
             if (vrCamVeilFrame != vrCam.gameFrame || vrCamVeilDraws != draws.data())
                 vrCamVeilMemo.clear(), vrCamVeilFrame = vrCam.gameFrame, vrCamVeilDraws = draws.data();
