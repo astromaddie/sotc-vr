@@ -4575,6 +4575,86 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         uint64_t vrArenaUploaded = ~0ull; // the frame whose arena is in the GPU's buffer (the replays don't send it again)
         native_vr::FrameCamera vrCam;     // the frame's camera (handed over with its draws)
         std::unordered_map<uint64_t, std::vector<native_renderer::SkinVertex>> vrBodySkin; // SOTC_VR_BODY: skinned meshes' bind poses
+        // tint2: geometry the game hangs just in front of its camera to cover the screen (Reminiscence's sepia: two flat
+        // layer 18 models 0.17 units from the camera, opacity 0.82 and an additive 0.11, reaching 1.26 past each edge).
+        // On the PS2 that's a full-screen overlay; drawn into the eyes as the world it was a small box floating at the
+        // game camera, a different square for each layer and each eye. Such a draw gets the game camera's own clip in
+        // the eyes and on the cinema screen (the game's screen edges are the eye's, so it covers the whole eye), and no
+        // depth test, as a 2D veil. Found by its vertices through the game camera's clip (the wide camera's taken
+        // back): every one in front, the nearest and farthest within 10% of each other and no farther than 0.3 units,
+        // covering the screen edge to edge and centred on it (a dust sprite at 0.42 units, off to one side, isn't).
+        // SOTC_VR_CAM_VEIL=0: drawn as the world, as before. Memoised per draw
+        // for the frame held.
+        static bool vrCamVeilOn()
+        {
+            static const bool on = !ps2_diag::env("SOTC_VR_CAM_VEIL") || std::atoi(ps2_diag::env("SOTC_VR_CAM_VEIL")) != 0;
+            return on;
+        }
+        std::unordered_map<const Draw *, bool> vrCamVeilMemo;
+        uint64_t vrCamVeilFrame = ~0ull;
+        const Draw *vrCamVeilDraws = nullptr;
+        uint64_t vrCamVeils = 0; // kinds found (the [vr-camveil] lines)
+        void vrGameClip(const Draw &d, float out[16]) const
+        {
+            if (vrCam.wide) // out = wideInv x clip (column-major)
+            {
+                for (int c = 0; c < 4; ++c)
+                    for (int r = 0; r < 4; ++r)
+                        out[c * 4 + r] = vrCam.wideInv[0 * 4 + r] * d.clip[c * 4 + 0] + vrCam.wideInv[1 * 4 + r] * d.clip[c * 4 + 1] +
+                                         vrCam.wideInv[2 * 4 + r] * d.clip[c * 4 + 2] + vrCam.wideInv[3 * 4 + r] * d.clip[c * 4 + 3];
+            }
+            else
+                std::memcpy(out, d.clip, sizeof(float) * 16);
+        }
+        bool vrCamVeil(const Draw &d)
+        {
+            if (!vr.on || vr.mode == kVrHud || d.state.screen || d.state.background || d.state.shadowVolume || d.state.reflectionSource || !vrCamVeilOn())
+                return false;
+            if (vrCamVeilFrame != vrCam.gameFrame || vrCamVeilDraws != draws.data())
+                vrCamVeilMemo.clear(), vrCamVeilFrame = vrCam.gameFrame, vrCamVeilDraws = draws.data();
+            const auto at = vrCamVeilMemo.find(&d);
+            if (at != vrCamVeilMemo.end())
+                return at->second;
+            bool veil = false;
+            const Mesh *m = meshes.find(d.mesh);
+            if (m && !m->skinned && m->count && (m->box || (m->dynamic && !m->indexed && m->count <= 512u && static_cast<size_t>(m->first) + m->count <= arena.size())))
+            {
+                float c[16];
+                vrGameClip(d, c);
+                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, w0 = 1e9f, w1 = -1e9f;
+                auto take = [&](float x, float y, float z)
+                {
+                    const float X = c[0] * x + c[4] * y + c[8] * z + c[12], Y = c[1] * x + c[5] * y + c[9] * z + c[13], W = c[3] * x + c[7] * y + c[11] * z + c[15];
+                    w0 = std::min(w0, W), w1 = std::max(w1, W);
+                    if (W > 1e-6f)
+                        x0 = std::min(x0, X / W), x1 = std::max(x1, X / W), y0 = std::min(y0, Y / W), y1 = std::max(y1, Y / W);
+                };
+                if (m->dynamic)
+                {
+                    const native_renderer::Vertex *v = arena.data() + m->first;
+                    for (uint32_t i = 0; i < m->count; ++i)
+                        take(v[i].x, v[i].y, v[i].z);
+                }
+                else
+                    for (int k = 0; k < 8; ++k)
+                        take((k & 1) ? m->hi[0] : m->lo[0], (k & 2) ? m->hi[1] : m->lo[1], (k & 4) ? m->hi[2] : m->lo[2]);
+                veil = w0 > 1e-4f && w1 <= 0.3f && w1 - w0 <= 0.1f * w1 && x0 <= -0.98f && x1 >= 0.98f && y0 <= -0.98f && y1 >= 0.98f &&
+                       std::fabs(x0 + x1) <= 0.2f * (x1 - x0) && std::fabs(y0 + y1) <= 0.2f * (y1 - y0);
+                if (veil && vrCamVeils < 200u)
+                {
+                    static std::set<std::tuple<uint32_t, uint64_t, uint32_t>> told;
+                    if (told.insert({d.state.order, d.state.texture, m->count}).second)
+                    {
+                        ++vrCamVeils;
+                        std::fprintf(stderr, "[vr-camveil] game frame %llu: layer %u blend %d tex %llx verts %u opacity %.2f at %.3f..%.3f units, screen %.2f %.2f %.2f %.2f: the game camera's clip, no depth test\n",
+                                     static_cast<unsigned long long>(vrCam.gameFrame), d.state.order, static_cast<int>(d.state.blend),
+                                     static_cast<unsigned long long>(d.state.texture), m->count, d.state.opacity, w0, w1, x0, y0, x1, y1);
+                    }
+                }
+            }
+            vrCamVeilMemo.emplace(&d, veil);
+            return veil;
+        }
         // The draw's matrix for this pass.
         float vrVeilClip[16] = {};
         const float *vrClip(const Draw &d)
@@ -4584,12 +4664,16 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             if (vr.on && vr.mode != kVrHud && d.state.screen && !d.state.screenDepthTest && !d.state.screenCopy && !d.state.previousFrame &&
                 vrVeilStretch(meshes.find(d.mesh), d.clip, vrVeilClip))
                 screenClip = vrVeilClip;
+            // tint2: geometry hung in front of the game camera: its clip as the game camera sees it (vrCamVeil)
+            const bool camVeil = vrCamVeil(d);
+            if (camVeil)
+                vrGameClip(d, vrVeilClip), screenClip = vrVeilClip;
             if (vrmv::mvPass)
             {
                 // Both eyes' (the multiview programs pick theirs by gl_ViewID_OVR).
                 for (int e = 0; e < 2; ++e)
                 {
-                    if (!vr.on || d.state.screen || vr.mode == kVrHud)
+                    if (!vr.on || d.state.screen || vr.mode == kVrHud || camVeil)
                         std::memcpy(vrClipOut2 + 16 * e, screenClip, sizeof(float) * 16);
                     else
                         native_vr::eyeClip(vrG2[e], vr.in, d.clip, vrClipOut2 + 16 * e);
@@ -4597,7 +4681,7 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 ++vr.eyeDraws;
                 return vrClipOut2;
             }
-            if (!vr.on || d.state.screen || vr.mode == kVrHud)
+            if (!vr.on || d.state.screen || vr.mode == kVrHud || camVeil)
                 return screenClip;
             native_vr::eyeClip(vr.G, vr.in, d.clip, vrClipOut);
             ++vr.eyeDraws;
@@ -4709,6 +4793,43 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                              static_cast<unsigned long long>(vrCam.gameFrame), vr.mode == kVrEye ? "eye" : vr.mode == kVrHud ? "hud" : "cinema",
                              d.state.order, kinds[kind], static_cast<int>(d.state.blend), d.state.texture != 0 ? 1 : 0, p.mesh->count, box[0], box[1], box[2],
                              box[3], known ? "" : " (unknown)", fill, rgba, where);
+        }
+        // SOTC_VR_LOG_2D (tint2): a world draw that nearly fills the game camera's own view (its vertices through the draw's
+        // matrix cover at least 80% of the screen each way, all in front): each kind once, with its state. Such a draw is
+        // a full-screen overlay made of geometry hung in front of the camera.
+        void vrLogBig(const Draw &d, const Planned &p)
+        {
+            const Mesh *m = p.mesh;
+            if (!m || m->skinned || !m->count)
+                return;
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, w0 = 1e9f, w1 = -1e9f;
+            auto take = [&](float x, float y, float z)
+            {
+                const float *c = d.clip;
+                const float X = c[0] * x + c[4] * y + c[8] * z + c[12], Y = c[1] * x + c[5] * y + c[9] * z + c[13], W = c[3] * x + c[7] * y + c[11] * z + c[15];
+                w0 = std::min(w0, W), w1 = std::max(w1, W);
+                if (W > 1e-6f)
+                    x0 = std::min(x0, X / W), x1 = std::max(x1, X / W), y0 = std::min(y0, Y / W), y1 = std::max(y1, Y / W);
+            };
+            if (m->dynamic && !m->indexed && static_cast<size_t>(m->first) + m->count <= arena.size())
+            {
+                const native_renderer::Vertex *v = arena.data() + m->first;
+                for (uint32_t i = 0; i < m->count && i < 4096u; ++i)
+                    take(v[i].x, v[i].y, v[i].z);
+            }
+            else if (m->box)
+                for (int k = 0; k < 8; ++k)
+                    take((k & 1) ? m->hi[0] : m->lo[0], (k & 2) ? m->hi[1] : m->lo[1], (k & 4) ? m->hi[2] : m->lo[2]);
+            else
+                return;
+            if (!(w0 > 1e-6f) || std::min(x1, 1.0f) - std::max(x0, -1.0f) < 1.6f || std::min(y1, 1.0f) - std::max(y0, -1.0f) < 1.6f)
+                return;
+            static std::set<std::tuple<uint32_t, uint64_t, uint32_t, int>> seen;
+            if (seen.size() < 2000 && seen.insert({d.state.order, d.state.texture, m->count, static_cast<int>(d.state.blend)}).second)
+                std::fprintf(stderr, "[vr-big] f%llu order %u blend %d tex %llx verts %u dyn %d ndc %.2f %.2f %.2f %.2f w %.2f..%.2f refl %d refr %d overlay %d fog %d bg %d opacity %.2f debug %06x\n",
+                             static_cast<unsigned long long>(vrCam.gameFrame), d.state.order, static_cast<int>(d.state.blend), static_cast<unsigned long long>(d.state.texture),
+                             m->count, m->dynamic ? 1 : 0, x0, y0, x1, y1, w0, w1, d.state.reflectionSample ? 1 : 0, d.state.refractionSample ? 1 : 0,
+                             d.state.overlay ? 1 : 0, d.state.fogged ? 1 : 0, d.state.background ? 1 : 0, d.state.opacity, d.state.debugColour);
         }
         const char *vrVeilWhere(const Planned &p) const
         {
@@ -4940,6 +5061,8 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             {
                 if (log2d && d.state.screen)
                     vrLog2D(d, p, "eye");
+                if (log2d && !d.state.screen)
+                    vrLogBig(d, p);
                 return false;
             }
             if (vrVeil(p))
@@ -8737,7 +8860,12 @@ void main()
                 // image, as the GS draws it (Tuning::backgroundDepth); draw order hid near
                 // cliffs behind the trees and far faces before.
                 const bool bgDepth = backgroundOnly && d.state.background && !d.state.screen && native_renderer::tuning().backgroundDepth;
-                const int depthTest = backdrop && !d.state.screenDepthTest && !bgDepth ? 0 : 1;
+#if defined(PS2X_VR)
+                const bool camVeilDraw = vr.on && vrCamVeil(d); // tint2: hung in front of the game camera: a veil, no depth test
+#else
+                constexpr bool camVeilDraw = false;
+#endif
+                const int depthTest = (backdrop && !d.state.screenDepthTest && !bgDepth) || camVeilDraw ? 0 : 1;
                 const int depthMask = d.state.screenDepthTest ? 0
                                       : bgDepth ? 1
                                       : backdrop ? cache.depthMask

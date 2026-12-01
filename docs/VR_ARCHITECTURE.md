@@ -103,6 +103,7 @@ game units, 0.136 m in the play space at 1.36.
 | Bloom, glow, depth of field, screen blur, background image | screen-space effects on the eye's picture | per eye, each eye's own targets and history |
 | Motion trail (`previousFrame`) | last picture over the new one | left out |
 | 2D over the whole screen (fades, the pause dim, the front fog), and see-through 2D over at least 90% of it (Reminiscence's tint, round 16) | full-screen veils | in the eyes and on the cinema screen as drawn (a uniform veil has no depth to get wrong); one that stops short of an edge is stretched out to it |
+| Flat geometry hung just in front of the game camera, covering its screen (Reminiscence's sepia, round 17) | full-screen veils made of models | the game camera's own clip in the eyes and on the cinema screen, no depth test |
 | Other 2D (HUD gauges, subtitles, menus, windows) | flat overlays | the HUD plane, below |
 | Every draw while the cinema bars are up, or a frame with no 3D at all | cutscenes, logos, title, loading | the cinema, below |
 
@@ -275,6 +276,8 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_VIB_BENCH` | off | the vibration bench: five ways of sending the frame, that many seconds each, opened by 1 to 5 blinks (round 9) |
 | `SOTC_VR_EARLY_RELEASE` | 0 | Vulkan, render-ahead: the images released and the frame ended before the next pictures are recorded (the bench's segment 4) |
 | `SOTC_VR_EYE` | gameplay | `identity`: both eyes the game's own view (the replay purity gate) |
+| `SOTC_VR_CAM_VEIL` | 1 | geometry hung in front of the game camera drawn as a full-screen veil (round 17); 0 drawn as the world |
+| `SOTC_VR_LOG_2D` | off | every kind of screen-space draw once and where it went, and the world draws that nearly fill the game camera's view (`[vr-big]`) |
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
 | `SOTC_VR_CULL_PAIR` | drawn | `turn`: a frame handed over with the newest wide camera, not the one its draws used (round 11's A/B) |
