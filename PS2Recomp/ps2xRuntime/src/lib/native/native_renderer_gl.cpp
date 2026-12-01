@@ -4679,9 +4679,12 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             }
             return true;
         }
-        // SOTC_VR_LOG_2D=1 (debugging, tint1): each kind of flat 2D draw once (pass, layer, blend, textured, vertices,
-        // square, fill, first vertex colour) and where it went: the eyes as a veil, or the HUD plane.
-        void vrLog2D(const Draw &d, const Planned &p, bool veil)
+        // SOTC_VR_LOG_2D=1 (debugging, tint1, tint2): each kind of screen-space draw once (pass, layer, kind, blend,
+        // textured, vertices, square, fill, first vertex colour) and where it went. The kind is flat (plain 2D), copy
+        // (it samples the screen copy), depth (tested against the picture's depth) or prev (the last picture shown);
+        // tint2 added all but flat, and the game frame. `where`: eye, eye veil, eye veil stretched, HUD plane, cinema,
+        // or left out (and from which pass).
+        void vrLog2D(const Draw &d, const Planned &p, const char *where)
         {
             static const bool on = ps2_diag::env("SOTC_VR_LOG_2D") != nullptr;
             if (!on || !p.mesh)
@@ -4695,14 +4698,23 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 const native_renderer::Vertex &v0 = arena.data()[p.mesh->first];
                 rgba = (uint32_t(v0.r) << 24) | (uint32_t(v0.g) << 16) | (uint32_t(v0.b) << 8) | v0.a;
             }
+            const int kind = d.state.previousFrame ? 3 : d.state.screenCopy ? 1 : d.state.screenDepthTest ? 2 : 0;
+            static const char *const kinds[] = {"flat", "copy", "depth", "prev"};
             const auto q = [](float f) { return static_cast<int>(std::lround(f * 20.0f)); };
-            static std::set<std::tuple<int, uint32_t, int, bool, uint32_t, int, int, int, int, uint32_t>> seen;
-            if (seen.size() < 600 &&
-                seen.insert({vr.mode, d.state.order, static_cast<int>(d.state.blend), d.state.texture != 0, p.mesh->count, q(box[0]), q(box[1]), q(box[2]), q(box[3]), rgba >> 8}).second)
-                std::fprintf(stderr, "[vr-2d] %s order %u blend %d tex %d verts %u box %.3f %.3f %.3f %.3f fill %.2f rgba %08x -> %s\n",
-                             vr.mode == kVrEye ? "eye" : vr.mode == kVrHud ? "hud" : "cinema", d.state.order, static_cast<int>(d.state.blend),
-                             d.state.texture != 0 ? 1 : 0, p.mesh->count, box[0], box[1], box[2], box[3], fill, rgba,
-                             veil ? (known && !vrVeilFull(box) ? "veil, stretched" : "veil") : "HUD plane");
+            static std::set<std::tuple<int, uint32_t, int, int, bool, uint32_t, int, int, int, int, uint32_t, std::string>> seen;
+            const uint32_t hue = ((rgba >> 29) << 6) | (((rgba >> 21) & 7u) << 3) | ((rgba >> 13) & 7u); // the colour, 3 bits a channel
+            if (seen.size() < 20000 &&
+                seen.insert({vr.mode, d.state.order, kind, static_cast<int>(d.state.blend), d.state.texture != 0, p.mesh->count, q(box[0]), q(box[1]), q(box[2]), q(box[3]), hue, where}).second)
+                std::fprintf(stderr, "[vr-2d] f%llu %s order %u %s blend %d tex %d verts %u box %.3f %.3f %.3f %.3f%s fill %.2f rgba %08x -> %s\n",
+                             static_cast<unsigned long long>(vrCam.gameFrame), vr.mode == kVrEye ? "eye" : vr.mode == kVrHud ? "hud" : "cinema",
+                             d.state.order, kinds[kind], static_cast<int>(d.state.blend), d.state.texture != 0 ? 1 : 0, p.mesh->count, box[0], box[1], box[2],
+                             box[3], known ? "" : " (unknown)", fill, rgba, where);
+        }
+        const char *vrVeilWhere(const Planned &p) const
+        {
+            float box[4], fill = 0.0f;
+            uint8_t maxA = 0;
+            return vrScreenBox(p.mesh, box, fill, maxA) && !vrVeilFull(box) && vrVeilWide() ? "eye veil stretched" : "eye veil";
         }
         // Whether the HUD pass of the frame held would draw anything: its draws are vrSkip's in kVrHud (the flat 2D but
         // the veils). With none its two pictures come out black and white, so the HUD is clear and needn't be drawn.
@@ -4899,16 +4911,20 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
         }
         bool vrSkip(const Draw &d, const Planned &p)
         {
+            static const bool log2d = ps2_diag::env("SOTC_VR_LOG_2D") != nullptr;
             if (d.state.previousFrame)
+            {
+                if (log2d && !vr.white)
+                    vrLog2D(d, p, "left out (the last picture shown)");
                 return true; // the motion trail reads the last picture shown: another pose's (off in VR)
+            }
             if (vr.mode == kVrEye && vrEdge(d, p))
                 return true;
             const bool flat2d = d.state.screen && !d.state.screenDepthTest && !d.state.screenCopy;
             if (vr.mode == kVrCinema)
             {
-                static const bool log2d = ps2_diag::env("SOTC_VR_LOG_2D") != nullptr;
-                if (flat2d && log2d)
-                    vrLog2D(d, p, vrVeil(p));
+                if (log2d && d.state.screen)
+                    vrLog2D(d, p, "cinema");
                 return false;
             }
             if (vr.mode == kVrHud)
@@ -4916,15 +4932,20 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 if (!flat2d)
                     return true;
                 const bool veil = vrVeil(p);
-                if (!vr.white)
-                    vrLog2D(d, p, veil);
+                if (log2d && !vr.white)
+                    vrLog2D(d, p, veil ? "left out of the HUD (a veil)" : "HUD plane");
                 return veil;
             }
             if (!flat2d)
+            {
+                if (log2d && d.state.screen)
+                    vrLog2D(d, p, "eye");
                 return false;
+            }
             if (vrVeil(p))
             {
-                vrLog2D(d, p, true);
+                if (log2d)
+                    vrLog2D(d, p, vrVeilWhere(p));
                 ++vr.veils;
                 return false;
             }
@@ -13164,6 +13185,12 @@ void main()
                     }
                     GLuint image[2] = {native_vr::acquire(0), native_vr::acquire(1)};
                     bool dumpNow = s.dumpEvery && s.dumpDir && f.index % static_cast<uint64_t>(s.dumpEvery) == 0u;
+                    {
+                        // SOTC_VR_DUMP_FROM=<eye frame> (testing, tint2): SOTC_VR_DUMP_EVERY's dumps only from then on
+                        static const uint64_t dumpFrom = std::getenv("SOTC_VR_DUMP_FROM") ? std::strtoull(std::getenv("SOTC_VR_DUMP_FROM"), nullptr, 10) : 0u;
+                        if (f.index < dumpFrom)
+                            dumpNow = false;
+                    }
                     {
                         // SOTC_VR_DUMP_TURNS: once per turn of the diag list, 3 s into it
                         static const bool turns = std::getenv("SOTC_VR_DUMP_TURNS") != nullptr;
