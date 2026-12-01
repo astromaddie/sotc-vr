@@ -4591,6 +4591,11 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             static const bool on = !ps2_diag::env("SOTC_VR_CAM_VEIL") || std::atoi(ps2_diag::env("SOTC_VR_CAM_VEIL")) != 0;
             return on;
         }
+        static float vrCamVeilScale()
+        {
+            static const float k = ps2_diag::env("SOTC_VR_CAM_VEIL_SCALE") ? std::max(0.1f, static_cast<float>(std::atof(ps2_diag::env("SOTC_VR_CAM_VEIL_SCALE")))) : 1.75f;
+            return k;
+        }
         std::unordered_map<const Draw *, bool> vrCamVeilMemo;
         uint64_t vrCamVeilFrame = ~0ull;
         const Draw *vrCamVeilDraws = nullptr;
@@ -4644,13 +4649,15 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                        std::fabs(x0 + x1) <= 0.2f * (x1 - x0) && std::fabs(y0 + y1) <= 0.2f * (y1 - y0);
                 if (veil && vrCamVeils < 200u)
                 {
-                    static std::set<std::tuple<uint32_t, uint64_t, uint32_t>> told;
-                    if (told.insert({d.state.order, d.state.texture, m->count}).second)
+                    static std::set<std::tuple<int, uint32_t, uint64_t, uint32_t>> told;
+                    if (told.insert({static_cast<int>(vr.mode), d.state.order, d.state.texture, m->count}).second)
                     {
                         ++vrCamVeils;
-                        std::fprintf(stderr, "[vr-camveil] game frame %llu: layer %u blend %d tex %llx verts %u opacity %.2f at %.3f..%.3f units, screen %.2f %.2f %.2f %.2f: the game camera's clip, no depth test\n",
-                                     static_cast<unsigned long long>(vrCam.gameFrame), d.state.order, static_cast<int>(d.state.blend),
-                                     static_cast<unsigned long long>(d.state.texture), m->count, d.state.opacity, w0, w1, x0, y0, x1, y1);
+                        const Texture *tx = d.state.texture ? textures.find(d.state.texture) : nullptr;
+                        std::fprintf(stderr, "[vr-camveil] game frame %llu %s: layer %u blend %d tex %llx (wrap %u) verts %u opacity %.2f uv offset %.4f %.4f clamp %u at %.3f..%.3f units, screen %.2f %.2f %.2f %.2f: the game camera's clip, no depth test\n",
+                                     static_cast<unsigned long long>(vrCam.gameFrame), vr.mode == kVrEye ? "eye" : "cinema", d.state.order, static_cast<int>(d.state.blend),
+                                     static_cast<unsigned long long>(d.state.texture), tx ? tx->clamp : 99u, m->count, d.state.opacity, d.state.uvOffset[0], d.state.uvOffset[1],
+                                     static_cast<unsigned>(d.state.clamp), w0, w1, x0, y0, x1, y1);
                     }
                 }
             }
@@ -4669,7 +4676,20 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
             // tint2: geometry hung in front of the game camera: its clip as the game camera sees it (vrCamVeil)
             const bool camVeil = vrCamVeil(d);
             if (camVeil)
+            {
                 vrGameClip(d, vrVeilClip), screenClip = vrVeilClip;
+                // tint3: in the eyes, the veil magnified about the middle (SOTC_VR_CAM_VEIL_SCALE, 1.75) so its flat middle
+                // covers the whole eye. Reminiscence's two planes are even only inside 0.66 to 0.74 of the screen each way
+                // (they zoom and brighten a little every frame, the old-film flicker); past that their vertex alpha falls
+                // off in rings to the edge. On a TV that's a vignette round the picture; in the eye it was a square frame
+                // round the middle of the view, jumping with the flicker. Magnified, the rings sit outside the eye and the
+                // flicker stays as an even change of brightness. The cinema needs nothing: its camera makes the planes
+                // ten screens wide, so their rings never reach the picture.
+                const float k = vr.mode == kVrEye ? vrCamVeilScale() : 1.0f;
+                if (k != 1.0f)
+                    for (int c = 0; c < 4; ++c)
+                        vrVeilClip[c * 4 + 0] *= k, vrVeilClip[c * 4 + 1] *= k;
+            }
             if (vrmv::mvPass)
             {
                 // Both eyes' (the multiview programs pick theirs by gl_ViewID_OVR).
@@ -5042,6 +5062,10 @@ float4 main(float4 vUV : TEXCOORD0, uniform sampler2D uSrc, uniform sampler2D uS
                 return true; // the motion trail reads the last picture shown: another pose's (off in VR)
             }
             if (vr.mode == kVrEye && vrEdge(d, p))
+                return true;
+            // SOTC_VR_CAM_VEIL_ONLY=1 (debugging, tint3): the eyes and the cinema draw only the camera veils, over black
+            static const bool veilOnly = ps2_diag::env("SOTC_VR_CAM_VEIL_ONLY") != nullptr;
+            if (veilOnly && vr.mode != kVrHud && !vrCamVeil(d))
                 return true;
             const bool flat2d = d.state.screen && !d.state.screenDepthTest && !d.state.screenCopy;
             if (vr.mode == kVrCinema)
