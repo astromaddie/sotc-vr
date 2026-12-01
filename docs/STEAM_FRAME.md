@@ -445,3 +445,16 @@ shrine is whole. Right grip with the right stick moves you closer or further (0.
 the scale. vib3's repro reads as before, and the route holds 68.6 eye frames a second with nothing missed. Agro's
 body isn't drawn while he's ridden, in the old camera view too; I haven't looked into that yet. `SOTC_VR_VIEW=camera`
 goes back to the camera. Details: docs/VR_ARCHITECTURE.md (round 14).
+
+## VR round 16: full-screen overlays over the whole eye (tint1, 2026-12-01)
+
+Worn in Reminiscence, the sepia tint showed as a box in the middle of the view. The renderer only kept a 2D draw in
+the eyes when it reached every edge of the screen; the tint stops short of the right edge and the top, so it went to
+the HUD plane. Now a see-through 2D draw that covers 90% of the screen both ways and fills its square is a veil too,
+and an edge it falls short of is stretched out, in the eyes and on the cinema screen. The fades, the front fog and the
+pause dim are drawn as before. I couldn't script my way into Reminiscence, so the proof is a test sprite of the same
+shape (`SOTC_VR_TEST_TINT=0.9`) covering the whole eye at every head turn, plus the game's own sprite of that shape on
+the opening going the same way. `SOTC_VR_LOG_2D=1` lists every kind of 2D draw and where it went, and
+`SOTC_VR_TEST_DESK=1` lets a forced run go on with the headset awake on the desk. The ride wasn't re-measured: with
+the headset awake the runtime ran the first minute at half rate and the route never reached Agro. Details and the
+list of overlays: docs/VR_ARCHITECTURE.md (round 16).
