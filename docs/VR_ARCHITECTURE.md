@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-11-30, rounds 1 to 14. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-12-01, rounds 1 to 14 and 16. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -102,7 +102,7 @@ game units, 0.136 m in the play space at 1.36.
 | Heat haze (2D tested against depth) | the shimmer behind the eagle | eye clip (its matrix is a real clip matrix) |
 | Bloom, glow, depth of field, screen blur, background image | screen-space effects on the eye's picture | per eye, each eye's own targets and history |
 | Motion trail (`previousFrame`) | last picture over the new one | left out |
-| 2D over the whole screen (fades, the pause dim, the front fog) | full-screen veils | in the eyes as drawn (a uniform veil has no depth to get wrong) |
+| 2D over the whole screen (fades, the pause dim, the front fog), and see-through 2D over at least 90% of it (Reminiscence's tint, round 16) | full-screen veils | in the eyes and on the cinema screen as drawn (a uniform veil has no depth to get wrong); one that stops short of an edge is stretched out to it |
 | Other 2D (HUD gauges, subtitles, menus, windows) | flat overlays | the HUD plane, below |
 | Every draw while the cinema bars are up, or a frame with no 3D at all | cutscenes, logos, title, loading | the cinema, below |
 
@@ -1902,6 +1902,93 @@ ahead; looking back from a galloping horse may miss near ground.
 - `vr_camera.py`'s lag and offset lines compare the shown camera with the game's, so in the near view they measure
   how far the view stands from the camera, not a lag.
 
+## Every full-screen overlay over the whole eye (round 16, tint1, 2026-12-01)
+
+The user replayed the first colossus in Reminiscence and saw a sepia box in the middle of the view, about the size of
+the flat screen, with the world untinted round it; on the cinema screen it covered all but a strip down the right.
+Their recording (83 s of the compositor mirror) has the box head-locked where the HUD plane sits, so the tint was
+going to the HUD.
+
+### Why
+
+The renderer sorts flat 2D two ways in VR (`vrSkip`, `vrVeil`): a draw whose square reaches every edge of the screen
+(within 1%) is a veil and stays in the eyes, everything else goes to the HUD plane. The tint stops short of the right
+edge and the top, so it went to the HUD. The cinema screen draws the game's 2D as it is, which is the strip.
+
+`SOTC_VR_LOG_2D=1` (new) logs each kind of flat 2D draw once with its pass, layer, vertices, square, how much of the
+square its triangles fill, its colour, and where it went. On the New Game route the game draws that shape too: a
+textured sprite in layer 26 at alpha 0x1a, square -1.10 -1.39 to 0.90 0.90, which went to the HUD as well. I couldn't
+get a forced run into Reminiscence (below), so I haven't logged the tint itself; the cinema strip and the thin
+untinted line along the top match that square.
+
+### The rule now
+
+- A see-through flat 2D draw (every vertex alpha under 0x80) whose square covers at least 90% of the screen's width
+  and height, and whose triangles fill that square (90% or more, so a spread of gauges or a menu doesn't count), is a
+  veil too. Opaque near-full pictures (the title's picture, the map, the card's file list) stay where they were: the
+  HUD plane in gameplay, the cinema screen otherwise.
+- Such a veil is drawn out to the picture's edges in the eyes and on the cinema screen (`vrVeilStretch`): an axis
+  that falls short is stretched so it reaches -1 and 1, an axis that already reaches both is left alone. For a flat
+  tint that's the same colour everywhere; for a textured one it's a few percent bigger.
+- A veil that already reaches every edge keeps its own matrix, so the fades, the pause dim and the front fog are drawn
+  exactly as before.
+- `SOTC_VR_VEIL_WIDE=0` goes back to the old test.
+
+### The overlays, and what each does now
+
+From the code (sotc_native.cpp's 2D ranges, graphFrameFinish's screen effects, the renderer's VR rules) and the
+`[vr-2d]` logs of R2, T1 and B1:
+
+| Overlay | What it is | In VR now |
+| --- | --- | --- |
+| Reminiscence's tint | a near-full see-through 2D sprite | the eyes, stretched to the edges; the whole cinema screen |
+| The layer 26 sprite on the opening (alpha 0x1a, to 0.90 right and top) | the same shape | the eyes, stretched |
+| Fades to black or white (fadeScreen, layer 27), the flash when a colossus falls | full-screen 2D | the eyes, as before |
+| The pause dim, the front fog (drawFrontFog, layer 20, every frame outdoors) | full-screen 2D | the eyes, as before |
+| Cinema bars (drawDemoBar) | 2D | they start the cinema screen and are drawn on it as the game does |
+| The dying blur, impact zooms (cameraBlur, the screen blur) | native screen effects | each eye, its own picture |
+| The fall glow (bossDeathEffect), depth of field, bloom | native screen effects | each eye, its own picture and history |
+| Under water (refractionEnd's strips) | a screen copy | each eye |
+| The heat haze behind the eagle | 2D tested against depth | the eye's clip |
+| The motion trail (feedbackBlur, feedbackBlur2) | the last picture shown laid over the new one | left out, as since round 1: in VR the last picture was drawn for another head pose, so it would smear every head turn |
+| screenBrightness (the brightness option) | gsReg writes outside the 2D ranges | not drawn natively, flat or VR (unchanged) |
+| HUD gauges, subtitles, menus, windows, the map | 2D | the HUD plane, as before |
+
+There's no letterboxing in gameplay (the bars mean a cutscene, which goes to the cinema screen), and no damage or
+near-death tint as 2D: Wander's state shows in his pose and the gauges. Dormin's sequences are cutscenes with fades.
+
+### Getting to Reminiscence
+
+I loaded a copy of the user's memory card (`PS2X_MEMCARD_DIR` in diag.env; their card untouched) with START, CROSS,
+CROSS, as their run.log's pad lines read: the file is "Shrine of Worship, 1 defeated" and lands in the shrine after
+the long Dormin scene (R2). The user then rode out on Agro and picked the colossus; their pad log has stick moves and
+CROSS presses I can't turn into a reliable script, so no forced run reached it. To show where a tint of that shape
+goes, `SOTC_VR_TEST_TINT=0.9` (new, testing) draws a translucent sepia sprite from the left edge to x 0.9 in layer 26
+every frame.
+
+### Forced runs on a desk headset
+
+The headset sat awake on the desk all session. An awake headset gives a scene app focus by itself, and the first run
+(R1) stopped itself at FOCUSED. `SOTC_VR_TEST_DESK=1` (new) lets a forced run go on while the session's visible or
+focused and stops it at the first controller button or stick instead (`[vr] SAFETY: controller input ...`); the
+booking and other-app checks are as before. In that state the runtime ran the first minute at half rate (27.8 ms
+periods) in every run, and the route's walk to Agro didn't happen, so neither run rode.
+
+### Evidence (forced, 1600 eyes, world scale 1.65, the game camera, the final package)
+
+- T1, the New Game route with the test sprite and the scripted head: the sepia covers the whole eye at every head
+  turn from -40 to +50 degrees at the shrine, never as a box, and the HUD plane is clear
+  (`[vr-2d] hud order 26 ... box -1.000 -1.000 0.899 1.000 ... -> veil, stretched`). The game's own layer 26 sprite
+  logged as `veil, stretched`.
+- B1, the same route with `SOTC_VR_VEIL_WIDE=0` and no test sprite, for the pace: past the half-rate minute 71.0 to
+  71.4 eye frames a second (6 to 9 missed a window, GPU 11.5 to 12.1 ms); T1 66.7 to 70.9 (7 to 32 missed, GPU 12.7
+  to 14.0 ms). Wander walked off differently in the two runs, so they stood in different places with B1 drawing twice
+  as much, and I can't split the scene from the sprite. The sprite is one see-through quad over each eye, what the
+  front fog already costs every frame outdoors. Neither rode, so the ride's 68.5 isn't re-measured this round.
+- Steadiness, still / turning / fast, mean: 0.025 / 0.029 / 0.025 degrees in T1, 0.025 / 0.029 / 0.024 in B1.
+- Some of T1's dumps looking 40 to 50 degrees right show a flat light patch low on the left; B1 never looked there
+  from that spot, so I don't know yet whether that's new.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -1956,4 +2043,5 @@ ahead; looking back from a galloping horse may miss near ground.
 | The live world scale (left grip + right stick) | int1 | each change logged and shown, the head's place in the world kept, the picture at 4.0 with the same fog and nothing clipped (S1); the grip binding accepted with the Frame profile (every run) | |
 | The calmer camera on the handover (the merge) | int1 | vib3's repro reads as its fixed run with the calmer camera on, off and held off the game's (M1, M2, M3) | |
 | The near view (`SOTC_VR_VIEW=near`, the right grip's distance) | near1 | Wander 2 m ahead at the eye line, whole pictures at every head turn at the shrine (N1); vib3's repro as int1's (M1); the route at 68.6 mean, nothing missed (F2); the distance's label and log (R2, R3) | |
+| Near-full see-through 2D over the whole eye (`SOTC_VR_VEIL_WIDE`) | tint1 | the test sprite over the whole eye at every head turn, the game's layer 26 sprite stretched (T1); the old rule's run for the pace (B1) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

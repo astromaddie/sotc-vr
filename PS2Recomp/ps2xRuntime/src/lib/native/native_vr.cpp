@@ -1757,6 +1757,7 @@ namespace native_vr
 
         // ---- the pad (eye thread writes, input thread reads) ----
         std::mutex g_padMutex;
+        std::atomic<bool> g_deskInput{false}; // a desk test run saw controller input (readPad): pollEvents stops the run
         uint32_t g_padButtons = 0;
         float g_padAxes[4] = {};
         bool g_padLive = false;
@@ -1941,6 +1942,15 @@ namespace native_vr
                         g_pl.rumbleLogged = true, std::fprintf(stderr, "[vr] rumble: the game's motors on the controllers (%.2f)\n", amp);
                 }
             }
+            // A desk test run (SOTC_VR_TEST_DESK): any button or stick on a controller means someone has picked it up.
+            {
+                static const bool desk = envB("SOTC_VR_TEST_DESK", false);
+                if (desk && live && testRun() && (b || std::fabs(axes[0]) > 0.3f || std::fabs(axes[1]) > 0.3f || std::fabs(axes[2]) > 0.3f || std::fabs(axes[3]) > 0.3f))
+                {
+                    std::fprintf(stderr, "[vr] SAFETY: controller input (buttons %04x) during a desk test run\n", b);
+                    g_deskInput.store(true, std::memory_order_relaxed);
+                }
+            }
             // Live input: a control acts only once it's been seen released since input went live.
             if (!live)
             {
@@ -2072,6 +2082,8 @@ namespace native_vr
 
         void pollEvents()
         {
+            if (g_deskInput.load(std::memory_order_relaxed))
+                tripSafety(5);
             XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
             while (a.xrPollEvent(x.instance, &ev) == XR_SUCCESS)
             {
@@ -2097,7 +2109,11 @@ namespace native_vr
                         x.running = false;
                         x.quit = true;
                     }
-                    if ((sc->state == XR_SESSION_STATE_VISIBLE || sc->state == XR_SESSION_STATE_FOCUSED) && testRun())
+                    // SOTC_VR_TEST_DESK=1: a test run on a headset left awake on a desk (the user's call for a round) goes on
+                    // while the session is visible or focused, as an awake headset gives a scene app focus by itself; the first
+                    // controller input stops it instead (readPad).
+                    static const bool desk = envB("SOTC_VR_TEST_DESK", false);
+                    if ((sc->state == XR_SESSION_STATE_VISIBLE || sc->state == XR_SESSION_STATE_FOCUSED) && testRun() && !desk)
                         tripSafety(static_cast<int>(sc->state));
                     x.focusedSince = sc->state == XR_SESSION_STATE_FOCUSED ? nowS() : -1.0;
                 }
