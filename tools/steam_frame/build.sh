@@ -93,6 +93,7 @@ if [[ ! -f "$work/glslang/lib/libglslang.a" ]]; then
     cmake -S "$work/glslang-src" -B "$work/glslang-build" -G Ninja -DCMAKE_BUILD_TYPE=Release         "-DCMAKE_TOOLCHAIN_FILE=$src/tools/steam_frame/linux-arm64-frame.cmake" -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF         -DENABLE_GLSLANG_BINARIES=OFF -DENABLE_HLSL=OFF -DBUILD_SHARED_LIBS=OFF -DENABLE_SPVREMAPPER=OFF         -DGLSLANG_ENABLE_INSTALL=ON "-DCMAKE_INSTALL_PREFIX=$work/glslang" -DCMAKE_INSTALL_LIBDIR=lib
     cmake --build "$work/glslang-build" --parallel "$jobs"
     cmake --install "$work/glslang-build"
+    cp -- "$work/glslang-src/LICENSE.txt" "$work/glslang/LICENSE.txt"
 fi
 deps=()
 for name in raylib imgui rlimgui sse2neon; do
@@ -130,7 +131,9 @@ chmod +x "$package/LAUNCH-STEAM-FRAME.sh" "$package/celosia"
 bash -n "$package/LAUNCH-STEAM-FRAME.sh"
 cp -- "$src/LICENSE" "$package/licenses/celosia.txt"
 cp -- "$src/PS2Recomp/ps2xRuntime/thirdparty/openxr/LICENSE" "$package/licenses/OpenXR.txt"
-[[ -f "$work/glslang-src/LICENSE.txt" ]] && cp -- "$work/glslang-src/LICENSE.txt" "$package/licenses/glslang.txt"
+for f in "$work/glslang/LICENSE.txt" "$work/glslang-src/LICENSE.txt"; do
+    [[ -f "$f" ]] && { cp -- "$f" "$package/licenses/glslang.txt"; break; }
+done
 [[ -f "$host/cmake/_deps/raylib-src/LICENSE" ]] && cp -- "$host/cmake/_deps/raylib-src/LICENSE" "$package/licenses/raylib.txt"
 [[ -f "$host/cmake/_deps/imgui-src/LICENSE.txt" ]] && cp -- "$host/cmake/_deps/imgui-src/LICENSE.txt" "$package/licenses/imgui.txt"
 [[ -f "$host/cmake/_deps/sse2neon-src/LICENSE" ]] && cp -- "$host/cmake/_deps/sse2neon-src/LICENSE" "$package/licenses/sse2neon.txt"

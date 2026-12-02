@@ -1,0 +1,40 @@
+Shadow of the Colossus VR @VERSION@ for Steam Frame
+===============================================
+
+Shadow of the Colossus (PS2, USA) running natively on the Steam Frame, in VR. It's
+built on Celosia, HenryKun55's native port that statically recompiles the game's
+code with PS2Recomp. I added the Frame build and the VR layer.
+
+There's no game in here. Celosia doesn't put out builds, so this has the source and
+two scripts: one makes the game from your own disc on your PC, the other installs
+it on the Frame.
+
+You need:
+
+  - your own Shadow of the Colossus disc image, the USA release (SCUS-97472)
+  - an x86-64 Linux PC, or WSL on Windows 11 (Ubuntu 24.04 works), with about 12 GB free
+  - SSH access to your Frame
+
+Unzip this on the PC and run, from Linux or WSL:
+
+    ./build-sotc-vr.sh "Shadow of the Colossus (USA).iso" --frame steamos@frame.local
+
+It offers to apt install any build tools you're missing, fetches the pinned pieces
+and checks their hashes, recompiles the game from your disc (it opens the game's
+window for a few seconds while it does), builds it for the Frame, and adds
+"Shadow of the Colossus VR" and a flat "Shadow of the Colossus" to your Steam
+library. Steam on the headset restarts once. The recompile took about 80 minutes
+on my i9-9900K and the Frame build about 25.
+
+Run it again with a newer release to upgrade. It reuses the recompiled game, and
+your saves and settings stay. The flat and VR entries keep separate saves.
+
+install-sotc-vr.sh --frame steamos@frame.local --uninstall takes both entries back
+out (saves, settings and the disc copy in ~/.local/share/SotC stay).
+
+The package the build makes has the game's code in it, so keep it to your own
+headset.
+
+Source: https://github.com/astromaddie/sotc-vr (built from @REVISION@)
+GPLv3, see LICENSE.txt. The OpenXR loader (Apache 2.0) and glslang (BSD and others)
+in prebuilt/ carry their own licenses.
