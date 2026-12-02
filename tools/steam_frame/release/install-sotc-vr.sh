@@ -184,9 +184,16 @@ if [[ -n "$disc" ]]; then
 fi
 
 # ---- the library entries ---------------------------------------------------------
-say "Adding $vr_name and $name to the Steam library (Steam restarts for a moment) ..."
 shortcut="$install_dir/steam/steam_shortcut.py"
-stop_steam
+# Both entries there already with the app ids these folders give (an upgrade): Steam needn't stop.
+expected() { python3 -c 'import binascii,sys; print((binascii.crc32(("\"%s\"" % sys.argv[1] + sys.argv[2]).encode()) & 0xFFFFFFFF) | 0x80000000)' "$1" "$2"; }
+if [[ "$(python3 "$shortcut" appid "$name" 2>/dev/null)" == "$(expected "$install_dir/LAUNCH-STEAM-FRAME.sh" "$name")" &&
+      "$(python3 "$shortcut" appid "$vr_name" 2>/dev/null)" == "$(expected "$vr_install_dir/LAUNCH-STEAM-FRAME.sh" "$vr_name")" ]]; then
+    say "$vr_name and $name are in the Steam library already."
+else
+    say "Adding $vr_name and $name to the Steam library (Steam restarts for a moment) ..."
+    stop_steam
+fi
 python3 "$shortcut" add "$name" "$install_dir/LAUNCH-STEAM-FRAME.sh" "$install_dir" --compat "$compat" --keep-steam
 python3 "$shortcut" add "$vr_name" "$vr_install_dir/LAUNCH-STEAM-FRAME.sh" "$vr_install_dir" --compat "$compat" \
     --refresh 72 --keep-steam

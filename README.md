@@ -40,6 +40,8 @@ The controllers act as one ordinary pad:
 
 ## Building and installing
 
+The easy way is the install ZIP on the [releases page](https://github.com/astromaddie/sotc-vr/releases). Unzip it on your PC and run `./build-sotc-vr.sh "your.iso" --frame steamos@frame.local` from Linux or WSL. It does everything below and adds both titles to your Steam library as normal entries. The scripts are in `tools/steam_frame/release/`.
+
 The short version, all of it in [docs/STEAM_FRAME.md](docs/STEAM_FRAME.md):
 
 ```sh
