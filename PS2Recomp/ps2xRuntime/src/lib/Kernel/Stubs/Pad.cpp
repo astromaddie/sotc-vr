@@ -702,9 +702,13 @@ namespace ps2_stubs
         (void)runtime;
         // The VR title: the motors (a2: byte 0 the small motor on / off, byte 1 the large one's strength) to the
         // Frame's controllers (runtime/native_vr.h).
+#if defined(PS2X_VR)
         if (native_vr::enabled() && getRegU32(ctx, 4) == 0u)
             if (const uint8_t *act = getMemPtr(rdram, getRegU32(ctx, 6)))
                 native_vr::rumble(act[0] ? 1.0f : 0.0f, act[1] / 255.0f);
+#else
+        (void)rdram;
+#endif
         setReturnS32(ctx, 1);
     }
 
