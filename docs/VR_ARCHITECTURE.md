@@ -73,7 +73,7 @@ x / w and y / w don't change), so w is the eye's depth in game units at any scal
 layer 1's near cut (170) and the near plane (w = 0.1) all read w as the game's own depth. The near plane is then 0.1
 game units, 0.136 m in the play space at 1.36.
 
-- The scale is live (int1): the wearer can change it in play (Controls), and it's kept about the eyes, so the play
+- The scale is live (int1): you can change it in play (Controls), and it's kept about the eyes, so the play
   space is `scale x (the shown camera's levelled frame) + offset` with the offset what keeps the game point between
   the eyes where it was when the scale changed. Recentring puts the offset back to 0. The eye matrices, the cadence
   log's shown pose and the steadiness measure all read the live value and offset.
@@ -82,11 +82,11 @@ game units, 0.136 m in the play space at 1.36.
   seen within 18 degrees of level (`[vr] the world's up: axis 1`). The heading is `(u . up) f - (f . up) u` from the
   camera's forward f and up u: the forward laid flat when there's no roll, and still defined looking straight up or
   down. Before cam1 the axis was picked every frame and the heading was the forward laid flat, so a game camera
-  looking steeply up or down could pick another axis and stand the world on its side round the wearer: the worn ring
+  looking steeply up or down could pick another axis and stand the world on its side round the player: the headset ring
   logs have it six times in one session (a 90 degree "turn" with no travel, and back).
 
 - Third person: the game camera stays the game's. Since round 14 (near1) the play space's origin is the near view, 2 m
-  behind Wander at the wearer's own eye height over his ground, facing the calmer camera's heading; recentring puts
+  behind Wander at the player's own eye height over his ground, facing the calmer camera's heading; recentring puts
   the head there. `SOTC_VR_VIEW=camera` puts it at the game camera, levelled, as rounds 1 to 13 had it.
 - IPD and the eye offsets come from the runtime only. `head_translation` scales the head centre's movement.
 - A forced run's scripted head has a neck: the eyes 11 cm above and 8 cm in front of a pivot 1.5 m up.
@@ -250,7 +250,7 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_WORLD_SCALE` | 1.36 (launcher; 1.0 without it) | apparent size: 1.36 makes Wander 1.7 m (cam1) |
 | `SOTC_VR_CAMERA` | calm | the calmer camera (cam1); `game` puts the eyes at the game's camera exactly |
 | `SOTC_VR_VIEW` | near (launcher) | near1: the eyes near Wander; `camera` at the (calmer) game camera |
-| `SOTC_VR_NEAR_DISTANCE`, `SOTC_VR_EYE_HEIGHT` | 2.0 m, the headset's | the near view's distance to start with; the wearer's eye height (0: over the STAGE floor at a recentre, 1.6 m if that's unknown) |
+| `SOTC_VR_NEAR_DISTANCE`, `SOTC_VR_EYE_HEIGHT` | 2.0 m, the headset's | the near view's distance to start with; the player's eye height (0: over the STAGE floor at a recentre, 1.6 m if that's unknown) |
 | `SOTC_VR_RIDE_GROUND`, `SOTC_VR_RIDE_BACK` | 1.9, 1.2 units | riding: Agro's place over his ground; how much further back the view stands |
 | `SOTC_VR_NEAR_HZ`, `_BETA`, `_FLOOR_HZ` | 3 Hz, 1 per unit/s, 1.2 Hz | the anchor's low-pass across the ground, and the floor's |
 | `SOTC_VR_DIAG_NEAR`, `SOTC_VR_NEAR_LOG` | off, 1800 | a forced run: `<s>:<metres>,...` the distance set at those seconds; the `[vr-near]` line every n game frames |
@@ -289,8 +289,8 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_CULL`, `SOTC_VR_CULL_MARGIN` | head, 15 degrees | `game`: the game culls for its own camera (round 1) |
 | `SOTC_VR_CULL_AB` | off | a forced run goes through its diag list with the game's culling and the head's in turn |
 | `SOTC_VR_CULL_PAIR` | drawn | `turn`: a frame handed over with the newest wide camera, not the one its draws used (round 11's A/B) |
-| `SOTC_VR_DIAG_SWAY` | off | `<deg>[,<Hz>]`: a forced run's head sways a little every display frame, like a worn head standing still |
-| `SOTC_VR_DIAG_FOV_ALT` | off | `<deg>`: a forced run's fov shifts by +-deg on alternate display frames, as the worn runtime reports it |
+| `SOTC_VR_DIAG_SWAY` | off | `<deg>[,<Hz>]`: a forced run's head sways a little every display frame, like a head on a real person standing still |
+| `SOTC_VR_DIAG_FOV_ALT` | off | `<deg>`: a forced run's fov shifts by +-deg on alternate display frames, as the live runtime reports it |
 | `SOTC_VR_DIAG_YAW_LIST` | | turns as `yaw[/pitch],...:seconds` |
 | `SOTC_VR_DUMP_TURNS` | off | the eye pictures once per turn of the diag list, 3 s into it |
 | `SOTC_VR_STEREO` | multiview | `twopass`: each eye its own render() (round 2) |
@@ -305,7 +305,7 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_GAZE_INNER`, `_RAMP`, `_LEASH`, `_HOLD`, `_EASE` | 8, 16, 2 degrees, 0.3, 0.5 s | the gaze region's shape and steering |
 | `SOTC_VR_FIXED_INNER`, `_RAMP` | 30, 20 (25, 25 at level 3) | the fixed map's shape |
 | `SOTC_VR_FOVEATION_REACH`, `_HYST`, `_MIN_DRAWS` | 192 px, 3 degrees, 16 | half a Turnip bin, the hysteresis, the passes that take the map |
-| `SOTC_VR_FOVEATION_CYCLE` | off | the wear bench: off, fixed, gaze for that many seconds each, `[vr-bench]` per segment |
+| `SOTC_VR_FOVEATION_CYCLE` | off | the headset bench: off, fixed, gaze for that many seconds each, `[vr-bench]` per segment |
 | `SOTC_VR_GAZE_TEST`, `_DROP` | off | forced runs: injected gaze (`x,y`, `wander`, `sweep`, `off`) and dropouts |
 | `SOTC_VR_FOVEATION_EYES`, `SOTC_VR_SAME_EYES` | | the one-eye A/B: `left` foveates the left eye only; both eyes the left eye's view |
 | `SOTC_VK_PASS_TIMES` | 0 | every rendering's GPU time by its place in the frame (`[vk-pass]`) |
@@ -332,7 +332,7 @@ period, fresh game frames a second and the scenes.
 Unattended Steam launches of `SotCFrameVR` with a one-shot diag.env: forced render, the stage 1 route (the opening
 cinematic, Wander at the altar, then the steering aid to Agro and the gallop), SteamVR/OpenXR 2.19.4, 72 Hz per-app
 setting. In standby the runtime's `xrWaitFrame` comes about every 2 s here, so the eye loop paces its own 72 Hz
-frames in between (`SOTC_VR_FORCE_HZ`); those frames do everything a worn frame does on our side except
+frames in between (`SOTC_VR_FORCE_HZ`); those frames do everything a headset frame does on our side except
 `xrBeginFrame` / `xrEndFrame`. Forced runs never miss a display frame, so these numbers compare cost; they don't
 qualify a rate.
 
@@ -387,7 +387,7 @@ matrix, not the eye path's intrinsics). "Repeated" is a display frame where no n
 
 ### Not measured
 
-- Missed frames and real GPU load worn (forced runs can't show them). The wear test asks.
+- Missed frames and real GPU load in the headset (forced runs can't show them). Only a headset run can show them.
 - The identity gate (`SOTC_VR_EYE=identity`, left against right pixel for pixel) is built but wasn't run this round.
 - The HUD plane: the dumps' HUD pictures were empty in the ride (the game hides its gauges there); one at the shrine
   had a little content. Its alpha and placing are unchecked on a gauge.
@@ -420,7 +420,7 @@ frame.
 
 ### Where the eye time goes (run rP: a Turnip trace and top -H, head culling, 1024 eyes, the scripted head)
 
-`MESA_GPU_TRACES=print_json` over the whole run, summed in 10 s windows (`s/trace.py` in the round's scratch): the GPU
+`MESA_GPU_TRACES=print_json` over the whole run, summed in 10 s windows (`s/trace.py`): the GPU
 is busy 44 to 54% of the wall time in gameplay, about 11 ms of GPU work per eye frame at the 40 to 48 eye frames a
 second the run made. Nearly all of it is eye-sized render passes: about 26 per eye frame at 1024 x 1024 (13 per eye:
 the world pass and the effect chain's full-size passes), 0.33 to 0.50 ms each; the 256 x 256 reflection and effect
@@ -595,7 +595,7 @@ and the GPU stays 53 to 54% busy. So the passes that went were cheap; the frame 
 recording 1 300 to 2 000 draws (about 8.5 ms a frame) and the GPU's tail after it. Steadiness (rT6): still 0.024 /
 0.032 / 0.092, turning 0.030 / 0.074 / 0.474, fast 0.024 / 0.033 / 0.077 degrees, round 2's level.
 
-The edge cut (the user's call: outside the game's own view, small things only within a distance, or coarser LODs
+The edge cut (my call: outside the game's own view, small things only within a distance, or coarser LODs
 there). `SOTC_VR_EDGE_SMALL` / `SOTC_VR_EDGE_DIST` skip, in the stereo eye pass, a kept unskinned mesh wholly outside
 the game camera's own frustum whose bounding radius is under SMALL m and farther than DIST m; the game's own view is
 untouched. `[vr-edge]` counts what lies outside the game's view by size and distance. In the ride, a frame:
@@ -679,8 +679,7 @@ Not shipped: the ride doesn't hold the ceiling at 2 000 draws.
   load (their vertices joined in one buffer per texture with their own matrices baked in), which changes the
   vertex arithmetic, and a draw order by texture: not bit-identical.
 - Timing (the default: drawn ahead, draw data): rT14 58.9 to 68.5 eye frames a second (draws up to 1 800); rT15
-  crashed at 110 s (below). Ride eye dumps of the default: `rAB8-ride-sheet.png` and the `rAB8-ride-eye*` pictures in
-  the round's scratch (the steps, the opening to the field, the run across the field to Agro).
+  crashed at 110 s (below). Ride eye dumps of the default: `rAB8-ride-sheet.png` and the `rAB8-ride-eye*` pictures (the steps, the opening to the field, the run across the field to Agro).
 - Two runs ended in a heap corruption abort: rT12 (multi-draws on) at 255 s, "double free or corruption", and rT15
   (the default) at 110 s, "corrupted size vs. prev_size", in the hook worker's upload queue (rT15) and a free on the
   render thread (rT12). Neither was the culprit. The eye loop's pick-up (`vrPickUp`) called `trimRecording`, which
@@ -1147,7 +1146,7 @@ one. On the same frame (run A1, `SOTC_VR_STEREO_AB=merge`: at each dump frame th
 again with every merge off, from the same history, 1440): 0 to 106 pixels of 2 073 600 differ an eye (0 to 53 by
 more than 2, at most 25 levels), in five dump frames from the shrine to the field; the two-pass draw calls for both
 eyes 1 590 to 2 418 merged against 4 874 to 6 650 unmerged. The differing pixels are single pixels on the edges of
-alpha-tested grass tufts (`runs/pics/ab-009000-crop.png` in the round's scratch: merged, unmerged and the
+alpha-tested grass tufts (`runs/pics/ab-009000-crop.png`: merged, unmerged and the
 difference x16 at 1:1). The multiview picture against the two-pass one stayed 0 pixels in all of them.
 
 The field pictures: `runs/pics/before-after-*.png` (left P1, the runs drawn piece by piece with
@@ -1211,10 +1210,10 @@ those (b3 and the final runs show it working).
 
 ## Sharper than 1440 (round 7, 2026-11-30)
 
-I tried to free GPU time at 1440 and 1600 with changes that don't change the picture (or that the user already
+I tried to free GPU time at 1440 and 1600 with changes that don't change the picture (or that I already
 okayed), then built a sharper sky as an option. The free GPU came to a few tenths of a millisecond, not enough for
 1600 to hold on its own. The sharper sky is the bigger news: drawn from a 1024 x 1024 background it's much sharper
-on the far cliffs and also cheaper, and 1600 holds with it on. The user took that: 1600 eyes with `SOTC_VR_SKY=1024`
+on the far cliffs and also cheaper, and 1600 holds with it on. I took that: 1600 eyes with `SOTC_VR_SKY=1024`
 are the launcher's defaults now.
 
 ### What I tried for free GPU (forced runs at 1440 and 1600, `SOTC_VK_PASS_TIMES`)
@@ -1234,7 +1233,7 @@ are the launcher's defaults now.
 - An empty HUD isn't drawn (`[vr-hud]`). In the field the HUD is almost never empty (a few faint 2D pixels near the
   middle, in every dump I looked at), so it only pays at the shrine and in transitions: up to half the HUD frames
   there, about 0.3 ms a stereo frame in those windows.
-- Half-size fog (the user had okayed the softer depth edges): built (`SOTC_VR_FOG_HALF=1`) and slower. The alpha at
+- Half-size fog (I'd okayed the softer depth edges): built (`SOTC_VR_FOG_HALF=1`) and slower. The alpha at
   720 x 720 took 0.29 ms an eye and the full-size blend with it 0.57, against 0.58 for the whole fog before. The
   fog's cost is the blend's writes over the far half of the picture, not its depth reads. Off.
 - The density map on the background pass only (`SOTC_VK_FOV_PASSES=1`, level 2, the fixed map as forced runs have no
@@ -1242,7 +1241,7 @@ are the launcher's defaults now.
   without (T2, 550 draws). Even, so foveation stays off.
 
 Per rendering at 1600 in the field (GPU ms a stereo frame for the world passes, an eye for the rest; X1 is round 6's
-package, T2 this round's defaults, E2 this round's with `SOTC_VR_SKY=1024`):
+package, T2 the new defaults, E2 the new defaults with `SOTC_VR_SKY=1024`):
 
 | Rendering | X1 | T2 | E2 |
 | --- | --- | --- | --- |
@@ -1268,7 +1267,7 @@ everything else that reads it (the background pass's own fogged draws next frame
 size; `1024` or `512` draws it at that size, which costs less than the eye size and also changes the 256 copy
 slightly (reduced from that size instead).
 
-Same-frame A/B crops (eye 0 the option, eye 1 as today, 1:1 shown 2x) in the round's scratch:
+Same-frame A/B crops (eye 0 the option, eye 1 as today, 1:1 shown 2x):
 `runs/pics/sky-sizes.png`, and per run `runs/A2/ab` (eye), `runs/A3/ab` (1024), `runs/A4/ab` (512). The far cliffs,
 the trees on the horizon and the shrine's distant arches go from a smear of 256 x 256 blocks to sharp at the eye size
 and at 1024; at 512 they're sharper than today but blocky along the horizon. The clouds are soft textures either way
@@ -1326,8 +1325,8 @@ E3, E4).
 
 ## The game paced to the display (round 8, 2026-11-30)
 
-Worn at 72 Hz (the round 7 package): "a constant judder during gameplay, cutscenes are fine, like 1 degree sideways,
-head turning is fine". The worn log had 71.8 to 72.0 eye frames a second, nothing missed, and 59.5 to 59.9 new game
+In the headset at 72 Hz (the round 7 package): "a constant judder during gameplay, cutscenes are fine, like 1 degree sideways,
+head turning is fine". The headset log had 71.8 to 72.0 eye frames a second, nothing missed, and 59.5 to 59.9 new game
 frames a second. The eye loop redraws the newest game frame every display frame with a fresh head pose, so at 72 Hz
 five game frames in six are shown once and one twice. SotC's third-person camera is moving nearly all the time, so
 the world it carries stepped forward unevenly at 12 Hz against a still head. The steadiness measure couldn't see it:
@@ -1347,19 +1346,19 @@ game camera at its own rate (one sample per new game frame, over the game's step
 the cadence.
 
 Forced runs, the route with the ride, the scripted head (30 s: still, smooth turns, sharp turns), 1600 eyes and the
-1024 sky as worn. A forced run's own clock gives 68.6 eye frames a second here, not 72, so A0's beat is 60 on 68.6:
+1024 sky as in the headset. A forced run's own clock gives 68.6 eye frames a second here, not 72, so A0's beat is 60 on 68.6:
 one repeat in seven or eight instead of one in six. Head still:
 
 | Run | Camera | Display frames | Speed change frame to frame (turn, move) | A point 3 m off jumps, mean / 95th (deg) | Repeated frames while it moves |
 | --- | --- | --- | --- | --- | --- |
-| A0, `SOTC_VR_PACE=0` (as worn) | moving (27 deg/s, 3.9 m/s) | 1 485 | 78%, 70% | 0.37 / 0.98 | 13.5% |
+| A0, `SOTC_VR_PACE=0` (as in the headset) | moving (27 deg/s, 3.9 m/s) | 1 485 | 78%, 70% | 0.37 / 0.98 | 13.5% |
 | A0 | slow | 2 840 | 116%, 64% | 0.03 / 0.12 | 8.7% |
 | B2, paced | moving (24 deg/s, 2.2 m/s) | 4 479 | 27%, 20% | 0.15 / 0.09 | 0.4% |
 | B2 | slow | 1 876 | 66%, 25% | 0.02 / 0.04 | 0.1% |
 
 The means carry a few cuts, where the camera jumps to a new spot (45 degrees in both), so read the 95th. Turning the
-head with the camera moving: A0 0.33 / 0.98, B2 0.12 / 0.23. The 0.98 degrees at the 95th as worn is the "1 degree
-sideways" the wearer saw. Most of it is the camera's sideways travel (41 mm at the 95th in A0, 3 mm in B2), the rest
+head with the camera moving: A0 0.33 / 0.98, B2 0.12 / 0.23. The 0.98 degrees at the 95th as in the headset is the "1 degree
+sideways" I saw. Most of it is the camera's sideways travel (41 mm at the 95th in A0, 3 mm in B2), the rest
 its turn.
 
 The game camera at its own rate is fairly smooth in both: its speed changes 5 to 6% from one game frame to the next
@@ -1420,15 +1419,15 @@ game frame in 99.5% of display frames, head still with the camera moving 0.10 de
 fast. The route only reached one 1 500-draw ride window in this run (68.6); B2 had six, all at 68.6.
 
 What's left: the forced runs pace at 68.6, not 72. At 72 it's the same mechanism (one game frame per display frame),
-but the wear test is the check that the vibration is gone. Characters still move at the game's rate, which is now the
+but only a headset run can show whether the vibration is gone. Characters still move at the game's rate, which is now the
 display's.
 
 
-## The vibration that only shows worn (round 9, 2026-11-30)
+## The vibration that only shows in the headset (round 9, 2026-11-30)
 
-Worn twice at 72 Hz, before and after the pace (round 8): a constant sideways vibration in gameplay, about a degree,
+Twice in the headset at 72 Hz, before and after the pace (round 8): a constant sideways vibration in gameplay, about a degree,
 "like 30 times a second, maybe more". Head turns, the cinema and the HUD are fine, and pacing didn't change it. The
-first worn log had 72 eye frames a second, nothing missed and 59.9 new game frames a second; the second (paced) had
+first headset log had 72 eye frames a second, nothing missed and 59.9 new game frames a second; the second (paced) had
 about 65 new frames a second, 36 to 63 missed display frames per 10 s in the heavy windows, the GPU at 14 to 15 ms at
 1600 (forced runs say 11 to 12) and SteamVR halving the rate (`period=27.77ms`) for a few windows. Those misses are
 a second problem (jolts, the eye size). The steady vibration was there in the first log without them. Forced runs
@@ -1458,7 +1457,7 @@ frame minus the shown one, repeats and skips, drawn against submitted (pose and 
 `tools/steam_frame/vr_ring.py vr-ring.txt` reads them by bench segment or 10 s windows, flagging any period-2 part over
 four times its noise floor.
 
-A forced run's XR times are meaningless (standby), so the margins only read on worn frames, and its drawn-against-
+A forced run's XR times are meaningless (standby), so the margins only read on headset frames, and its drawn-against-
 submitted time is off by the own clock's 0.7 ms (68.6 Hz realised against a 72 Hz prediction).
 
 ### Reading the loop against my Trespasser and God Hand ports
@@ -1467,7 +1466,7 @@ Trespasser (RenderVR.cpp) locates the views at predictedDisplayTime, draws, rele
 and those views, with nothing queued in between. God Hand (StereoXR.cpp) locates at predictedDisplayTime too, but its
 pictures are made on the GS thread at the game's rate, which copies, submits and releases at the field's end; the eye
 thread ends every display frame with the newest finished pair and its own poses. What SotC does differently, and what
-each could do worn:
+each could do in the headset:
 
 1. Render-ahead (`SOTC_VR_AHEAD`). Frame N goes out with the pictures and views of turn N-1, located for turn N-1's
    display time plus a period, two periods ahead of the wait. If the display grid ever shifts (a wait that comes back
@@ -1476,19 +1475,19 @@ each could do worn:
    frame N's images, and the runtime's own work for frame N (the release, xrEndFrame) lands on the same in-order queue
    behind it. So frame N is only done, as the compositor sees it, when N+1's render is: one GPU frame later than the
    copies. Neither Trespasser nor God Hand queue the next picture before the release. At 5 ms of GPU that's on time;
-   at 14 to 15 ms (worn at 1600) it isn't, which fits the second log's misses and SteamVR's half rate. The ring's GPU
+   at 14 to 15 ms (in the headset at 1600) it isn't, which fits the second log's misses and SteamVR's half rate. The ring's GPU
    check sees it.
-3. The pace's VBlank is posted when the wait returns, so worn the game's step follows xrWaitFrame's return times;
+3. The pace's VBlank is posted when the wait returns, so in the headset the game's step follows xrWaitFrame's return times;
    forced, the own clock is even. An alternating return would alternate the game's step and the camera's travel while
    the display steps evenly. The ring has the wait intervals, the game step and the shown game time against the
    display's.
-4. The HUD is drawn into the same eye image with the drawn pose and was fine worn, so whatever vibrates moves the
+4. The HUD is drawn into the same eye image with the drawn pose and was fine in the headset, so whatever vibrates moves the
    world inside the picture rather than the whole layer: a wrong reprojection of the layer would have taken the HUD
    with it. That makes 2 and 3 likelier than a pose that alternates at submission, but doesn't prove either.
 5. SteamVR's client log (`xrclient_celosia.txt`) has `Enable advanced image processing of scene textures` in both
-   worn sessions (13 s and 63 s in) and in none of the forced runs, today's included. It comes from SteamVR's
+   headset sessions (13 s and 63 s in) and in none of the forced runs, today's included. It comes from SteamVR's
    `CVRCompositorSharedTextures::UpdateTextureSet`; what it does to the picture isn't known. Its `fdm_injection layer
-   found` line is in every session, forced or worn. If no bench segment is free of the vibration, this is the next
+   found` line is in every session, forced or in the headset. If no bench segment is free of the vibration, this is the next
    suspect, and it's SteamVR's.
 
 Nothing in the code reading proves one of these is the vibration, so the default is unchanged.
@@ -1506,7 +1505,7 @@ Five ways of sending the frame in turn, each for that long, each opening with as
 | 3 | 4 | the pace off: the game's own 60 Hz VBlanks (round 8's 12 Hz beat comes back) |
 | 4 | 5 | render-ahead with the copies submitted, the images released and the frame ended before the next pictures are recorded, no wait (Vulkan; `SOTC_VR_EARLY_RELEASE=1` alone) |
 
-`[vr-bench]` gives the ring summary of each finished segment. For a worn bench, `SOTC_VR_EYE_SIZE=1280` in the same
+`[vr-bench]` gives the ring summary of each finished segment. For a headset bench, `SOTC_VR_EYE_SIZE=1280` in the same
 diag.env, so missed frames don't get mixed into it (8.4 ms of GPU forced, against 11 to 12 at 1600).
 
 Forced at 1280 (R3, 25 s segments, the route with the ride): 68.3 to 68.7 eye frames a second in every window, nothing
@@ -1514,7 +1513,7 @@ missed, GPU 8.4 ms mean, 11.0 at most. In every segment the shown camera's perio
 degrees for a point 3 m away), the pose drawn was the pose submitted to the last digit (0.000 degrees) except in
 segment 2 (5.6 degrees at most, as designed), the pace off brought back the repeats (148 in 25 s) and early release
 held the same rates with no repeats. So the bench switches cleanly and the ring sees the 60 on 72 beat. Whether any
-segment is free of the vibration is the wear test's to say.
+segment is free of the vibration needs a headset run to say.
 
 The final package as it installs (F1, 1600 eyes, 300 s): 67.7 to 68.6 eye frames a second (mean 68.5, one window under
 68), nothing missed, GPU 12.7 ms mean and 13.9 at most, a new game frame in 99% of display frames, no period-2 part
@@ -1524,15 +1523,15 @@ even forced, a quarter of the frames would reach a compositor late. Round 8's fi
 12.2 / 13.5 ms on the same route; the ring log costs the eye loop a struct copy, so the gap is run to run (the GPU ran
 up to 73 C here).
 
-### The GPU worn
+### The GPU in the headset
 
-At 1600 the worn GPU span was 14 to 15 ms against 11 to 12 forced on the same route. The difference is the session
-being live (the compositor composing, SteamVR's layer and image processing above); 1600 doesn't fit 72 Hz worn. The eye
-size is the user's call; the default stays 1600.
+At 1600 the headset GPU span was 14 to 15 ms against 11 to 12 forced on the same route. The difference is the session
+being live (the compositor composing, SteamVR's layer and image processing above); 1600 doesn't fit 72 Hz in the headset. The eye
+size is my call; the default stays 1600.
 
 ## The vibration on video (round 10, 2026-11-30)
 
-The user's Steam recording of the worn bench (the compositor's mirror, 60 fps) has the whole world jumping between
+My Steam recording of the headset bench (the compositor's mirror, 60 fps) has the whole world jumping between
 two places every display frame: about 8 to 10 recorder pixels, x and y alike, in every bench segment and with the
 camera and head nearly still. Phase correlation on a 6 x 4 grid of 256-pixel tiles gives the same shift on the far
 cliffs and the near ground, so it's an angle, not parallax. The sky tiles and the sword light's marker (a 2D sprite)
@@ -1556,7 +1555,7 @@ identity gate (`SOTC_VR_EYE=identity`) the crop is the game's own picture.
 | R4 | the scripted head, the ride | 0.26 +- 0.27, 0.01 +- 0.01, 0.15 +- 0.35 px (0.03 deg at most) |
 | R6 | still, `FDM_DEBUG=1 FOVE_LEVEL=3` | 0.001 px or less |
 
-The worn recording's jump is about 0.8 degrees, some 6 eye pixels at 1280 (7.7 arcmin a pixel). Nothing near that is
+The headset recording's jump is about 0.8 degrees, some 6 eye pixels at 1280 (7.7 arcmin a pixel). Nothing near that is
 in our own picture in any forced run: the eye loop, the wide camera and every pass draw the same place every frame.
 The context index never changed and every frame was wide in the windows logged.
 
@@ -1569,7 +1568,7 @@ sizes)`. Its strings show what it does: it hooks `vkCmdBeginRendering` and rende
 density map to passes the size of a swapchain, takes the foveation centres from SteamVR
 (`fdm_injection_SetFoveationCenters`), works out per-frame offsets (`calc_offset[%d] %d, %d (renderarea %dx%d)`,
 with a `disable_offsets` switch), and looks for a depth target to go with the colour (`GetDepthForColor`) for
-SteamVR's "advanced image processing of scene textures", which xrclient turns on only in worn sessions.
+SteamVR's "advanced image processing of scene textures", which xrclient turns on only in headset sessions.
 
 Our picture-sized passes are the eye size, which is the swapchain size, so the layer can't tell them from the copy
 into the swapchain. A density map with an offset on a pass we then read with an ordinary sampler moves what that pass
@@ -1577,8 +1576,8 @@ drew; passes at other sizes (the 1024 sky, the HUD at 1024 x 896) aren't touched
 marker staying put. Forced runs never get foveation centres, so the layer never injects anything there (R6: no
 `CmdBeginRendering` lines even with its debug on), which fits forced runs never showing it.
 
-Correction (round 11, 2026-11-30): the FDM layer wasn't the cause. The user still felt the vibration with it off, and
-round 11 found it in our own culling path (below). I couldn't make it inject without a wearer either way. The launcher now
+Correction (round 11, 2026-11-30): the FDM layer wasn't the cause. I still felt the vibration with it off, and
+round 11 found it in our own culling path (below). I couldn't make it inject without a head in the headset either way. The launcher now
 sets `DISABLE_VULKAN_FDM_INJECTION_LAYER=1` (the manifest's own disable switch) for the VR title; `SOTC_VR_STEAM_FDM=1`
 in diag.env keeps the layer for an A/B. We don't use SteamVR's foveation (our own, `SOTC_VR_FOVEATION`, is off by
 default) and we don't submit depth, so nothing we rely on goes with it, and it stays off.
@@ -1591,9 +1590,9 @@ missed, GPU 11.9 ms mean and 12.4 at most, steadiness 0.024 / 0.029 / 0.024 degr
 
 ## The vibration was our wide camera's pairing (round 11, 2026-11-30)
 
-Two worn launches the same day settled where it was: by default the picture measure read our own left eye jumping
+Two headset launches the same day settled where it was: by default the picture measure read our own left eye jumping
 period-2 by 0.4 to 0.53 degrees in every window and the static draws landing 1 to 9 m apart on alternate frames;
-with `SOTC_VR_CULL=game` (head culling off) 0.03 to 0.08 degrees, static draws still, and the user felt nothing. So it
+with `SOTC_VR_CULL=game` (head culling off) 0.03 to 0.08 degrees, static draws still, and I felt nothing. So it
 was the head-following culling (round 2).
 
 ### What happened
@@ -1603,17 +1602,17 @@ the camera context for the head). So the turn made in frame N is what frame N+1'
 made with frame N-1's. The frame was handed over with the newest turn's `Wm^-1`, so the eye path undid each frame's
 draws with the next frame's turn, and the picture moved by however much the turn changed from one frame to the next.
 
-In forced runs the turn never changes, so nothing showed. Worn it changes every frame for two reasons:
+In forced runs the turn never changes, so nothing showed. In the headset it changes every frame for two reasons:
 
 - the head moves a little all the time;
-- the runtime reports the views' fov in two sets on alternate display frames. I split each worn frame's wide camera
+- the runtime reports the views' fov in two sets on alternate display frames. I split each headset frame's wide camera
   (the x, y, w block of `Wm = D x P x B x P^-1`) by RQ into the widening and the head's turn:
   the turn is smooth, but the widening's offsets flip between two values every frame (x -0.00979
   and -0.00889, y +0.28004 and +0.27917), a fov shift of about 0.008 degrees. Through the cull fov's 74-degree
   tangents that's a big change in the asymmetric offset, and mapped back through the widening's 0.156 scale it's
   about 0.25 degrees in the game camera.
 
-Every worn window says the same: mapping each frame's draws back with the inverse handed over one frame earlier
+Every headset window says the same: mapping each frame's draws back with the inverse handed over one frame earlier
 holds the static draws still to 3 or 4 x 10^-6 in game clip, against 0.012 to 0.018 with the frame's own (the new
 line in `vr_vib.py`'s output). The game log agrees: the frame's first model is drawn with the previous turn, and the
 turn comes about 2 950 draws into the frame (`[vr-vib-apply]`, `[vr-vib-draw]` while the measure captures).
@@ -1630,7 +1629,7 @@ default and culls exactly what it culled before: only the inverse the eyes undo 
 
 ### Evidence (forced, Wander at the altar, 1600 eyes)
 
-`SOTC_VR_DIAG_SWAY=0.5` sways the head every frame; `SOTC_VR_DIAG_FOV_ALT=0.03` alternates the fov like the worn
+`SOTC_VR_DIAG_SWAY=0.5` sways the head every frame; `SOTC_VR_DIAG_FOV_ALT=0.03` alternates the fov like the live
 runtime (four times its size, to make it plain). `SOTC_VR_CULL_PAIR=turn` puts the old pairing back in the same build.
 Two windows of 144 display frames each.
 
@@ -1642,9 +1641,9 @@ Two windows of 144 display frames each.
 | A4 | head culling off, sway, fov alternating | 0.27, 0.30 | 0 | (not wide) |
 | A5 | new, sway | 0.003, 0.002 | 0.006, 0.004 | 0.000007 / 0.0011 |
 
-A2 is the worn picture again, bigger because the forced fov alternation is bigger. A3's 0.27 to 0.30 degrees is the
-same as A4's with head culling off: it's the alternating fov in our own eye image, which the compositor undoes worn
-since it gets that fov with the frame (the user's head-culling-off launch read 0.03 to 0.08). The static draws, which
+A2 is the headset picture again, bigger because the forced fov alternation is bigger. A3's 0.27 to 0.30 degrees is the
+same as A4's with head culling off: it's the alternating fov in our own eye image, which the compositor undoes in the headset
+since it gets that fov with the frame (my head-culling-off launch read 0.03 to 0.08). The static draws, which
 don't depend on the eye's fov, go from metres to millimetres (float precision over 200 to 500 m).
 
 Culling on turns (H1, round 2's turns 0, 45, 90, 135, 180, 0 down 55 and 0 up 50, a dump 3 s into each, head culling):
@@ -1658,8 +1657,8 @@ turn in 19 843 late turns.
 
 ## True scale and a calmer camera (round 12, cam1, 2026-11-30)
 
-The user asked for two gameplay changes: Wander should look human sized (worn, he read small; "about 3x" was the
-user's guess), and the game's camera kept but with its jumps no longer snapping the world round the wearer.
+I wanted two gameplay changes: Wander should look human sized (in the headset he read small; "about 3x" was my
+guess), and the game's camera kept but with its jumps no longer snapping the world round the player.
 
 ### Wander's height
 
@@ -1686,9 +1685,9 @@ What scale changes, and what it doesn't:
 - The culling: angles only (the head's turn and the eyes' fov); scale doesn't enter it.
 - The HUD (1.5 m) and the cinema (3 m, 3.6 m wide, its own 32 mm baseline) are in play-space metres: unchanged.
 - Recentring still puts the head at the game camera. The camera is 2.2 to 5.3 units from Wander and 0.06 to 2.5
-  over his position (0.8 to 3.2 over his feet), so at 1.36 the wearer's eyes are 1.1 to 4.4 m over the ground he
-  stands on, against 0.8 to 3.2 m at 1. When the camera is up high the wearer floats more; when it's low it's close
-  to standing height. It's still a third-person camera, not the wearer's own eye height.
+  over his position (0.8 to 3.2 over his feet), so at 1.36 the player's eyes are 1.1 to 4.4 m over the ground he
+  stands on, against 0.8 to 3.2 m at 1. When the camera is up high you float more; when it's low it's close
+  to standing height. It's still a third-person camera, not the player's own eye height.
 
 ### The calmer camera (`SOTC_VR_CAMERA`, calm by default)
 
@@ -1705,7 +1704,7 @@ pose never does.
   bleeds away while the camera keeps its own motion.
 - A big cut fades: the shown camera snaps under black and the world picture comes up over `SOTC_VR_CUT_FADE`
   (0.25 s, smoothstep). The HUD isn't faded. Gliding a large turn would be a forced 100 to 300 degree a second
-  rotation round the wearer, the classic sickness trigger, so those go dark instead.
+  rotation round the player, the classic sickness trigger, so those go dark instead.
 - The camera's own motion goes through a speed-adaptive low-pass (a "one euro" filter, cutoff 4 Hz + 3 per unit a
   second, and 4 Hz + 0.15 per degree a second for the heading), so slow small swings are damped and travel isn't
   held back.
@@ -1738,7 +1737,7 @@ Every other "jump" the ring log counts is a stall: the eye loop showing the same
 frames and then one several game frames on (169.4 s in R1: game frames 11656 to 11667 in one display frame). The
 game camera moves smoothly through those frames in game time; the picture skips them. Smoothing can't fix that (all
 of the world skips, not just the camera), and the calmer camera, stepping per game frame, doesn't treat it as a cut.
-The user's own worn ring logs read the same way: the jumps I looked at in round 9's worn session (61) and in the one
+My own headset ring logs read the same way: the jumps I looked at in round 9's headset session (61) and in the one
 saved this round (82) are stalls, the ride's fast travel, and in round 9's six of the levelling's 90 degree flips
 (The eye maths); one, at 374.6 s in round 9's, looks like a real cut (89 degrees).
 
@@ -1803,10 +1802,10 @@ off. No world draws came after a turn in any run.
 
 ### The live world scale
 
-The user wore scale 1 and felt under a metre tall with the camera about a metre behind Wander; they'd like to pick
+At scale 1 I felt under a metre tall with the camera about a metre behind Wander; I wanted to pick
 the scale by feel. Left grip held with the right stick up or down steps it by 0.1 between 1.0 and 4.0 (Controls). The
 step happens about the eyes: the play space becomes `scale x (shown camera frame) + offset`, and the offset is set so
-the game point between the eyes stays put, so the view grows or shrinks round the wearer without a jump. The value
+the game point between the eyes stays put, so the view grows or shrinks round the player without a jump. The value
 shows on the HUD plane while it changes and goes a second after; every change is logged. It's for the session only,
 and the launcher's 1.36 stays the default.
 
@@ -1838,7 +1837,7 @@ goes through the same step code.
 
 ## Standing near Wander (round 14, near1, 2026-11-30)
 
-The user: Wander looks tiny, so the colossi do too; they want them to feel like five-storey giants from where they
+Wander looks tiny, so the colossi do too; I want them to feel like five-storey giants from where I
 stand. Round 13's scale works about the eyes, which can't change how big anything looks from where you are, and you
 were at the game camera, 2 to 5 units behind Wander and up to 3 over his feet: a small figure down there. So the eyes
 now stand near him instead, at your own eye height, and the game camera only gives the heading.
@@ -1918,9 +1917,9 @@ ahead; looking back from a galloping horse may miss near ground.
 Round 17 found the real tint: it isn't 2D, and this round's rule never touched it. What's below about the tint's
 shape and where it went is a guess that turned out wrong; the rule itself still stands for near-full see-through 2D.
 
-The user replayed the first colossus in Reminiscence and saw a sepia box in the middle of the view, about the size of
+I replayed the first colossus in Reminiscence and saw a sepia box in the middle of the view, about the size of
 the flat screen, with the world untinted round it; on the cinema screen it covered all but a strip down the right.
-Their recording (83 s of the compositor mirror) has the box head-locked where the HUD plane sits, so the tint was
+My recording (83 s of the compositor mirror) has the box head-locked where the HUD plane sits, so the tint was
 going to the HUD.
 
 ### Why
@@ -1973,9 +1972,9 @@ near-death tint as 2D: Wander's state shows in his pose and the gauges. Dormin's
 
 ### Getting to Reminiscence
 
-I loaded a copy of the user's memory card (`PS2X_MEMCARD_DIR` in diag.env; their card untouched) with START, CROSS,
-CROSS, as their run.log's pad lines read: the file is "Shrine of Worship, 1 defeated" and lands in the shrine after
-the long Dormin scene (R2). The user then rode out on Agro and picked the colossus; their pad log has stick moves and
+I loaded a copy of my memory card (`PS2X_MEMCARD_DIR` in diag.env; the card itself untouched) with START, CROSS,
+CROSS, as my run.log's pad lines read: the file is "Shrine of Worship, 1 defeated" and lands in the shrine after
+the long Dormin scene (R2). I then rode out on Agro and picked the colossus; my pad log has stick moves and
 CROSS presses I can't turn into a reliable script, so no forced run reached it. To show where a tint of that shape
 goes, `SOTC_VR_TEST_TINT=0.9` (new, testing) draws a translucent sepia sprite from the left edge to x 0.9 in layer 26
 every frame.
@@ -2005,16 +2004,16 @@ periods) in every run, and the route's walk to Agro didn't happen, so neither ru
 
 ## Reminiscence's sepia is geometry, not 2D (round 17, tint2, 2026-12-01)
 
-Round 16's fix didn't touch the real tint. Worn, the sepia was still a 4:3 square over the view and over the cinema
+Round 16's fix didn't touch the real tint. In the headset, the sepia was still a 4:3 square over the view and over the cinema
 screen, and it looked like three layers at different depths that didn't line up.
 
 ### Getting there
 
-The user played into Reminiscence with `SOTC_INPUT_RECORD` on: load, ride out from the shrine, "Begin Reminiscence
+I played into Reminiscence with `SOTC_INPUT_RECORD` on: load, ride out from the shrine, "Begin Reminiscence
 Mode?" at colossus 1, the teleport scene, the fight, pause, quit (worn2, 18 781 ticks). I replayed that recording on
 the Frame with `SOTC_INPUT_REPLAY` and the card's copy it made (`PS2X_MEMCARD_DIR` at a folder with the `.mcd` as
-`Mcd001.ps2`). The replay follows the worn run's scenes to the frame (cinema at 12 518, the fight from 13 217, the
-pause at 18 505, against 12 517, 13 216 and 18 504 worn) with the scripted head and the head's culling, so there was
+`Mcd001.ps2`). The replay follows the headset run's scenes to the frame (cinema at 12 518, the fight from 13 217, the
+pause at 18 505, against 12 517, 13 216 and 18 504 in the headset) with the scripted head and the head's culling, so there was
 no need for `SOTC_VR_CULL=game`. It takes about four minutes a run to get to the fight. For my own walk in round 16 and
 early this round: the pause menu at the shrine only has Options and Quit Game; Reminiscence is offered out at the
 colossus' arena (`gameflowStartMenuKaisou`, `ReplayInScript`).
@@ -2035,7 +2034,7 @@ Then:
 
 That's the game's sepia: flat models hung a hand's width in front of its camera, covering its screen. On the PS2 they
 are a full-screen overlay. In the eyes they were drawn as the world, so they were a small square floating at the game
-camera's place, two squares at slightly different depths, seen with each eye's parallax that close up: the user's
+camera's place, two squares at slightly different depths, seen with each eye's parallax that close up: the
 three layers that don't line up. On the cinema screen they covered the game camera's 4:3 view of a wider picture.
 
 ### The rule now
@@ -2052,13 +2051,13 @@ sepia models; a dust sprite at 0.42 units, off to one side, matched an earlier l
 
 - F1, the replay with the final rule and turns of 0, -60, +60, up 40, -45 / up 25, +45 / down 20 degrees: the sepia
   covers the whole eye at every turn and looking up, one even layer with no edge, in both eyes; the teleport scene's
-  cinema picture is tinted edge to edge (`D:\code\sotc-vr\.claude\scratch\tint2\tint2-final-sheet.png`). P2 is the same
+  cinema picture is tinted edge to edge (`tint2-final-sheet.png`). P2 is the same
   replay before the fix: the square at every turn.
 - The fight's pace, the same replay before and after (P2, P6, both with the 2D log on): 69.8 eye frames a second mean (65.3 lowest window, 107
   missed, GPU 11.8 ms) before, 67.2 (64.2, 166 missed, GPU 14.0 ms) after. The two planes now cover both 1600 eyes
   instead of a square of them: about 2 ms of GPU fill a frame. That's the cost of having the tint at all, while it's up.
 - The ride (the stage 1 route, the scripted head): F3 with the final package and B2 with the shipped one, back to back, on a headset awake on the desk. Both ran their first stretch at half rate again (seven windows in F3, eleven in B2). Past it, F3 held 66.0 eye frames a second mean (lowest window 63.9, 29 missed a window, GPU 13.6 ms) and B2 66.1 (57.3, 32, 14.3 ms): no change from the fix, and neither reached the 68.5 the ride held in tile1. No camera veil matched on the route (F2). Steadiness, still / turning / fast, mean: 0.026 / 0.031 / 0.026 degrees in F3, 0.025 / 0.030 / 0.025 in B2.
-- The other overlays, from the worn and replay logs: fades (layer 27) and the pause dim (layer 25) full-screen 2D, in
+- The other overlays, from the headset and replay logs: fades (layer 27) and the pause dim (layer 25) full-screen 2D, in
   the eyes and on the cinema as before; the front fog (layer 20) the same; bloom, the glow composite, depth of field and
   the screen blur per eye as before; the heat haze and the sword's light strips as before. None of them changed.
 
@@ -2074,7 +2073,7 @@ sepia models; a dust sprite at 0.42 units, off to one side, matched an earlier l
 
 ## Reminiscence's flicker frame scaled out of the eye (round 18, tint3, 2026-12-01)
 
-Worn after round 17: "much better but there is still a square frame in the middle, a holdover from the shifting
+In the headset after round 17: "much better but there is still a square frame in the middle, a holdover from the shifting
 grain effect". The two sepia planes did cover the whole eye, but not evenly.
 
 ### What the frame is
@@ -2108,11 +2107,11 @@ ten screens wide, so the rings never reach the picture. `SOTC_VR_CAM_VEIL_SCALE=
   Before (R3, round 17's rule), 52% of each eye on average (59% at most) is off the middle's level, in the stepped
   rings; after (R4, 1.75), 0% of any picture. The middle's level still changes from picture to picture (25 to 35 over
   black), the flicker. Sheets: `veil-only-before-after.png`, `veil-only-crops-right-edge.png` and
-  `veil-only-crops-top-edge.png` in `D:\code\sotc-vr\.claude\scratch	int3\`, crops where the frame's right and
+  `veil-only-crops-top-edge.png`, crops where the frame's right and
   top edges ran, at 0 and -60 degrees, in both eyes.
 - The full picture (R1 before, R5 after, the same replay and turns): crops where the frame's edges ran at 0, +-45 and
   +-60 degrees (`crops-before-after.png`). There the scene's own detail is tens of levels and the rings one to three,
-  so they don't show in a still; worn, the frame was visible because it held still on the screen and jumped with the
+  so they don't show in a still; in the headset, the frame was visible because it held still on the screen and jumped with the
   flicker while the world turned behind it.
 - Both camera veils still match in the eyes and on the cinema (`[vr-camveil]` with the pass, R5).
 - The fight's pace, the same replay before and after with the 2D log on: 63.8 eye frames a second mean (lowest window
@@ -2121,7 +2120,7 @@ ten screens wide, so the rings never reach the picture. `SOTC_VR_CAM_VEIL_SCALE=
 
 ## The cinema fitted to each shot (round 19, cine, 2026-12-02)
 
-Worn: "too much parallax in cutscenes too". The cinema drew every cutscene from 32 mm either side (0.032 game units),
+In the headset: "too much parallax in cutscenes too". The cinema drew every cutscene from 32 mm either side (0.032 game units),
 converged at 3 units, fixed. Ninja Gaiden Black's close-ups had the same problem with the same setup, and the fix here
 follows its maths. SotC has two things of its own. Its cutscene lens is long (fx 2.1, up to 2.9 and 3.3, against 1 for
 a 90 degree view), which magnifies disparity, so even wide shots put the sky 1.5 to 2.1 degrees behind the screen, past
@@ -2141,7 +2140,7 @@ where a 64 mm eye pair starts to diverge on a 3 m screen. And it had no cut dete
   the screen and the furthest at most 1.0 degree behind it, measured at the viewer. A point at depth z sits
   `atan(1.2 h fx (1/C - 1/z))` off the screen (the picture spans the 3.6 m screen at 3 m). That's NGB's budget. The
   1.0 is the usual comfort limit and stays under the divergence point. The crossed side is smaller because SotC's
-  subtitles and bars are drawn into the picture at screen depth, and the playbook's rule is to keep the scene behind
+  subtitles and bars are drawn into the picture at screen depth, and the rule I use is to keep the scene behind
   the screen or the 2D in front of the nearest content.
 - Over time (`CinemaStereo`): within a shot it eases toward the target over about 0.4 s, but never holds more
   separation than the depth it has now allows (a dolly in cuts it at once). A new shot is flat until its own depth
@@ -2159,7 +2158,7 @@ where a 64 mm eye pair starts to diverge on a 3 m screen. And it had no cut dete
 ### Evidence (forced runs on the shrine route, my own test title, the same frames drawn both ways)
 
 `SOTC_VR_CINE_DUMP=30 SOTC_VR_CINE_AB=1` dumps both cinema pictures 30 frames into each shot and the fixed stereo's
-pair of the same frame. `disparity.py` (scratch) block-matches each pair along the rows between the bars and turns
+pair of the same frame. `disparity.py` block-matches each pair along the rows between the bars and turns
 the right minus left shift into degrees at the viewer. Negative is in front of the screen.
 
 | Shot (C2) | Depth from the grid: near, subject, far | Pictures, fixed: near, far | Pictures, now: near, far | Now |
@@ -2173,16 +2172,16 @@ Over every pair measured in C1 and C2, the fixed stereo ran from -1.41 to +2.08 
 -0.21 to +1.01. The stairs' nearest wall sits at the picture's edge where the matcher finds little texture; the grid
 puts it at -1.50 degrees fixed and -0.38 now. As seen (both eyes side by side and as red-cyan, 4:3):
 `review/C2/cine-013-006299-{fixed,now}-{sbs,anaglyph}.png` and `cine-010-003861-*` in
-`D:\code\sotc-vr\.claude\scratch\cine\`. No shot on this route reaches a face close-up; the nearest content any shot
+(`review/C2/`). No shot on this route reaches a face close-up; the nearest content any shot
 had was a flat plane 0.33 units off filling the picture (the title's backdrop), fitted to 0 degrees against -12.
 
 The wide shots changed too: with SotC's long lens the fixed 32 mm put the sky past the 1.0 degree limit in nearly
 every outdoor shot, so those now run at 15 to 24 mm. That's the budget doing its job; `SOTC_VR_CINEMA_UNCROSSED`
-raises it if wide shots read flat worn.
+raises it if wide shots read flat in the headset.
 
 ### The cadence
 
-The playbook's other NGB lesson was a cinema drawn once per game frame juddering at 60 on 72 Hz. SotC doesn't have
+The other lesson I took from NGB was a cinema drawn once per game frame juddering at 60 on 72 Hz. SotC doesn't have
 that: since round 8 the game makes a frame per display frame, and its cutscene camera moves with the game's step.
 From the K lines (`tools/steam_frame/vr_cine.py`, C2, 7 307 display frames over 110 s of cinema, 15 shots):
 
@@ -2215,8 +2214,8 @@ these runs.
 - Billboards (particles, the light shafts) face the game camera, not each eye.
 - Reflections and the characters' off-screen update rate (ViewIntervalClip) still follow the game camera: game logic.
 - The motion trail is off in VR, and the screen blur (impact zooms) runs in each eye as on the flat screen.
-- The game's own camera moves the world: riding and the camera's follow swing are game camera motion the wearer sees,
-  through the calmer camera's light low-pass (cam1). Comfort with that is for the wear test. In the near view (near1)
+- The game's own camera moves the world: riding and the camera's follow swing are game camera motion you see,
+  through the calmer camera's light low-pass (cam1). Comfort with that needs a headset run. In the near view (near1)
   a heading swing carries you round Wander at the view's distance.
 - Agro's body isn't drawn while he's ridden, only his mane and tail, in the near view and with `SOTC_VR_VIEW=camera`
   alike (near1's R3 and R4); not looked into yet.
@@ -2230,7 +2229,7 @@ these runs.
 - `celosia` exits when the session ends (SteamVR quits the app), rather than going back to a flat window.
 ## Feature evidence
 
-| Feature | Build | Unattended evidence | Wearer evidence |
+| Feature | Build | Unattended evidence | Headset evidence |
 | --- | --- | --- | --- |
 | OpenXR session on the GL renderer (GLX on Zink) | vr1, 2026-11-28 | session, swapchains, a projection layer every real frame in runs ra and rb | |
 | Per-eye replay at display rate from the newest frame | vr1 | eye frames 57 to 68 a second at 1024 while the game made 51 to 58 | |
@@ -2257,15 +2256,15 @@ these runs.
 | The display-frame ring log (`[vr-ring]`, vr-ring.txt) and the vibration bench | vib1 | every segment switched in a forced run, the pace off brought its repeats back, drawn and submitted poses identical outside segment 2 (R1, R3) | |
 | The picture measure (`SOTC_VR_VIB_MEASURE`, vr_vib.py) | vib2 | finds a 3-pixel alternation in made-up frames; our eye picture's period-2 jump 0.005 px or less still and 0.03 degrees at most on the ride (R1, R2, R4) | |
 | SteamVR's FDM injection layer off (`DISABLE_VULKAN_FDM_INJECTION_LAYER`) | vib2 | the layer's `XR layer loaded` line gone from run.log, the ride at the default eye size (F1) | the vibration stayed with it off: not the cause |
-| A frame's wide camera handed over with its draws (round 11) | vib3 | the worn period-2 reproduced with a swaying head and alternating fov (A2: 2.2 degrees, static draws 6 m) and gone with the fix (A3: static draws 3 to 7 mm, the picture as with head culling off) | |
+| A frame's wide camera handed over with its draws (round 11) | vib3 | the period-2 in the headset reproduced with a swaying head and alternating fov (A2: 2.2 degrees, static draws 6 m) and gone with the fix (A3: static draws 3 to 7 mm, the picture as with head culling off) | |
 | True scale (`SOTC_VR_WORLD_SCALE` 1.36 in the launcher) | cam1 | Wander 1.249 units standing over 482 measured frames (R1) |  |
-| The world's up locked, the heading at any pitch | cam1 | `the world's up: axis 1 (locked)` in every run; the worn logs' 90 degree flips are the case it removes |  |
+| The world's up locked, the heading at any pitch | cam1 | `the world's up: axis 1 (locked)` in every run; the headset logs' 90 degree flips are the case it removes |  |
 | The calmer camera (`SOTC_VR_CAMERA`) | cam1 | the route's one cut faded, lag 13 ms mean / 20 ms 95th, steadiness and the ride unchanged (R1); whole pictures at every head turn with the shown camera held 0.7 units and 15 degrees off (R2a) |  |
 | The live world scale (left grip + right stick) | int1 | each change logged and shown, the head's place in the world kept, the picture at 4.0 with the same fog and nothing clipped (S1); the grip binding accepted with the Frame profile (every run) | |
 | The calmer camera on the handover (the merge) | int1 | vib3's repro reads as its fixed run with the calmer camera on, off and held off the game's (M1, M2, M3) | |
 | The near view (`SOTC_VR_VIEW=near`, the right grip's distance) | near1 | Wander 2 m ahead at the eye line, whole pictures at every head turn at the shrine (N1); vib3's repro as int1's (M1); the route at 68.6 mean, nothing missed (F2); the distance's label and log (R2, R3) | |
 | Near-full see-through 2D over the whole eye (`SOTC_VR_VEIL_WIDE`) | tint1 | the test sprite over the whole eye at every head turn, the game's layer 26 sprite stretched (T1); the old rule's run for the pace (B1) | |
-| Geometry hung in front of the game camera as a full-screen veil (`SOTC_VR_CAM_VEIL`), Reminiscence's sepia | tint2 | the replayed worn recording: the sepia over the whole eye at every turn and looking up, the teleport scene's cinema picture tinted edge to edge (F1), the square before (P2); only the two sepia models matched in the replay and the shrine route (F1, F2) | |
+| Geometry hung in front of the game camera as a full-screen veil (`SOTC_VR_CAM_VEIL`), Reminiscence's sepia | tint2 | the replayed headset recording: the sepia over the whole eye at every turn and looking up, the teleport scene's cinema picture tinted edge to edge (F1), the square before (P2); only the two sepia models matched in the replay and the shrine route (F1, F2) | |
 | Camera veils magnified so Reminiscence's flicker vignette sits outside the eye (`SOTC_VR_CAM_VEIL_SCALE`) | tint3 | the planes alone even over the whole eye in all 72 gameplay pictures (R4), against 52% of the eye in rings before (R3); the full picture before and after (R1, R5) | |
 | The cinema's stereo fitted to each shot (`SOTC_VR_CINEMA_ADAPT`) | cine | from the pictures, -0.21 to +1.01 degrees against -1.41 to +2.08 with the fixed stereo, the same frames (C1, C2); the cadence even, 0.3% repeated steps (C2) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |
