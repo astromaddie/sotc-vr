@@ -27,7 +27,7 @@ chronology and the run notes go in docs/STEAM_FRAME.md.
 
 ## How a display frame is drawn
 
-The playbook's lesson from God Hand: there the picture was made at the game's rate and the eyes were resent between
+The lesson from my God Hand port: there the picture was made at the game's rate and the eyes were resent between
 game frames, and head turns judder. Here the eye loop draws the newest recorded frame again for every display frame
 with that frame's predicted head pose. The game's frames only change what's drawn, never which pose it's drawn for.
 
@@ -973,7 +973,7 @@ cheaper on the way, and that ships.
   times in 10 s with a wandering gaze). Each texel takes the finest value within half of Turnip's bin and turns
   coarser only once the full region plus 3 degrees no longer reaches it. Turnip's bins for the mapped passes are
   384 x 384 at 1024 (3 x 3) and 1440 (4 x 4), from `MESA_GPU_TRACES`. The offset extensions are offered too; not
-  used (the playbook's reasons).
+  used (my other Frame ports' reasons).
 - Which passes: the multiview world passes at the eye size with depth and 16 draws or more the frame before (four a
   frame in the ride: the picture to the fog, the picture after it, and two shorter ones). The HUD, the cinema, the
   mirror and the effects never get it, and the pipelines drawn with a map are their own (the density map flag).
@@ -1455,7 +1455,7 @@ four times its noise floor.
 A forced run's XR times are meaningless (standby), so the margins only read on worn frames, and its drawn-against-
 submitted time is off by the own clock's 0.7 ms (68.6 Hz realised against a 72 Hz prediction).
 
-### Reading the loop against Trespasser, God Hand and the playbook
+### Reading the loop against my Trespasser and God Hand ports
 
 Trespasser (RenderVR.cpp) locates the views at predictedDisplayTime, draws, releases and ends the frame with that time
 and those views, with nothing queued in between. God Hand (StereoXR.cpp) locates at predictedDisplayTime too, but its
