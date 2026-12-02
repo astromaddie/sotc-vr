@@ -2,9 +2,19 @@
 
 This is Shadow of the Colossus (PS2, USA) running natively on the Valve Steam Frame, in VR. It's built on [Celosia](https://github.com/HenryKun55/celosia) by HenryKun55, a native port of the game that statically recompiles the PS2 code with [PS2Recomp](https://github.com/ran-j/PS2Recomp). All the hard work of getting the game running without an emulator is theirs. I added the Frame build and the VR layer on top.
 
-It's a personal project. I'm putting it up in case it's useful to someone, but I'm not promising support or releases.
+It's a personal project. I'm putting it up in case it's useful to someone, but I'm not promising support.
 
 No game data is in this repo. You need your own copy of the game.
+
+## Install
+
+Grab `SotCVR-v0.1.0-SteamFrame-install.zip` from the [latest release](https://github.com/astromaddie/sotc-vr/releases/latest). It's experimental. The zip has the source and two scripts, not the game: the script builds the game from your own disc, so you need your own USA disc image (`SCUS-97472`), an x86-64 Linux PC or WSL (Ubuntu 24.04 works) with about 12 GB free, and SSH access to your Frame. Unzip it on the PC and run this from WSL or Linux:
+
+```sh
+./build-sotc-vr.sh "Shadow of the Colossus (USA).iso" --frame steamos@frame.local
+```
+
+It recompiles the game from your disc on the PC (about 80 minutes on my i9-9900K, plus about 25 for the Frame build), copies it to the Frame and adds Shadow of the Colossus VR and a flat Shadow of the Colossus to your Steam library. The release notes have the rest.
 
 ## What it does on the Frame
 
@@ -38,11 +48,9 @@ The controllers act as one ordinary pad:
 - A Steam Frame, and an x86-64 Linux machine to build on (I use WSL2 Ubuntu).
 - zig 0.16 for the cross build.
 
-## Building and installing
+## Building by hand
 
-The easy way is the install ZIP on the [releases page](https://github.com/astromaddie/sotc-vr/releases). Unzip it on your PC and run `./build-sotc-vr.sh "your.iso" --frame steamos@frame.local` from Linux or WSL. It does everything below and adds both titles to your Steam library as normal entries. The scripts are in `tools/steam_frame/release/`.
-
-The short version, all of it in [docs/STEAM_FRAME.md](docs/STEAM_FRAME.md):
+The install ZIP above does all of this for you, and its scripts are in `tools/steam_frame/release/`. To build by hand instead, the short version, all of it in [docs/STEAM_FRAME.md](docs/STEAM_FRAME.md):
 
 ```sh
 export CELOSIA_DISC=~/build/sotc-frame/disc CELOSIA_BUILD=~/build/sotc-frame/host
