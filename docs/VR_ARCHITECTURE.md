@@ -1,6 +1,6 @@
 # Shadow of the Colossus VR: architecture
 
-2026-12-01, rounds 1 to 14 and 16. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
+2026-12-02, rounds 1 to 14 and 16 to 19. Celosia as a VR title on the Steam Frame: `SotCFrameVR`, the same package as the flat
 `SotCFrame` (docs/STEAM_FRAME.md), with the launcher turning VR on by the folder's name. This is the current state;
 chronology and the run notes go in docs/STEAM_FRAME.md.
 
@@ -198,7 +198,8 @@ with the head's. Its cost is on the GPU: see Measured.
   (`hud_fov`, 4:3), following the head's yaw and pitch and never its roll, drawn into each eye with that eye's own
   projection, so it has its own correct disparity.
 - Cinema: while the cinema bars are up (or a frame has no 3D), both eyes are drawn once per game frame with the
-  game's own camera and projection from 32 mm either side, shifted so what's 3 m off sits on the screen, at 2x. That
+  game's own camera and projection, moved apart and shifted so the shot's subject sits on the screen (round 19: the
+  separation and convergence fitted to each shot's depth; 32 mm and 3 m, fixed, before), at 2x. That
   picture goes on a screen 3 m ahead, 3.6 m wide (4:3), placed where the head looks as the cinema opens, drawn into each
   eye (one projection layer, black round it). Into the cinema at once, back to gameplay after 8 frames without the bars.
 - Fades: every switch goes to black at once, holds 0.25 s and comes up over 0.35 s, applied to the whole eye picture.
@@ -262,6 +263,11 @@ Every key is an environment variable at start, `SOTC_VR_<KEY>` (the launcher's o
 | `SOTC_VR_LEVEL_PITCH` | 1 | the game camera's pitch and roll taken out |
 | `SOTC_VR_HUD_DISTANCE`, `SOTC_VR_HUD_FOV` | 1.5 m, 50 degrees | the HUD plane |
 | `SOTC_VR_CINEMA_DISTANCE`, `SOTC_VR_CINEMA_WIDTH` | 3 m, 3.6 m | the cinema screen |
+| `SOTC_VR_CINEMA_ADAPT` | 1 | the cinema's stereo fitted to each shot (round 19); 0 the fixed 32 mm at 3 m |
+| `SOTC_VR_CINEMA_SEPARATION` | 0.032 | half the cinema eyes' separation at most, game units |
+| `SOTC_VR_CINEMA_CROSSED`, `_UNCROSSED` | 0.4, 1.0 degrees | the nearest content in front of the cinema screen and the furthest behind it at most, at the viewer |
+| `SOTC_VR_CINEMA_BAR_ROWS` | 0.15 | the share of the picture's height under each cinema bar left out of the depth |
+| `SOTC_VR_CINE_DUMP`, `SOTC_VR_CINE_AB` | off | tests: both cinema pictures this many frames into each shot; with AB the fixed stereo's pair of the same frame too |
 | `SOTC_VR_CUTSCENES` | cinema | `immersive` keeps cutscenes in the eyes |
 | `SOTC_VR_EYE_SIZE` | 1600 (launcher; 1440 in round 6, 1024 to round 5) | square eye images |
 | `SOTC_VR_FORCE_RENDER` | 0 | eyes in standby from a synthetic head, the game running |
@@ -2113,6 +2119,95 @@ ten screens wide, so the rings never reach the picture. `SOTC_VR_CAM_VEIL_SCALE=
   56.8, 185 missed, GPU 13.5 ms) before, 66.0 (59.1, 167 missed, GPU 13.2 ms) after. The planes were already drawn
   over the whole eye; magnifying them costs nothing.
 
+## The cinema fitted to each shot (round 19, cine, 2026-12-02)
+
+Worn: "too much parallax in cutscenes too". The cinema drew every cutscene from 32 mm either side (0.032 game units),
+converged at 3 units, fixed. Ninja Gaiden Black's close-ups had the same problem with the same setup, and the fix here
+follows its maths. SotC has two things of its own. Its cutscene lens is long (fx 2.1, up to 2.9 and 3.3, against 1 for
+a 90 degree view), which magnifies disparity, so even wide shots put the sky 1.5 to 2.1 degrees behind the screen, past
+where a 64 mm eye pair starts to diverge on a 3 m screen. And it had no cut detector for the cinema.
+
+### How it works
+
+- The depth: after the left cinema eye is drawn, `vkgl::depthGrid` copies a 48 x 32 grid of single texels of its
+  depth target (`vrSlots[3].color.depth`) into a host buffer, in the same submission, tagged with the shot. The eye
+  loop picks up the newest finished grid on a later frame (`vkgl::depthGridDone`, a fence status check, never a
+  wait). Depth is `1 - 0.1 / w`, so `w = 0.1 / (1 - d)` in game units; a cleared 1.0 is the sky. The rows under the
+  cinema bars (15% of the picture each, measured from the dumps) are left out. `cinemaDepthFrom` takes the 2nd
+  percentile as the nearest content, the median of the picture's middle as the subject and the 98th percentile (or
+  the sky, when over 2% of the grid is sky) as the furthest.
+- The target (`native_vr_cinema.h`): converge on the subject, never further than 3 units, so a wide shot keeps the old
+  convergence; then cut the half separation from 0.032 until the nearest content is at most 0.4 degrees in front of
+  the screen and the furthest at most 1.0 degree behind it, measured at the viewer. A point at depth z sits
+  `atan(1.2 h fx (1/C - 1/z))` off the screen (the picture spans the 3.6 m screen at 3 m). That's NGB's budget. The
+  1.0 is the usual comfort limit and stays under the divergence point. The crossed side is smaller because SotC's
+  subtitles and bars are drawn into the picture at screen depth, and the playbook's rule is to keep the scene behind
+  the screen or the 2D in front of the nearest content.
+- Over time (`CinemaStereo`): within a shot it eases toward the target over about 0.4 s, but never holds more
+  separation than the depth it has now allows (a dolly in cuts it at once). A new shot is flat until its own depth
+  comes back, then snaps to it; that's one or two display frames.
+- The cut detector: the cinema opening, or the game camera off its own motion (its last step carried on) by more than
+  half a unit plus three of its steps, 8 degrees plus three of its turns, or its zoom by more than 10%. The scaling
+  matters: the opening's eagle flies half a unit a display frame, and every 32 game frames one game step takes 37 ms
+  instead of 13.5, so the camera moves nearly three steps at once. A fixed half unit called that a cut 940 times in
+  C1; the scaled test finds the route's 15 shots in C2 (and one false one, straight after a real cut, when there's
+  no motion to judge by yet).
+- `SOTC_VR_CINEMA_ADAPT=0` gives the fixed stereo back. On GL there's no depth read, so the cinema stays fixed.
+  `[vr-cine]` logs each shot and once a second the depth, the separation and convergence, and the nearest, subject and
+  furthest content in degrees now and with the fixed stereo.
+
+### Evidence (forced runs on the shrine route, my own test title, the same frames drawn both ways)
+
+`SOTC_VR_CINE_DUMP=30 SOTC_VR_CINE_AB=1` dumps both cinema pictures 30 frames into each shot and the fixed stereo's
+pair of the same frame. `disparity.py` (scratch) block-matches each pair along the rows between the bars and turns
+the right minus left shift into degrees at the viewer. Negative is in front of the screen.
+
+| Shot (C2) | Depth from the grid: near, subject, far | Pictures, fixed: near, far | Pictures, now: near, far | Now |
+| --- | --- | --- | --- | --- |
+| Close: the stairs into the shrine, walls beside the camera | 1.5, 7.0, 11 units and sky | +0.64, +1.17 | +0.13, +0.28 | 8.0 mm at 3 |
+| Wide: the valley with sky | 46, 62, 139 units and sky | +1.44, +1.50 | +0.94, +0.99 | 20.7 mm at 3 |
+| Long lens (fx 2.9) | 78, 84, 88 units and sky | +2.07, +2.08 | +0.95, +0.99 | 14.9 mm at 3 |
+| Mid shot | 2.1, 11.9, 21 units | -0.21, +1.20 | -0.14, +0.69 | 18.8 mm at 3 |
+
+Over every pair measured in C1 and C2, the fixed stereo ran from -1.41 to +2.08 degrees and the fitted one from
+-0.21 to +1.01. The stairs' nearest wall sits at the picture's edge where the matcher finds little texture; the grid
+puts it at -1.50 degrees fixed and -0.38 now. As seen (both eyes side by side and as red-cyan, 4:3):
+`review/C2/cine-013-006299-{fixed,now}-{sbs,anaglyph}.png` and `cine-010-003861-*` in
+`D:\code\sotc-vr\.claude\scratch\cine\`. No shot on this route reaches a face close-up; the nearest content any shot
+had was a flat plane 0.33 units off filling the picture (the title's backdrop), fitted to 0 degrees against -12.
+
+The wide shots changed too: with SotC's long lens the fixed 32 mm put the sky past the 1.0 degree limit in nearly
+every outdoor shot, so those now run at 15 to 24 mm. That's the budget doing its job; `SOTC_VR_CINEMA_UNCROSSED`
+raises it if wide shots read flat worn.
+
+### The cadence
+
+The playbook's other NGB lesson was a cinema drawn once per game frame juddering at 60 on 72 Hz. SotC doesn't have
+that: since round 8 the game makes a frame per display frame, and its cutscene camera moves with the game's step.
+From the K lines (`tools/steam_frame/vr_cine.py`, C2, 7 307 display frames over 110 s of cinema, 15 shots):
+
+| Cinema cadence | C2 |
+| --- | --- |
+| Display frames without a new picture | 101 (1.4%) |
+| Moving: repeated steps | 21 of 7 167 (0.3%) |
+| Moving: steps over 1.5 times their neighbours | 65 (0.9%) |
+| Step spread (median CV over 12 frames) | 0.069 |
+| Game step | median 13.54 ms, 38 of 6 835 over 1.5 times it |
+
+NGB's cinema measured 0.45 to 0.71 spread and about 20% repeated steps before its blend. The jumps that are left are
+the 37 ms game steps (above), a stall in the game, not the cadence, so I didn't add a blend. I didn't measure the
+characters' animation separately: it isn't in the K lines.
+
+### Cost and gameplay
+
+The gameplay eyes, timing and pace aren't touched: the change is in the cinema branch of the eye loop only.
+Gameplay windows on the same route: before (B0, the shipped build) 68.5 eye frames a second mean, lowest 55.4, 400
+missed, GPU 13.0 / 15.1 ms; after (C1) 69.2, 58.6, 480, 12.8 / 15.3. C2 had a 37.4 window where the runtime went to
+half rate (period 27.8 ms) with the headset awake on the desk. The cinema's windows: before 71.8 eye frames a second,
+GPU 3.83 / 4.95 ms, 3 missed; after 71.7, 4.38 / 5.58 ms, 15 missed, both after runs with a dump pair (and the fixed
+pair drawn again) in every shot, so the cost of the depth read alone isn't separated. The GPU ran at 81 to 83 C in
+these runs.
+
 ## Known limits
 
 - Head culling costs the GPU about half again to double (Measured, round 2): at 1024 eyes it misses 72 Hz. With
@@ -2128,6 +2223,8 @@ ten screens wide, so the rings never reach the picture. `SOTC_VR_CAM_VEIL_SCALE=
 - Climbing a colossus isn't on the forced route, so the near view while climbing isn't checked.
 - The culling follows the calmer camera's turn, not its move (cam1): a glide's move is kept under a unit.
 - No VR settings page; every setting is an environment variable.
+- The cinema's stereo fit reads depth on the Vulkan path only; on GL (`SOTC_VK=0`, or a runtime without
+  vulkan_enable2) the cinema keeps the fixed 32 mm at 3 m.
 - The game's rumble goes to both controllers (scePadSetActDirect), unchecked on a real head: forced runs never buzz.
 - The `[vr-perf]` line's last field (`thread cpu`) is always 0; read the eye loop's `cpu`.
 - `celosia` exits when the session ends (SteamVR quits the app), rather than going back to a flat window.
@@ -2170,4 +2267,5 @@ ten screens wide, so the rings never reach the picture. `SOTC_VR_CAM_VEIL_SCALE=
 | Near-full see-through 2D over the whole eye (`SOTC_VR_VEIL_WIDE`) | tint1 | the test sprite over the whole eye at every head turn, the game's layer 26 sprite stretched (T1); the old rule's run for the pace (B1) | |
 | Geometry hung in front of the game camera as a full-screen veil (`SOTC_VR_CAM_VEIL`), Reminiscence's sepia | tint2 | the replayed worn recording: the sepia over the whole eye at every turn and looking up, the teleport scene's cinema picture tinted edge to edge (F1), the square before (P2); only the two sepia models matched in the replay and the shrine route (F1, F2) | |
 | Camera veils magnified so Reminiscence's flicker vignette sits outside the eye (`SOTC_VR_CAM_VEIL_SCALE`) | tint3 | the planes alone even over the whole eye in all 72 gameplay pictures (R4), against 52% of the eye in rings before (R3); the full picture before and after (R1, R5) | |
+| The cinema's stereo fitted to each shot (`SOTC_VR_CINEMA_ADAPT`) | cine | from the pictures, -0.21 to +1.01 degrees against -1.41 to +2.08 with the fixed stereo, the same frames (C1, C2); the cadence even, 0.3% repeated steps (C2) | |
 | 1440 eyes by default | tile1 | the route with the ride at 68.5 to 68.7 eye frames a second in every window (F1, F2) | |

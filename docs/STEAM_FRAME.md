@@ -488,3 +488,15 @@ eye and the flicker is an even change of brightness. The planes alone go from 52
 to 0% in all 72 pictures, at 0, +-60 degrees and looking up, in both eyes. The cinema needed nothing (its camera puts
 the rings ten screens out). The fight's GPU time is the same, 13.5 ms before and 13.2 after on the replay. Details:
 docs/VR_ARCHITECTURE.md (round 18).
+
+## VR round 19: cutscene depth fitted to each shot (cine, 2026-12-02)
+
+Worn, cutscenes had too much parallax. The cinema used 32 mm either side converged at 3 units for every shot, and
+SotC's long cutscene lens magnifies that: near content popped out, and most outdoor shots put the sky 1.5 to 2.1
+degrees behind the screen. Now the left cinema eye's depth comes back as a 48 x 32 grid after its submission is done,
+and each shot gets its own separation and convergence: the subject on the screen (never further than 3 units), the
+nearest content within 0.4 degrees in front and the furthest within 1.0 degree behind, eased within a shot and
+snapped at cuts. Measured from the same frames drawn both ways, the fixed stereo ran -1.41 to +2.08 degrees and the
+fitted one -0.21 to +1.01. The cadence was already even (0.3% repeated steps, since the game is paced to the display),
+so there's no blend. Test runs used my own title, `SotCCineVR`, playing from the flat title's disc through a link,
+removed after. `SOTC_VR_CINEMA_ADAPT=0` gives the fixed stereo back. Details: docs/VR_ARCHITECTURE.md (round 19).
