@@ -4054,6 +4054,92 @@ int submissionDone(uint64_t serial)
             return !sl.submitted ? -1 : vkGetFenceStatus(g.dev, sl.fence) == VK_SUCCESS ? 1 : 0;
     return -1;
 }
+// The cinema's depth grid (cine): four host buffers, each a request's texels, read once its submission is done.
+namespace
+{
+    struct DepthGrid
+    {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        uint8_t *map = nullptr;
+        uint32_t cap = 0, count = 0;
+        uint64_t serial = 0, tag = 0;
+        bool pending = false;
+    };
+    DepthGrid g_depthGrid[4];
+}
+bool depthGrid(GLuint name, const uint32_t *xy, uint32_t count, uint64_t tag)
+{
+    if (!g.ready || fwd() || !count || count > 4096)
+        return false;
+    uint32_t layer = 0;
+    Tex *o = imageOf(name, layer);
+    if (!o || !isDepth(o->fmt) || o->image == VK_NULL_HANDLE)
+        return false;
+    DepthGrid *d = nullptr;
+    for (DepthGrid &c : g_depthGrid)
+        if (!c.pending)
+        {
+            d = &c;
+            break;
+        }
+    if (!d)
+        return false;
+    if (d->cap < count)
+    {
+        if (d->buf)
+            later([b = d->buf, m = d->mem] { vkDestroyBuffer(g.dev, b, nullptr); vkFreeMemory(g.dev, m, nullptr); });
+        d->buf = VK_NULL_HANDLE, d->mem = VK_NULL_HANDLE, d->map = nullptr, d->cap = 0;
+        if (!makeBuffer(4096u * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d->buf, d->mem, &d->map))
+            return false;
+        d->cap = 4096;
+    }
+    endRendering("the cinema's depth grid");
+    flushClears();
+    barrier();
+    std::vector<VkBufferImageCopy> regions(count);
+    const int32_t ow = static_cast<int32_t>(o->w), oh = static_cast<int32_t>(o->h);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        VkBufferImageCopy &c = regions[i];
+        c = VkBufferImageCopy{};
+        c.bufferOffset = static_cast<VkDeviceSize>(i) * 4u;
+        c.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, layer, 1};
+        const int32_t x = std::clamp(static_cast<int32_t>(xy[i * 2]), 0, ow - 1), y = std::clamp(static_cast<int32_t>(xy[i * 2 + 1]), 0, oh - 1);
+        c.imageOffset = {x, o->flipY ? oh - 1 - y : y, 0};
+        c.imageExtent = {1, 1, 1};
+    }
+    vkCmdCopyImageToBuffer(cmd(), o->image, VK_IMAGE_LAYOUT_GENERAL, d->buf, count, regions.data());
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    d->count = count, d->tag = tag, d->serial = g.serial, d->pending = true;
+    return true;
+}
+bool depthGridDone(float *out, uint32_t maxCount, uint32_t &count, uint64_t &tag)
+{
+    DepthGrid *best = nullptr;
+    for (DepthGrid &c : g_depthGrid)
+        if (c.pending && submissionDone(c.serial) == 1)
+        {
+            if (!best || c.serial > best->serial)
+            {
+                if (best)
+                    best->pending = false;
+                best = &c;
+            }
+            else
+                c.pending = false;
+        }
+    if (!best)
+        return false;
+    count = std::min(best->count, maxCount);
+    std::memcpy(out, best->map, static_cast<size_t>(count) * 4u);
+    tag = best->tag;
+    best->pending = false;
+    return true;
+}
 GLuint swapchainImage(uint64_t vkImage, uint32_t w, uint32_t h)
 {
     const GLuint name = g_nextName++;

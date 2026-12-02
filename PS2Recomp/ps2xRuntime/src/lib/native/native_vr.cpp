@@ -179,6 +179,13 @@ namespace native_vr
             v.cinemaWidth = std::clamp(envF("SOTC_VR_CINEMA_WIDTH", 3.6f), 0.5f, 30.0f);
             if (const char *c = env("SOTC_VR_CUTSCENES"))
                 v.cinema = std::strcmp(c, "immersive") != 0;
+            v.cinemaAdapt = envB("SOTC_VR_CINEMA_ADAPT", true);
+            v.cinemaHalf = std::clamp(envF("SOTC_VR_CINEMA_SEPARATION", 0.032f), 0.0f, 0.2f);
+            v.cinemaCrossed = std::clamp(envF("SOTC_VR_CINEMA_CROSSED", 0.4f), 0.0f, 5.0f);
+            v.cinemaUncrossed = std::clamp(envF("SOTC_VR_CINEMA_UNCROSSED", 1.0f), 0.0f, 5.0f);
+            v.cinemaBarRows = std::clamp(envF("SOTC_VR_CINEMA_BAR_ROWS", 0.15f), 0.0f, 0.4f);
+            v.cineDump = std::max(0, std::atoi(env("SOTC_VR_CINE_DUMP") ? env("SOTC_VR_CINE_DUMP") : "0"));
+            v.cineAB = envB("SOTC_VR_CINE_AB", false);
             v.eyeSize = static_cast<uint32_t>(std::max(0, std::atoi(env("SOTC_VR_EYE_SIZE") ? env("SOTC_VR_EYE_SIZE") : "0")));
             v.hudScale = std::clamp(envF("SOTC_VR_HUD_SCALE", 2.0f), 1.0f, 4.0f);
             v.forceRender = envB("SOTC_VR_FORCE_RENDER", false);
@@ -1110,18 +1117,7 @@ namespace native_vr
         std::memset(G, 0, sizeof(float) * 16);
         if (mode == EyeMode::Identity || mode == EyeMode::Cinema)
         {
-            // The game's own projection over canonical camera space (its x, y, w rows exactly: Identity gives back the
-            // draw's own clip), from an eye b along x, with the picture shifted so that what lies 3 m off sits on the
-            // screen (Cinema): G = shift x Pgame x translate(-b).
-            const float b = mode == EyeMode::Cinema ? 0.032f * (side == 0 ? -1.0f : 1.0f) : 0.0f;
-            const float z0 = 3.0f;
-            const float shift = b * in.fx / z0;
-            const int rows[4] = {0, 1, 2, 2}; // clip rows x, y, z (= w), w from LS's rows x, y, w
-            for (int r = 0; r < 4; ++r)
-                for (int c = 0; c < 3; ++c)
-                    G[c * 4 + r] = in.fwd[rows[r] * 3 + c] + (r == 0 ? shift * in.fwd[6 + c] : 0.0f);
-            for (int r = 0; r < 4; ++r)
-                G[12 + r] = -b * G[r]; // translate(-b, 0, 0): column 3 = -b x column 0
+            cinemaEyeMatrix(in, side, mode == EyeMode::Cinema ? 0.032f : 0.0f, 3.0f, G);
             return;
         }
         // Gameplay: canonical camera -> the levelled game camera frame (the play space, scaled) -> the eye.
@@ -1171,6 +1167,50 @@ namespace native_vr
         if (ws != 1.0f)
             for (int i = 0; i < 16; ++i)
                 G[i] /= ws;
+    }
+
+    void cinemaEyeMatrix(const Intrinsics &in, int side, float half, float convergence, float G[16])
+    {
+        // The game's own projection over canonical camera space (its x, y, w rows exactly: no separation gives back the
+        // draw's own clip, the identity gate), from an eye b along x, with the picture shifted so that what lies
+        // `convergence` units off sits on the screen: G = shift x Pgame x translate(-b).
+        std::memset(G, 0, sizeof(float) * 16);
+        const float b = half * (side == 0 ? -1.0f : 1.0f);
+        const float shift = b * in.fx / std::max(convergence, 1e-3f);
+        const int rows[4] = {0, 1, 2, 2}; // clip rows x, y, z (= w), w from LS's rows x, y, w
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 3; ++c)
+                G[c * 4 + r] = in.fwd[rows[r] * 3 + c] + (r == 0 ? shift * in.fwd[6 + c] : 0.0f);
+        for (int r = 0; r < 4; ++r)
+            G[12 + r] = -b * G[r]; // translate(-b, 0, 0): column 3 = -b x column 0
+    }
+
+    bool cameraPose(const FrameCamera &cam, float pos[3], float fwd[3])
+    {
+        FrameCamera c = cam;
+        c.smoothed = false;
+        const Intrinsics in = intrinsics(c);
+        if (!in.ok)
+            return false;
+        const float zero[3] = {0, 0, 0}, f[3] = {0, 0, -1}; // canonical camera space: forward is -z
+        if (!camToWorld(cam, in, zero, true, pos) || !camToWorld(cam, in, f, false, fwd))
+            return false;
+        const float n = std::sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+        if (n < 1e-6f)
+            return false;
+        for (int i = 0; i < 3; ++i)
+            fwd[i] /= n;
+        return true;
+    }
+
+    CinemaLimits cinemaLimits()
+    {
+        const Settings &s = settings();
+        CinemaLimits l;
+        l.screenWidth = s.cinemaWidth, l.screenDistance = s.cinemaDistance;
+        l.maxHalf = s.cinemaHalf;
+        l.crossedDeg = s.cinemaCrossed, l.uncrossedDeg = s.cinemaUncrossed;
+        return l;
     }
 
     void eyeClip(const float G[16], const Intrinsics &in, const float clip[16], float out[16])
