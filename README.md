@@ -8,7 +8,7 @@ No game data is in this repo. You need your own copy of the game.
 
 ## Install
 
-Grab `SotCVR-v0.1.0-SteamFrame-install.zip` from the [latest release](https://github.com/astromaddie/sotc-vr/releases/latest). It's experimental. The zip has the source and two scripts, not the game: the script builds the game from your own disc, so you need your own USA disc image (`SCUS-97472`), an x86-64 Linux PC or WSL (Ubuntu 24.04 works) with about 12 GB free, and SSH access to your Frame. Unzip it on the PC and run this from WSL or Linux:
+Grab `SotCVR-v0.1.0-SteamFrame-install.zip` from the [latest release](https://github.com/astromaddie/sotc-vr/releases). It's experimental. The zip has the source and two scripts, not the game: the script builds the game from your own disc, so you need your own USA disc image (`SCUS-97472`), an x86-64 Linux PC or WSL (Ubuntu 24.04 works) with about 12 GB free, and SSH access to your Frame. Unzip it on the PC and run this from WSL or Linux:
 
 ```sh
 ./build-sotc-vr.sh "Shadow of the Colossus (USA).iso" --frame steamos@frame.local
