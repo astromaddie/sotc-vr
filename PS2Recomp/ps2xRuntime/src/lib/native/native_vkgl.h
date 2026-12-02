@@ -148,6 +148,12 @@ namespace vkgl
     GLuint swapchainImage(uint64_t vkImage, uint32_t w, uint32_t h);
     void swapchainUse(GLuint name, bool acquired); // after xrWaitSwapchainImage (true), before xrReleaseSwapchainImage (false)
     uint64_t lastSubmitted();            // the ring log (round 9): the newest submission's serial
+    // The VR cinema's depth (cine): single texels of a depth texture's layer 0 (xy pairs, GL's rows from the bottom)
+    // copied into host memory after the work recorded so far, tagged. Never waits: false when it can't (four already
+    // in flight, not presenting, not a depth texture). depthGridDone gives the newest finished grid once (raw depths
+    // 0..1), false while none has finished since the last call.
+    bool depthGrid(GLuint depthTexture, const uint32_t *xy, uint32_t count, uint64_t tag);
+    bool depthGridDone(float *out, uint32_t maxCount, uint32_t &count, uint64_t &tag);
     int submissionDone(uint64_t serial); // 1 done on the GPU, 0 not yet, -1 unknown
 
     GLsync FenceSync(GLenum condition, GLbitfield flags);

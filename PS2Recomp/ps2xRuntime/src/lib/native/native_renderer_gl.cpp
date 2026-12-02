@@ -13175,6 +13175,19 @@ void main()
             native_vr::Intrinsics in;
             int qi = 0;
             uint32_t worldDraws = 0;
+            // cine (2026-12-02): the cinema's stereo fitted to each shot. A shot runs from the cinema opening or a cut
+            // (the game camera off its own motion) to the next; the left cinema eye's depth is read back as a 48 x 32
+            // grid of single texels after its submission is done, never waited for.
+            constexpr uint32_t kCineGw = 48, kCineGh = 32;
+            native_vr::CinemaStereo cineSt;
+            native_vr::CinemaDepth cineDepth;
+            bool cineDepthOk = false, cineHave = false;
+            uint64_t cineShot = 0, cineShotFrames = 0, cineCuts = 0, cineDepthReads = 0, cineFlatFrames = 0;
+            float cinePos[3] = {}, cineFwd[3] = {0, 0, -1}, cineVel[3] = {}, cineTurn = 0.0f, cineFx = 0.0f;
+            double cineLastT = -1.0, cineLogT = -1.0;
+            uint32_t cineXY[kCineGw * kCineGh * 2];
+            uint8_t cineCentral[kCineGw * kCineGh];
+            float cineRaw[kCineGw * kCineGh], cineW[kCineGw * kCineGh];
             for (;;)
             {
                 native_vr::Frame f;
@@ -13302,13 +13315,180 @@ void main()
                     if (scene == 1 && (fresh || !cinemaPic[0]))
                     {
                         const EyeMode mode = s.eyeMode == EyeMode::Identity ? EyeMode::Identity : EyeMode::Cinema;
+                        // at most 2x (1024 x 896): the screen is about 60 degrees of an eye image
+                        const uint32_t cw = std::min<uint32_t>(m_width, 1024u), ch = std::min<uint32_t>(m_height, 896u);
+                        // cine: the shot. A cut is the cinema opening, or the game camera off its own motion (its last
+                        // step carried on) by more than half a unit plus three of its steps, or 8 degrees plus three of its
+                        // turns, or its zoom by more than 10%. (The opening's eagle flies half a unit a frame, and a game
+                        // frame that took 37 ms moves it nearly three steps at once: that's not a cut.)
+                        bool cineCut = !cineHave || switchAt == f.now;
+                        float cp[3], cf[3];
+                        const bool camOk = native_vr::cameraPose(r->vrCam, cp, cf);
+                        float jumpU = 0.0f, jumpDeg = 0.0f;
+                        if (camOk && cineHave)
+                        {
+                            for (int k = 0; k < 3; ++k)
+                                jumpU += (cp[k] - cinePos[k] - cineVel[k]) * (cp[k] - cinePos[k] - cineVel[k]);
+                            jumpU = std::sqrt(jumpU);
+                            const float turn = std::acos(std::clamp(cf[0] * cineFwd[0] + cf[1] * cineFwd[1] + cf[2] * cineFwd[2], -1.0f, 1.0f)) * 57.29578f;
+                            jumpDeg = std::fabs(turn - cineTurn);
+                            const bool zoom = cineFx != 0.0f && std::fabs(in.fx / cineFx - 1.0f) > 0.1f;
+                            const float speed = std::sqrt(cineVel[0] * cineVel[0] + cineVel[1] * cineVel[1] + cineVel[2] * cineVel[2]);
+                            if (jumpU > 0.5f + 3.0f * speed || jumpDeg > 8.0f + 3.0f * cineTurn || zoom)
+                                cineCut = true;
+                            // a step that didn't move (a frame of the same time) keeps the last motion
+                            float step = 0.0f;
+                            for (int k = 0; k < 3; ++k)
+                                step += (cp[k] - cinePos[k]) * (cp[k] - cinePos[k]);
+                            const bool still = step < 1e-10f && turn < 1e-4f;
+                            if (cineCut || !still)
+                            {
+                                cineTurn = cineCut ? 0.0f : turn;
+                                for (int k = 0; k < 3; ++k)
+                                    cineVel[k] = cineCut ? 0.0f : cp[k] - cinePos[k];
+                            }
+                        }
+                        if (camOk)
+                        {
+                            std::memcpy(cinePos, cp, sizeof(cinePos));
+                            std::memcpy(cineFwd, cf, sizeof(cineFwd));
+                            cineFx = in.fx;
+                            if (!cineHave)
+                                std::memset(cineVel, 0, sizeof(cineVel)), cineTurn = 0.0f;
+                            cineHave = true;
+                        }
+                        if (cineCut)
+                        {
+                            ++cineShot, ++cineCuts;
+                            cineShotFrames = 0;
+                            cineDepthOk = false;
+                        }
+                        ++cineShotFrames;
+#if defined(PS2X_VK)
+                        // the newest depth grid read back; one from an earlier shot is left alone
+                        {
+                            uint32_t n = 0;
+                            uint64_t tag = 0;
+                            if (vkgl::depthGridDone(cineRaw, kCineGw * kCineGh, n, tag) && tag == cineShot && n == kCineGw * kCineGh)
+                            {
+                                for (uint32_t i = 0; i < n; ++i)
+                                    cineW[i] = cineRaw[i] >= 1.0f ? INFINITY : cineRaw[i] > 0.0f ? 0.1f / (1.0f - cineRaw[i]) : 0.0f; // depth = 1 - 0.1 / w
+                                cineDepth = native_vr::cinemaDepthFrom(cineW, cineCentral, n);
+                                cineDepthOk = cineDepth.valid;
+                                ++cineDepthReads;
+                            }
+                        }
+#endif
+#if defined(PS2X_VK)
+                        const bool cineVk = vkgl::present(); // (the depth is read back on the Vulkan path only: on GL the cinema keeps the fixed stereo)
+#else
+                        const bool cineVk = false;
+#endif
+                        const native_vr::CinemaLimits lim = native_vr::cinemaLimits();
+                        const bool adapt = s.cinemaAdapt && mode == EyeMode::Cinema && cineVk;
+                        cineSt.update(cineShot, cineDepthOk ? &cineDepth : nullptr, in.fx, lim, cineLastT < 0 ? 0.0f : static_cast<float>(f.now - cineLastT));
+                        cineLastT = f.now;
+                        const float half = adapt ? cineSt.half : 0.032f, conv = adapt ? cineSt.convergence() : 3.0f;
+                        if (adapt && !cineSt.measured)
+                            ++cineFlatFrames;
                         for (int e = 0; e < 2; ++e)
                         {
                             float G[16];
-                            native_vr::eyeMatrix(in, f.eye[e], e, mode, G);
-                            // at most 2x (1024 x 896): the screen is about 60 degrees of an eye image
-                            const uint32_t cw = std::min<uint32_t>(m_width, 1024u), ch = std::min<uint32_t>(m_height, 896u);
+                            if (mode == EyeMode::Cinema)
+                                native_vr::cinemaEyeMatrix(in, e, half, conv, G);
+                            else
+                                native_vr::eyeMatrix(in, f.eye[e], e, mode, G);
                             cinemaPic[e] = r->vrRender(3 + e, Renderer::kVrCinema, G, in, cw, ch);
+#if defined(PS2X_VK)
+                            if (e == 0 && adapt)
+                            {
+                                // the left eye's depth: a grid over the picture, the rows under the bars left out
+                                const float skip = r->vrCam.bars > 0.5f ? s.cinemaBarRows : 0.0f;
+                                for (uint32_t gy = 0; gy < kCineGh; ++gy)
+                                    for (uint32_t gx = 0; gx < kCineGw; ++gx)
+                                    {
+                                        const uint32_t i = gy * kCineGw + gx;
+                                        const float u = (gx + 0.5f) / kCineGw, v = skip + (1.0f - 2.0f * skip) * (gy + 0.5f) / kCineGh;
+                                        cineXY[i * 2] = static_cast<uint32_t>(u * cw);
+                                        cineXY[i * 2 + 1] = static_cast<uint32_t>(v * ch);
+                                        cineCentral[i] = (u > 0.25f && u < 0.75f && v > 0.25f && v < 0.75f) ? 1 : 0;
+                                    }
+                                vkgl::depthGrid(r->vrSlots[3].color.depth, cineXY, kCineGw * kCineGh, cineShot);
+                            }
+#endif
+                        }
+                        // [vr-cine]: each shot as it starts and once a second, the depth it has and what the nearest, the
+                        // subject and the furthest content measure at the viewer now and with the fixed stereo
+                        if (cineShotFrames == 1 || cineLogT < 0 || f.now - cineLogT >= 1.0)
+                        {
+                            cineLogT = f.now;
+                            if (cineShotFrames == 1)
+                                std::fprintf(stderr, "[vr-cine] shot %llu from game frame %llu (camera %.2f units, %.1f deg off its motion, fx %.3f)\n",
+                                             static_cast<unsigned long long>(cineShot), static_cast<unsigned long long>(r->vrCam.gameFrame), jumpU, jumpDeg, in.fx);
+                            else if (cineDepthOk)
+                                std::fprintf(stderr,
+                                             "[vr-cine] shot %llu game frame %llu: near %.2f subject %.2f far %.1f%s units, fx %.3f | now %.1f mm at %.2f: %+.2f %+.2f %+.2f deg | fixed: %+.2f %+.2f %+.2f deg | reads %llu, flat frames %llu\n",
+                                             static_cast<unsigned long long>(cineShot), static_cast<unsigned long long>(r->vrCam.gameFrame), cineDepth.nearUnits,
+                                             cineDepth.subjectUnits, cineDepth.farUnits, cineDepth.farIsSky ? " (sky)" : "", in.fx, half * 1e3f, conv,
+                                             native_vr::cinemaDisparityDeg(half, conv, cineDepth.nearUnits, in.fx, lim),
+                                             native_vr::cinemaDisparityDeg(half, conv, cineDepth.subjectUnits, in.fx, lim),
+                                             native_vr::cinemaDisparityDeg(half, conv, cineDepth.farIsSky ? INFINITY : cineDepth.farUnits, in.fx, lim),
+                                             native_vr::cinemaDisparityDeg(0.032f, 3.0f, cineDepth.nearUnits, in.fx, lim),
+                                             native_vr::cinemaDisparityDeg(0.032f, 3.0f, cineDepth.subjectUnits, in.fx, lim),
+                                             native_vr::cinemaDisparityDeg(0.032f, 3.0f, cineDepth.farIsSky ? INFINITY : cineDepth.farUnits, in.fx, lim),
+                                             static_cast<unsigned long long>(cineDepthReads), static_cast<unsigned long long>(cineFlatFrames));
+                        }
+                        if (s.steady)
+                        {
+                            // the cinema's cadence (cine): the game camera in the game's world for each drawn cinema
+                            // frame (tools/steam_frame/vr_cine.py), with the shot and its stereo
+                            char line[400];
+                            std::snprintf(line, sizeof line, "K %llu %.6f %llu %d %.3f %.6f %.5f %.5f %.5f %.6f %.6f %.6f %.4f %llu %.5f %.4f %.3f %.3f %.3f\n",
+                                          static_cast<unsigned long long>(f.index), f.now, static_cast<unsigned long long>(r->vrCam.gameFrame), fresh ? 1 : 0,
+                                          r->vrCam.dt * 1e3, r->vrCam.gameTime, cp[0], cp[1], cp[2], cf[0], cf[1], cf[2], in.fx,
+                                          static_cast<unsigned long long>(cineShot), half, conv, cineDepthOk ? cineDepth.nearUnits : 0.0f,
+                                          cineDepthOk ? cineDepth.subjectUnits : 0.0f, cineDepthOk ? (cineDepth.farIsSky ? -1.0f : cineDepth.farUnits) : 0.0f);
+                            native_vr::steadyLine(line);
+                        }
+                        if (s.cineDump > 0 && s.dumpDir && cineShotFrames == static_cast<uint64_t>(s.cineDump) && cineShot <= 60)
+                        {
+                            // a test: both cinema pictures this many frames into each shot, and with SOTC_VR_CINE_AB the
+                            // fixed stereo's pair of the same frame (slots 7 and 8)
+                            auto dumpPic = [&](GLuint tex, const char *tag)
+                            {
+                                std::vector<uint8_t> px(static_cast<size_t>(cw) * ch * 4u);
+                                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                                glBindTexture(GL_TEXTURE_2D, tex);
+                                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                                char path[512];
+                                std::snprintf(path, sizeof path, "%s/cine-%03llu-%06llu-%s.ppm", s.dumpDir, static_cast<unsigned long long>(cineShot),
+                                              static_cast<unsigned long long>(r->vrCam.gameFrame), tag);
+                                if (FILE *fp = std::fopen(path, "wb"))
+                                {
+                                    std::fprintf(fp, "P6\n%u %u\n255\n", cw, ch);
+                                    std::vector<uint8_t> line(static_cast<size_t>(cw) * 3u);
+                                    for (uint32_t y = 0; y < ch; ++y)
+                                    {
+                                        const size_t row = static_cast<size_t>(ch - 1u - y) * cw * 4u;
+                                        for (uint32_t x = 0; x < cw; ++x)
+                                            for (int k = 0; k < 3; ++k)
+                                                line[x * 3u + k] = px[row + x * 4u + k];
+                                        std::fwrite(line.data(), 1, line.size(), fp);
+                                    }
+                                    std::fclose(fp);
+                                }
+                            };
+                            dumpPic(cinemaPic[0], "L");
+                            dumpPic(cinemaPic[1], "R");
+                            if (s.cineAB && mode == EyeMode::Cinema)
+                                for (int e = 0; e < 2; ++e)
+                                {
+                                    float G[16];
+                                    native_vr::cinemaEyeMatrix(in, e, 0.032f, 3.0f, G);
+                                    dumpPic(r->vrRender(7 + e, Renderer::kVrCinema, G, in, cw, ch), e ? "R0" : "L0");
+                                }
+                            std::fprintf(stderr, "[vr-cine] dumped shot %llu game frame %llu: %.1f mm at %.2f units\n", static_cast<unsigned long long>(cineShot),
+                                         static_cast<unsigned long long>(r->vrCam.gameFrame), half * 1e3f, conv);
                         }
                         if (s.eyeMode == EyeMode::Identity && m_vib.k >= 0 && cinemaPic[0])
                         {

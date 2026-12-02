@@ -6,6 +6,7 @@
 // (PS2X_VR); everywhere else enabled() is false and nothing here runs.
 
 #include <cstdint>
+#include "runtime/native_vr_cinema.h"
 
 namespace native_vr
 {
@@ -277,6 +278,13 @@ namespace native_vr
     // The cinema screen: corners (top left, top right, bottom left, bottom right) in the play space, placed at yaw
     // `yaw` (radians) in front of a head at `height`, `aspect` = height / width of the picture.
     void cinemaCorners(float yaw, float height, float aspect, float out[4][3]);
+    // cine (2026-12-02): a cinema eye from h game units along the game camera's x (side 0 left, 1 right), the picture
+    // shifted so what lies `convergence` units off sits on the screen. eyeMatrix's Cinema is this at 0.032 and 3.
+    void cinemaEyeMatrix(const Intrinsics &in, int side, float half, float convergence, float G[16]);
+    // The game camera of a frame in the game's world: its place and forward (the cinema's cut detector).
+    bool cameraPose(const FrameCamera &cam, float pos[3], float fwd[3]);
+    // The cinema stereo's limits from the settings (native_vr_cinema.h).
+    CinemaLimits cinemaLimits();
     // The HUD plane's corners for a head view (yaw and pitch of the head, no roll), `aspect` as above.
     void hudCorners(const View &head, float aspect, float out[4][3]);
     // A play-space point into the eye's clip (x, y, w; z = w).
@@ -306,6 +314,13 @@ namespace native_vr
         float cinemaDistance = 3.0f; // cinema_distance (m)
         float cinemaWidth = 3.6f;    // cinema_width (m)
         bool cinema = true;          // cutscenes = cinema
+        bool cinemaAdapt = true;     // cinema_adapt (cine): the cinema's stereo fitted to each shot's depth; 0 the fixed 32 mm at 3 m
+        float cinemaHalf = 0.032f;   // cinema_separation: half the cinema eyes' separation at most (game units)
+        float cinemaCrossed = 0.4f;  // cinema_crossed, cinema_uncrossed: the nearest content in front of the screen and the
+        float cinemaUncrossed = 1.0f;// furthest behind it at most (degrees at the viewer)
+        float cinemaBarRows = 0.15f; // cinema_bar_rows: the share of the picture's height under each bar left out of the depth
+        int cineDump = 0;            // cine_dump (a test): both cinema pictures dumped this many cinema frames into each shot
+        bool cineAB = false;         // cine_ab (a test): the dumps also draw the fixed stereo's pair, the same frame
         uint32_t eyeSize = 0;        // eye_size: square eye images (0: 1440, clamped to the runtime's limit)
         float hudScale = 2.0f;       // the HUD picture's scale over 512 x 448
         bool forceRender = false;    // force_render
